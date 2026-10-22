@@ -164,6 +164,10 @@ loop. Reach for these when you're chasing a behavior the unit tests don't cover.
   tasks against the mount with a tmpfs baseline for comparison.
 - `exec-tests` boots `computerd` in docker with FUSE disabled and exercises
   a few `shell.exec` scenarios.
+- `git-clone-probe.mjs` deploys a throwaway Worker, clones a ladder of
+  public repositories into Durable Object workspaces through
+  `@cloudflare/computer/git`, and prints each outcome. Use it to compare
+  clone memory ceilings between two builds.
 - `lib/cloudflare-workers-stub.mjs` is a node `--import` hook that stubs
   the `cloudflare:workers` module, so a host-side script can import
   `@cloudflare/computer`'s main entry outside workerd. Not runnable on
