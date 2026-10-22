@@ -221,7 +221,7 @@
     "diff": "^9.0.0",
     "esbuild": "^0.28.1",
     "ignore": "^7.0.14",
-    "isomorphic-git": "^1.38.3",
+    "isomorphic-git": "1.40.8",
     "just-bash": "^3.6.0",
     "memfs": "^4.57.6",
     "picomatch": "^4.0.7",

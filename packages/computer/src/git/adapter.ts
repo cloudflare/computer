@@ -165,5 +165,8 @@ export async function workspaceIsomorphicGitClient(
   const vfs = create(new SQLiteVirtualProvider(provider), { moduleHooks: false });
   // Re-expose `.promises` as an enumerable own property so
   // isomorphic-git's FileSystem detection picks the promise branch.
-  return { promises: vfs.promises };
+  // The patched isomorphic-git streams a fetched pack to disk when
+  // the filesystem can append. The dofs provider cannot, so it
+  // collects the pack in memory instead.
+  return { promises: { ...vfs.promises, supportsEfficientAppend: async () => false } };
 }
