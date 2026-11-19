@@ -313,6 +313,16 @@ const testTools = createCodemodeModule().module({
   ToolError: TestToolError,
 });
 
+// The root module, imported as "codemode", whose objects and error class work as any module's.
+const rootModule = createCodemodeModule({ description: "The test root." });
+const RootGreeter = rootModule.define("Greeter", ({ name }: { name: string }) => ({
+  say: async () => `hello ${name}`,
+}));
+const testRoot = rootModule.module({
+  greet: async ([name]) => RootGreeter({ name: String(name) }),
+  ToolError: TestToolError,
+});
+
 // A process-like object for members that aren't methods: `pid` and `name` fields, an
 // `exitCode` promise that settles after a moment, a `stdout` of three chunks, one larger than a
 // call carries, and a `stdin` whose writes go in `streamInputs` by run. Each open and settle is
@@ -605,6 +615,7 @@ function codemodeBackend(
       "codemode:test-streams": testStreams,
       "codemode:test-objects": testObjects,
       "codemode:test-agent": testAgent,
+      codemode: testRoot,
       "codemode:test-tools": testTools,
       "codemode:test-host": {
         async echo(args) {

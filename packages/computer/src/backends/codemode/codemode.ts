@@ -106,7 +106,9 @@ export interface CodemodeBackendOptions {
    * provides, without its colon. Defaults to `"codemode"`, for
    * `codemode:git`. With `"agent"`, host modules are `agent:git` and
    * `agent:weather`, code imports them by those names, and the backend's
-   * description lists them so.
+   * description lists them so. One host module can be named the scheme
+   * itself, such as `agent`, which code imports as `import { help } from
+   * "agent"`.
    *
    * A specifier under any other scheme, `codemode:` included, is then an
    * ordinary bare name: a host module can't use it, and an import of one

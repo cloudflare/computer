@@ -122,10 +122,11 @@ export function assertScheme(scheme: string): void {
   }
 }
 
-// A simple specifier under the scheme, such as `codemode:git`. The scheme
-// is checked first, so it has no characters a pattern treats specially.
+// A simple specifier under the scheme, such as `codemode:git`, or the
+// scheme itself, `codemode`, for the root module. The scheme is checked
+// first, so it has no characters a pattern treats specially.
 function hostSpecifier(scheme: string): RegExp {
-  return new RegExp(`^${scheme}:[A-Za-z0-9][A-Za-z0-9._-]*$`);
+  return new RegExp(`^${scheme}(:[A-Za-z0-9][A-Za-z0-9._-]*)?$`);
 }
 
 /** The `modules` option, parsed once when the backend is constructed. */
@@ -312,7 +313,7 @@ export function prepareSourceModules(
     const edits: ImportSite[] = [];
     for (const site of sites) {
       const imported = site.specifier;
-      if (imported.startsWith(`${scheme}:`)) {
+      if (imported.startsWith(`${scheme}:`) || imported === scheme) {
         if (!hostModules.has(imported) && !Object.hasOwn(sources, imported)) {
           throw new Error(
             `Configured module ${JSON.stringify(specifier)} imports ${JSON.stringify(imported)}, which is not configured.`,

@@ -761,6 +761,28 @@ describe("WorkspaceRuntime", () => {
     });
   });
 
+  it("imports the root module by the scheme's own name", async () => {
+    const response = await runtime({
+      source: `
+        import { greet, ToolError } from "codemode";
+        import { failTool, ToolError as AgentError } from "codemode:test-agent";
+        export default async () => {
+          const greeter = await greet("root");
+          let error;
+          try { await failTool(); } catch (caught) { error = caught; }
+          return { said: await greeter.say(), same: ToolError === AgentError, tool: error instanceof ToolError };
+        };
+      `,
+      cwd: "/workspace",
+    });
+    const text = await response.text();
+    expect(response.status, text).toBe(200);
+    expect(JSON.parse(text).result).toMatchObject({
+      status: "completed",
+      value: { said: "hello root", same: true, tool: true },
+    });
+  });
+
   it("exposes only the functions a host module declares", async () => {
     const response = await runtime({
       source: `

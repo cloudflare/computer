@@ -394,7 +394,7 @@ Source modules live together in the module directory, not beside the caller's fi
 
 ### Host modules
 
-A host module runs in the Durable Object, and each of its functions becomes a named export in the isolate. Host modules must use a simple `codemode:*` specifier, or one under the backend's [module scheme](#module-scheme). Nothing under `codemode:` is installed unless you configure it.
+A host module runs in the Durable Object, and each of its functions becomes a named export in the isolate. Host modules must use a simple `codemode:*` specifier, or one under the backend's [module scheme](#module-scheme), or be the [root module](#root-module). Nothing under `codemode:` is installed unless you configure it.
 
 Pass an object of functions:
 
@@ -484,6 +484,23 @@ new CodemodeBackend({
 `codemode:*` is then an ordinary bare name: a host module can't use it, and code that imports one it doesn't have fails as it would for any other unknown module. A backend has one scheme. It must be a lowercase letter followed by lowercase letters, digits, or `-`, and can't be one the Workers runtime or URLs already give a meaning, such as `node`, `cloudflare`, `http`, or `file`. The default, `codemode`, behaves exactly as before.
 
 The prebuilt modules work under any specifier. `createBrowserModule()` tells the model which specifier to import it from, and not to reach the browser tool through `codemode:tools`, so pass it `specifier` and `toolsSpecifier` when it's served under other names.
+
+##### Root module
+
+One host module can be named the scheme itself: `codemode`, or `agent` with `scheme: "agent"`. Code imports it as `import { help } from "agent"`. It's an ordinary host module in every other way: an object of functions, a factory or a codemode module, listed in the backend's description like any other, and source modules can import it by name. A host that offers one main API beside several `agent:*` modules can put it there:
+
+```ts
+new CodemodeBackend({
+  loader: env.LOADER,
+  scheme: "agent",
+  modules: {
+    agent: core.module({ help, search, ToolError }),
+    "agent:tools": tools.module({ /* ... */ }),
+  },
+});
+```
+
+The root's name is only taken when a module uses it. Source named the scheme itself, such as `agent: "export const help = ..."`, is still a bundled library, as before.
 
 #### Codemode modules
 

@@ -2836,6 +2836,129 @@ describe("CodemodeBackend", () => {
           ).not.toThrow();
         }
       });
+
+      describe("root module", () => {
+        it("serves a codemode module named the scheme itself", async () => {
+          const called: string[] = [];
+          const load = callingLoader(["host/agent.help", "host/agent:tools.run"]);
+          const workspace = await workspaceWith(load, {
+            agent: createCodemodeModule({ description: "The agent's own API." }).module({
+              help: async () => void called.push("help"),
+            }),
+            "agent:tools": { run: async () => void called.push("tools") },
+          });
+
+          const execution = await workspace.runtime.exec(
+            `import { help } from "agent"; import { run } from "agent:tools"; export default [help, run].length;`,
+          );
+          await expect(execution.result()).resolves.toMatchObject({ status: "completed" });
+
+          expect(called).toEqual(["help", "tools"]);
+          const modules = load.mock.calls[0]?.[0].modules ?? {};
+          expect(Object.keys(modules).filter((name) => name.startsWith("__modules__/"))).toEqual([
+            "__modules__/agent:tools",
+            "__modules__/agent",
+          ]);
+          expect(source(modules["workspace/__workspace_entry__.js"])).toBe(
+            `import { help } from "../__modules__/agent"; import { run } from "../__modules__/agent:tools"; export default [help, run].length;`,
+          );
+        });
+
+        it("serves an object of functions or a factory as the root", async () => {
+          for (const root of [
+            { help: async () => "help" },
+            () => ({ help: async () => "help" }),
+          ] as const) {
+            const load = callingLoader(["host/agent.help"]);
+            const workspace = await workspaceWith(load, { agent: root });
+            const execution = await workspace.runtime.exec(
+              `import { help } from "agent"; export default typeof help;`,
+            );
+            await expect(execution.result()).resolves.toMatchObject({ status: "completed" });
+          }
+        });
+
+        it("describes the root module like any other", () => {
+          const backend = new CodemodeBackend({
+            loader: throwingLoader("must not load"),
+            scheme: "agent",
+            modules: {
+              agent: createCodemodeModule({ description: "The agent's own API." }).module({
+                help: async () => null,
+              }),
+            },
+          });
+          expect(backend.description).toContain("- `agent`: The agent's own API.");
+        });
+
+        it("is named codemode under the default scheme", async () => {
+          const load = completingLoader();
+          const workspace = new Workspace({
+            storage: new SQLiteTestStorage(),
+            backends: [
+              new CodemodeBackend({
+                loader: { load },
+                modules: { codemode: { help: async () => null } },
+              }),
+            ],
+          });
+          await workspace.fs.mkdir("/workspace", { recursive: true });
+          const execution = await workspace.runtime.exec(
+            `import { help } from "codemode"; export default typeof help;`,
+          );
+          await expect(execution.result()).resolves.toMatchObject({ status: "completed" });
+          const modules = load.mock.calls[0]?.[0].modules ?? {};
+          expect(Object.keys(modules)).toContain("__modules__/codemode");
+        });
+
+        it("can be imported by source under its scheme", async () => {
+          const load = completingLoader();
+          const workspace = await workspaceWith(load, {
+            agent: { help: async () => null },
+            "agent:facade": `import { help } from "agent"; export const facade = { help };`,
+          });
+          const execution = await workspace.runtime.exec(
+            `import { facade } from "agent:facade"; export default typeof facade.help;`,
+          );
+          await expect(execution.result()).resolves.toMatchObject({ status: "completed" });
+          const modules = load.mock.calls[0]?.[0].modules ?? {};
+          expect(source(modules["__modules__/agent:facade"])).toBe(
+            `import { help } from "./agent"; export const facade = { help };`,
+          );
+        });
+
+        it("refuses source that imports a root module that isn't configured", async () => {
+          const load = vi.fn<WorkspaceRuntimeLoader["load"]>();
+          const workspace = await workspaceWith(load, { lib: `import "agent";` });
+          await expect(workspace.runtime.exec(`import "lib"; export default 1;`)).rejects.toThrow(
+            `Configured module "lib" imports "agent", which is not configured.`,
+          );
+          expect(load).not.toHaveBeenCalled();
+        });
+
+        it("keeps source named the scheme itself a bundled library", () => {
+          const backend = new CodemodeBackend({
+            loader: throwingLoader("must not load"),
+            scheme: "agent",
+            modules: { agent: "export const help = () => null;" },
+          });
+          expect(backend.description).toContain("- `agent`: a bundled library.");
+        });
+
+        it.each(["agent:", "agentx", "agent-tools", "Agent", "agent:a/b"])(
+          "still refuses the host module %j",
+          (specifier) => {
+            expect(
+              () =>
+                new CodemodeBackend({
+                  loader: throwingLoader("must not load"),
+                  scheme: "agent",
+                  modules: { [specifier]: { help: async () => null } },
+                }),
+            ).toThrow(`Host module ${JSON.stringify(specifier)} must use a simple agent:* name`);
+          },
+        );
+      });
     });
   });
 });
