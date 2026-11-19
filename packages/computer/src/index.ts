@@ -129,6 +129,7 @@ export type {
   WorkspaceRuntimeStatus,
   WorkspaceRuntimeTruncation,
   WorkspaceRuntimeValue,
+  WorkspaceSourceModule,
 } from "./runtime/types";
 export { unsafeToRepeat } from "./runtime/replay-safety";
 export {

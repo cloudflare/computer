@@ -11,6 +11,8 @@ import { assertExportNames, assertHostModuleExports } from "../../runtime/export
 import type {
   WorkspaceModule,
   WorkspaceModuleFactory,
+  WorkspaceModuleFunctions,
+  WorkspaceSourceModule,
   WorkspaceRuntimeLoader,
 } from "../../runtime/types";
 import { DURABLE_MODULE, durableRuntimeModule } from "./durable-runtime";
@@ -173,7 +175,9 @@ export function parseModules(
     if (BUILT_IN_MODULES.some((builtIn) => builtIn === specifier)) {
       throw new Error(`Module ${JSON.stringify(specifier)} is built in and cannot be replaced.`);
     }
-    if (typeof module === "string") {
+    const sourceModule = sourceModuleOf(specifier, module);
+    if (sourceModule !== undefined) {
+      const { source: text, description } = sourceModule;
       if (specifier.startsWith(prefix)) {
         // Source the host provides under its own namespace, such as a facade over its host
         // modules that exports objects, which host modules can't. Same naming rule as theirs.
@@ -182,15 +186,15 @@ export function parseModules(
             `Module ${JSON.stringify(specifier)} must use a simple ${prefix}* name, such as ${example}.`,
           );
         }
-        source[specifier] = module;
-        lines.push(`- ${name}: a library the host provides.`);
+        source[specifier] = text;
+        lines.push(`- ${name}: ${description ?? "a library the host provides."}`);
         continue;
       }
       if (specifier.includes("/") || isInternalModuleName(specifier, scheme)) {
         throw new Error(`Module ${JSON.stringify(specifier)} uses a reserved module name.`);
       }
-      source[specifier] = module;
-      lines.push(`- ${name}: a bundled library.`);
+      source[specifier] = text;
+      lines.push(`- ${name}: ${description ?? "a bundled library."}`);
       continue;
     }
     if (!simple.test(specifier)) {
@@ -232,10 +236,12 @@ export function parseModules(
         `Module ${JSON.stringify(specifier)} must be source text, an object of functions, or a factory.`,
       );
     }
-    assertHostModuleExports(specifier, module);
-    assertNoErrorClasses(specifier, module);
-    host.set(specifier, () => module);
-    const exports = Object.keys(module).map((key) => `\`${key}\``);
+    // SAFETY: Source given as an object has a string `source`, and was taken above.
+    const functions = module as WorkspaceModuleFunctions;
+    assertHostModuleExports(specifier, functions);
+    assertNoErrorClasses(specifier, functions);
+    host.set(specifier, () => functions);
+    const exports = Object.keys(functions).map((key) => `\`${key}\``);
     lines.push(`- ${name}: exports ${exports.join(", ")}.`);
   }
   return {
@@ -246,6 +252,28 @@ export function parseModules(
       return lines.map((line) => (typeof line === "string" ? line : line())).join("\n");
     },
   };
+}
+
+// Source text, or source given with a description, or undefined for a
+// host module. An object of functions can't have a string `source`, so
+// the two can't be mistaken for each other.
+function sourceModuleOf(
+  specifier: string,
+  module: WorkspaceModule,
+): { source: string; description?: string } | undefined {
+  if (typeof module === "string") return { source: module };
+  if (
+    module === null ||
+    typeof module !== "object" ||
+    typeof (module as { source?: unknown }).source !== "string"
+  ) {
+    return undefined;
+  }
+  const { source, description } = module as WorkspaceSourceModule;
+  if (description !== undefined && typeof description !== "string") {
+    throw new Error(`Module ${JSON.stringify(specifier)} description must be a string.`);
+  }
+  return description === undefined ? { source } : { source, description };
 }
 
 export { assertHostModuleExports };

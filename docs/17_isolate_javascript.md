@@ -284,7 +284,7 @@ Caller source can import four kinds of module, and all of them are fixed when th
 | --- | --- | --- | --- |
 | Built in | Always installed | The isolate, backed by the Workspace | `node:fs`, `node:fs/promises` |
 | Node.js | `nodejs_compat` in `compatibilityFlags`, the default | The isolate, provided by the runtime | `node:path`, `node:crypto` |
-| Source | `modules: { name: "source" }` | The isolate | a bundled library |
+| Source | `modules: { name: "source" }`, or `{ source, description }` | The isolate | a bundled library |
 | Host | `modules: { "codemode:name": { fn } }`, a factory, or `createCodemodeModule()` | The Durable Object | `codemode:git`, `codemode:container`, `codemode:tools`, `codemode:browser`, your own |
 
 ```ts
@@ -387,6 +387,17 @@ modules: {
     import { forecast } from "codemode:weather-host";
     export const weather = { forecast: (city) => forecast(city) };
   `,
+}
+```
+
+Either kind can say what it offers. Give `{ source, description }` instead of the text, and the backend's description shows `description` in place of "a bundled library" or "a library the host provides":
+
+```ts
+modules: {
+  "codemode:weather": {
+    source: WEATHER_FACADE,
+    description: "Weather: `weather.forecast(city)` returns the next three days.",
+  },
 }
 ```
 

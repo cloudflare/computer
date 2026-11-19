@@ -1565,6 +1565,42 @@ describe("CodemodeBackend", () => {
     expect(backend.description).toContain("- `codemode:plain`: a host module.");
   });
 
+  it("describes a source module by the description it's given", () => {
+    const backend = new CodemodeBackend({
+      loader: throwingLoader("must not load"),
+      modules: {
+        lib: { source: "export const x = 1;", description: "Helpers for dates." },
+        "codemode:facade": { source: "export const y = 1;", description: "The jobs API." },
+        plain: { source: "export const z = 1;" },
+        "codemode:plain": { source: "export const z = 1;" },
+      },
+    });
+
+    expect(backend.description).toContain("- `lib`: Helpers for dates.");
+    expect(backend.description).toContain("- `codemode:facade`: The jobs API.");
+    expect(backend.description).toContain("- `plain`: a bundled library.");
+    expect(backend.description).toContain("- `codemode:plain`: a library the host provides.");
+  });
+
+  it("refuses a source module whose description isn't a string", () => {
+    expect(
+      () =>
+        new CodemodeBackend({
+          loader: throwingLoader("must not load"),
+          modules: { lib: { source: "export const x = 1;", description: 42 as never } },
+        }),
+    ).toThrow('Module "lib" description must be a string.');
+  });
+
+  it("keeps an object of functions with a source function a host module", () => {
+    const backend = new CodemodeBackend({
+      loader: throwingLoader("must not load"),
+      modules: { "codemode:repo": { source: () => null, description: () => null } },
+    });
+
+    expect(backend.description).toContain("- `codemode:repo`: exports `source`, `description`.");
+  });
+
   it("lists the Node.js built-ins code can import", () => {
     const backend = new CodemodeBackend({ loader: throwingLoader("must not load") });
 
@@ -2513,6 +2549,34 @@ describe("CodemodeBackend", () => {
       const modules = load.mock.calls[0]?.[0].modules ?? {};
       expect(source(modules["__modules__/facade"])).toBe(
         `import { value } from "base"; import { run } from "./codemode:echo"; export { value, run };`,
+      );
+    });
+
+    it("serves a source module given with a description as it serves source text", async () => {
+      const load = completingLoader();
+      const workspace = new Workspace({
+        storage: new SQLiteTestStorage(),
+        backends: [
+          new CodemodeBackend({
+            loader: { load },
+            modules: {
+              facade: {
+                source: `import { run } from "codemode:echo"; export { run };`,
+                description: "Runs things.",
+              },
+              "codemode:echo": { run: async () => null },
+            },
+          }),
+        ],
+      });
+      await workspace.fs.mkdir("/workspace", { recursive: true });
+
+      const execution = await workspace.runtime.exec(`import "facade"; export default 1;`);
+      await expect(execution.result()).resolves.toMatchObject({ status: "completed" });
+
+      const modules = load.mock.calls[0]?.[0].modules ?? {};
+      expect(source(modules["__modules__/facade"])).toBe(
+        `import { run } from "./codemode:echo"; export { run };`,
       );
     });
 
