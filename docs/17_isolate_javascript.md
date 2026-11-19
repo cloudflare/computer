@@ -550,6 +550,48 @@ In a replayable run, every one of these calls is journaled. A replay answers the
 
 Stream calls don't count against `maxCapabilityCalls` or the capability byte budgets, which a command's output would use up on its own. Each call is still bounded by `maxCapabilityBytes` and by the concurrency limit. In a replayable run, the bytes they journal, in and out together, count against `maxStreamBytes` (64 MiB by default). A run that doesn't replay journals nothing, so its streams are bounded only per call.
 
+##### Exported objects
+
+A module can export objects beside its functions, so code imports one rather than calling a function to get it:
+
+```ts
+const tools = createCodemodeModule({ description: "MCP servers: `github`, `linear`." });
+const Server = tools.define("Server", ({ name }) => ({
+  name: field(name),
+  ping: async (_args, ctx) => mcp.ping(name, ctx),
+}));
+modules: {
+  "codemode:tools": tools.module({ github: Server({ name: "github" }), linear: Server({ name: "linear" }) }),
+}
+```
+
+```js
+import { github } from "codemode:tools";
+await github.ping();
+```
+
+An exported object must come from one of the same builder's kinds. `module()` keeps a copy of its state, and the backend builds it again from that state, once, to describe it to code, so importing it makes no host call and works at module scope. Its fields go into the module's source, so they must be JSON. Its ref, `codemode:tools#export-github:0`, never comes from a call, so it's the same on every backend and in every run, and calls on it are journaled and replayed like calls on any object. An exported object lasts as long as the backend: `Symbol.dispose` on it does nothing, and `module()` refuses one whose kind has a disposer. If a later deploy stops exporting it, a run that imports it no longer loads, and a resumed run's next live call on it fails with `Unknown codemode object`. The model's description of a module without its own `description` marks each exported object.
+
+##### Fallback members
+
+An object can answer keys it doesn't know until run time, such as a server's tool names, with a `fallback`. It takes the key and returns the method for it:
+
+```ts
+import { createCodemodeModule, fallback } from "@cloudflare/computer";
+
+const Server = tools.define("Server", ({ name }) => ({
+  ping: async (_args, ctx) => mcp.ping(name, ctx),
+  [fallback]: (tool) => async (args, ctx) => mcp.call(name, tool, args[0], ctx),
+}));
+```
+
+```js
+await github.list_issues({ owner, repo });
+await github["files.read"]({ path });   // keys needn't be identifiers
+```
+
+Code reaches the fallback for any key that isn't one of the object's fields, members or own methods. The key travels as the call's first argument, `host/<ref>.@any:` with `[key, ...args]`, so a key may hold dots or dashes. The fallback isn't journaled; it's asked again, on the object rebuilt from its state, for each call. It's also asked for one key it may not know when its object is described, to learn what it answers with, so it must answer any key, and fail when the member is called rather than when it's made. Every key must get the same kind of member, and the host refuses a call whose member isn't. `then`, `toJSON` and `constructor` never reach the fallback, so awaiting, logging or serializing an object still makes no host call; reach a tool with one of those names another way, such as a method that takes the tool's name. An object without a fallback works as before: an unknown key is a method by that name, which the host refuses when the object has no such method.
+
 `context(name, create)` adds `ctx[name]` to every function and method in the module. Without options it's made once, when the backend connects, from the services a factory gets. With `{ scoped: true }` it's made once for each scope of a run, from `({ id, metadata, signal }, host)`, the first time a method reads it, and `ctx[name]` is then a promise of the value:
 
 ```ts

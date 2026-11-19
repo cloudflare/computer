@@ -193,7 +193,11 @@ export function parseModules(
     if (isCodemodeModule(module)) {
       assertExportNames(specifier, module.exports);
       codemode.set(specifier, module);
-      const exports = module.exports.map((key) => `\`${key}\``).join(", ");
+      // A module from an older copy of this package lists no objects.
+      const objects = new Set((module.objects as readonly string[] | undefined) ?? []);
+      const exports = module.exports
+        .map((key) => `\`${key}\`${objects.has(key) ? " (an object)" : ""}`)
+        .join(", ");
       lines.push(`- ${name}: ${module.description ?? `exports ${exports}.`}`);
       continue;
     }
@@ -231,6 +235,11 @@ export interface BuildModuleGraphOptions {
   configuredModules: Readonly<Record<string, string>>;
   /** Each host module's export names, by specifier. */
   hostModules: ReadonlyMap<string, readonly string[]>;
+  /**
+   * The descriptors of each codemode module's exported objects, without their state, by
+   * specifier and export name. Every other export is a function.
+   */
+  hostObjects?: ReadonlyMap<string, ReadonlyMap<string, readonly object[]>>;
   /** Host modules whose factory built no functions on this connection, so they are left out. */
   emptyHostModules?: ReadonlySet<string>;
   /** Whether the Dynamic Worker has the Node.js built-ins. */
@@ -407,7 +416,7 @@ export async function buildModuleGraph(options: BuildModuleGraphOptions) {
   const toCapabilities = relativeSpecifier(storedName("module"), CAPABILITIES_MODULE);
   for (const [specifier, names] of options.hostModules) {
     modules[storedName(specifier)] = {
-      js: hostModule(toCapabilities, specifier, names),
+      js: hostModule(toCapabilities, specifier, names, options.hostObjects?.get(specifier)),
     };
   }
   for (const [specifier, source] of Object.entries(options.configuredModules)) {
@@ -683,8 +692,15 @@ function capabilitiesModule(maxCapabilityBytes: number) {
     // methods are host calls on that ref.
     const objectMarker = "\\u0000codemode";
     const errorTypes = { TypeError, RangeError, SyntaxError, ReferenceError, EvalError, URIError };
+    // An object a codemode module exports, built from its descriptors when the module is
+    // evaluated. The first is the object; any others are objects in its fields.
+    export function objectFrom(objects) {
+      return reviveObjects({ [objectMarker]: 0 }, objects);
+    }
     function reviveObjects(value, objects) {
-      const proxies = objects.map((object) => objectProxy(String(object.ref), object.members, object.fields));
+      const proxies = objects.map((object) =>
+        objectProxy(String(object.ref), object.members, object.fields, object.fallback, object.methods),
+      );
       const visit = (item) => {
         if (Array.isArray(item)) return item.map(visit);
         if (item === null || typeof item !== "object") return item;
@@ -704,8 +720,11 @@ function capabilitiesModule(maxCapabilityBytes: number) {
     }
     // An object's fields are its values; its promises and streams are made the first time code
     // reads them, and work through host calls on \`@<op>:<member>\`. A call that would have waited
-    // past its deadline answers to say so, and is made again.
-    function objectProxy(ref, members, fields) {
+    // past its deadline answers to say so, and is made again. An object with a fallback sends
+    // any other key but its own methods to it, as \`@any:\` with the key first. An exported
+    // object lasts as long as the backend, so disposing it does nothing.
+    function objectProxy(ref, members, fields, fallback, methodNames) {
+      const exported = ref.includes("#export-");
       let released;
       const release = () => {
         released ??= Promise.resolve(host?.release(ref)).catch(() => undefined);
@@ -760,8 +779,8 @@ function capabilitiesModule(maxCapabilityBytes: number) {
       const methods = new Map();
       return new Proxy(Object.create(null), {
         get(_target, key) {
-          if (key === Symbol.dispose) return () => void release();
-          if (key === Symbol.asyncDispose) return release;
+          if (key === Symbol.dispose) return exported ? () => {} : () => void release();
+          if (key === Symbol.asyncDispose) return exported ? async () => {} : release;
           // Left alone so awaiting, logging or serializing a proxy doesn't call the host.
           if (typeof key !== "string" || key === "then" || key === "toJSON" || key === "constructor") {
             return undefined;
@@ -770,10 +789,13 @@ function capabilitiesModule(maxCapabilityBytes: number) {
           if (members != null && Object.hasOwn(members, key)) return member(key, members[key]);
           let method = methods.get(key);
           if (method === undefined) {
+            const viaFallback = fallback != null && !(methodNames ?? []).includes(key);
             method = (...args) =>
               released !== undefined
                 ? Promise.reject(new Error("This object was disposed, so its methods can't be called."))
-                : call("host/" + ref, key, args);
+                : viaFallback
+                  ? call(namespace, "@any:", [key, ...args])
+                  : call("host/" + ref, key, args);
             methods.set(key, method);
           }
           return method;
@@ -877,12 +899,24 @@ function capabilitiesModule(maxCapabilityBytes: number) {
 
 // Exports go through `export { local as name }` rather than
 // `export const name`, so a reserved word such as `delete` still works
-// as an export name.
-function hostModule(capabilitiesImport: string, specifier: string, names: readonly string[]) {
+// as an export name. An exported object is built from its descriptors,
+// which makes no host call, so importing the module does no I/O.
+function hostModule(
+  capabilitiesImport: string,
+  specifier: string,
+  names: readonly string[],
+  objects: ReadonlyMap<string, readonly object[]> = new Map(),
+) {
   const namespace = JSON.stringify(`host/${specifier}`);
+  const local = (name: string, index: number) => {
+    const descriptors = objects.get(name);
+    return descriptors === undefined
+      ? `const fn${index} = (...args) => call(${namespace}, ${JSON.stringify(name)}, args);`
+      : `const fn${index} = objectFrom(${JSON.stringify(descriptors)});`;
+  };
   return `
-    import { call } from ${JSON.stringify(capabilitiesImport)};
-    ${names.map((name, index) => `const fn${index} = (...args) => call(${namespace}, ${JSON.stringify(name)}, args);`).join("\n")}
+    import { ${objects.size === 0 ? "call" : "call, objectFrom"} } from ${JSON.stringify(capabilitiesImport)};
+    ${names.map(local).join("\n")}
     export { ${names.map((name, index) => `fn${index} as ${name}`).join(", ")} };
   `;
 }

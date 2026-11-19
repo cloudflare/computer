@@ -1896,6 +1896,34 @@ describe("durable executions", () => {
     expect(settled.stderr).toContain("interrupted when its Workspace runtime restarted");
   });
 
+  it("replays calls on exported objects and their fallbacks without making them again", async () => {
+    await start("durable-exports", {
+      source: `
+        import { gate } from "codemode:test-host";
+        import { main } from "codemode:test-objects";
+        export default async function () {
+          const before = [await main.ping(), await main.list_issues({ page: 1 })];
+          await gate();
+          return { before, after: await main["files.read"]("x") };
+        }
+      `,
+      onInterrupt: "replay",
+    });
+    expect(await result("durable-exports")).toMatchObject({
+      status: "completed",
+      value: {
+        before: ["pong main", { tool: "list_issues", args: [{ page: 1 }] }],
+        after: { tool: "files.read", args: ["x"] },
+      },
+    });
+    expect(await calls()).toEqual({
+      "ping main": 1,
+      "tool main.list_issues": 1,
+      gate: 2,
+      "tool main.files.read": 1,
+    });
+  });
+
   it("resumes runs when the host calls recover", async () => {
     await start("durable-recover", { source, onInterrupt: "replay" });
     await SELF.fetch("https://example.test/durable-recover", { method: "POST" });
@@ -3344,5 +3372,125 @@ describe("codemode module objects", () => {
     // can't even reach the host this way.
     expect(settled).toMatchObject({ status: "completed" });
     expect(settled.value).not.toBe("called");
+  });
+});
+
+describe("exported codemode objects", () => {
+  async function run(id: string, source: string) {
+    const response = await runtime({ id, source, cwd: "/workspace" });
+    const text = await response.text();
+    expect(response.status, text).toBe(200);
+    return (JSON.parse(text) as { result: Record<string, unknown> }).result;
+  }
+
+  it("imports an object, reads its fields and calls its methods", async () => {
+    expect(
+      await run(
+        "exports-live",
+        `
+          import { main, other, plain } from "codemode:test-objects";
+          export default async function () {
+            return {
+              names: [main.name, other.name],
+              ping: await main.ping(),
+              plain: await plain(),
+              same: main === (await import("codemode:test-objects")).main,
+            };
+          }
+        `,
+      ),
+    ).toMatchObject({
+      status: "completed",
+      value: { names: ["main", "other"], ping: "pong main", plain: "plain", same: true },
+    });
+  });
+
+  it("answers any key with the fallback, whatever its name", async () => {
+    expect(
+      await run(
+        "exports-fallback",
+        `
+          import { main } from "codemode:test-objects";
+          export default async function () {
+            return [
+              await main.list_issues({ page: 2 }),
+              await main["list-issues"](),
+              await main["files.read"]("a", "b"),
+              typeof main.anything,
+              main.anything === main.anything,
+            ];
+          }
+        `,
+      ),
+    ).toMatchObject({
+      status: "completed",
+      value: [
+        { tool: "list_issues", args: [{ page: 2 }] },
+        { tool: "list-issues", args: [] },
+        { tool: "files.read", args: ["a", "b"] },
+        "function",
+        true,
+      ],
+    });
+  });
+
+  it("leaves then, toJSON and constructor alone, so awaiting or logging makes no call", async () => {
+    expect(
+      await run(
+        "exports-reserved",
+        `
+          import { main } from "codemode:test-objects";
+          export default async function () {
+            const awaited = await main;
+            return {
+              keys: [typeof main.then, typeof main.toJSON, typeof main.constructor],
+              json: JSON.stringify(main),
+              awaited: awaited === main,
+            };
+          }
+        `,
+      ),
+    ).toMatchObject({
+      status: "completed",
+      value: {
+        keys: ["undefined", "undefined", "undefined"],
+        json: "{}",
+        awaited: true,
+      },
+    });
+  });
+
+  it("builds exported objects at module scope without I/O", async () => {
+    expect(
+      await run(
+        "exports-module-scope",
+        `
+          import { main } from "codemode:test-objects";
+          const name = main.name;
+          export default async function () {
+            return name;
+          }
+        `,
+      ),
+    ).toMatchObject({ status: "completed", value: "main" });
+  });
+
+  it("keeps an exported object working after code disposes it", async () => {
+    expect(
+      await run(
+        "exports-dispose",
+        `
+          import { main } from "codemode:test-objects";
+          export default async function () {
+            main[Symbol.dispose]();
+            await main[Symbol.asyncDispose]();
+            return [await main.ping(), await main.after()];
+          }
+        `,
+      ),
+    ).toMatchObject({
+      status: "completed",
+      value: ["pong main", { tool: "after", args: [] }],
+    });
   });
 });

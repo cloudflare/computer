@@ -1,0 +1,293 @@
+/**
+ * Codemode objects a module exports, and objects that answer any key with a fallback, through
+ * the bridge. Each runs in a run that doesn't replay and in one that does, with a journal that
+ * answers a second attempt from the first.
+ */
+import { describe, expect, it } from "vitest";
+
+import { decodeValue, encodeValue } from "../backends/codemode/journal";
+
+import {
+  type BridgeJournal,
+  type BridgeResponse,
+  codemodeExports,
+  WorkspaceRuntimeBridge,
+} from "./bridge";
+import type { WorkspaceRuntimeCapability } from "./capability";
+import {
+  type CodemodeModule,
+  codemodeModuleDefinition,
+  createCodemodeModule,
+  fallback,
+  field,
+} from "./codemode-module";
+
+const OBJECT_MARKER = "\u0000codemode";
+
+// As in bridge-codemode.test.ts: entries found by name and arguments, a restart replays them.
+function memoryJournal() {
+  const entries: Array<{ key: string; seq: number; response?: string }> = [];
+  let next = 1;
+  let consumed = new Set<number>();
+  const journal: BridgeJournal = {
+    begin(name, args) {
+      const key = `${name}(${encodeValue(args)})`;
+      const entry = entries.find((item) => !consumed.has(item.seq) && item.key === key);
+      if (entry !== undefined) {
+        consumed.add(entry.seq);
+        if (entry.response !== undefined) {
+          return {
+            kind: "replay",
+            response: decodeValue(entry.response) as BridgeResponse,
+            at: 0,
+            ordinal: entry.seq,
+          };
+        }
+        return { kind: "live", seq: entry.seq, rerun: true };
+      }
+      const seq = next++;
+      entries.push({ key, seq });
+      consumed.add(seq);
+      return { kind: "live", seq, rerun: false };
+    },
+    commit(seq, response) {
+      const entry = entries.find((item) => item.seq === seq);
+      if (entry !== undefined) entry.response = encodeValue(response);
+      return { at: 0, ordinal: seq };
+    },
+    interrupt: () => 0,
+    record: () => undefined,
+    diverged: () => undefined,
+    stalled: () => undefined,
+  };
+  return {
+    journal,
+    entries,
+    restart() {
+      consumed = new Set();
+    },
+  };
+}
+
+// A tools module like an MCP host's: one exported Server per server, with a field, a method,
+// and a fallback that answers any tool name.
+function toolsModule(servers: readonly string[] = ["github"]) {
+  const events: string[] = [];
+  const tools = createCodemodeModule();
+  const Server = tools.define("Server", ({ name }: { name: string }) => ({
+    name: field(name),
+    ping: async () => {
+      events.push(`ping ${name}`);
+      return `pong ${name}`;
+    },
+    [fallback]: (tool: string) => async (args: readonly unknown[]) => {
+      events.push(`${name}.${tool}`);
+      return { tool, args: [...args] };
+    },
+  }));
+  const Plain = tools.define("Plain", ({ id }: { id: string }) => ({
+    go: async () => `go ${id}`,
+  }));
+  const module = tools.module({
+    ...Object.fromEntries(servers.map((name) => [name, Server({ name })])),
+    plain: Plain({ id: "p" }),
+    help: async () => "help",
+  });
+  return { events, module };
+}
+
+function setup(module: CodemodeModule, options: { journal?: BridgeJournal } = {}) {
+  const definition = codemodeModuleDefinition(module);
+  if (definition === undefined) throw new Error("not a codemode module");
+  const exports = codemodeExports("codemode:tools", definition);
+  const bridge = new WorkspaceRuntimeBridge(
+    { access: "read-write" } as WorkspaceRuntimeCapability,
+    {
+      codemodeModules: new Map([
+        ["codemode:tools", { definition, connection: new Map<string, unknown>(), exports }],
+      ]),
+      execution: { id: "exec-1", metadata: {} },
+      ...(options.journal === undefined ? {} : { journal: options.journal }),
+    },
+  );
+  return { bridge, exports };
+}
+
+function result(response: BridgeResponse) {
+  if ("error" in response) throw new Error(`call failed: ${response.error.message}`);
+  return response.result;
+}
+
+function errorOf(response: BridgeResponse) {
+  return "error" in response ? response.error.message : undefined;
+}
+
+describe("WorkspaceRuntimeBridge exported objects", () => {
+  it("describes each exported object with a ref that never comes from a call", () => {
+    const { exports } = setup(toolsModule().module);
+    expect(exports.get("github")).toEqual([
+      {
+        ref: "codemode:tools#export-github:0",
+        kind: "Server",
+        state: { name: "github" },
+        fields: { name: "github" },
+        fallback: "method",
+        methods: ["ping"],
+      },
+    ]);
+    expect(exports.get("plain")).toEqual([
+      { ref: "codemode:tools#export-plain:0", kind: "Plain", state: { id: "p" } },
+    ]);
+    expect(exports.has("help")).toBe(false);
+  });
+
+  it("gives an exported object the same ref and descriptor on every backend", () => {
+    const first = setup(toolsModule().module).exports;
+    const second = setup(toolsModule().module).exports;
+    expect(second).toEqual(first);
+  });
+
+  it("calls an exported object's methods without code having been given it by a call", async () => {
+    const { events, module } = toolsModule();
+    const { bridge } = setup(module);
+    expect(result(await bridge.call("host/codemode:tools#export-github:0.ping", []))).toBe(
+      "pong github",
+    );
+    expect(result(await bridge.call("host/codemode:tools#export-plain:0.go", []))).toBe("go p");
+    expect(events).toEqual(["ping github"]);
+  });
+
+  it("keeps an exported object when code disposes it", async () => {
+    const { bridge } = setup(toolsModule().module);
+    await bridge.release("codemode:tools#export-github:0");
+    expect(result(await bridge.call("host/codemode:tools#export-github:0.ping", []))).toBe(
+      "pong github",
+    );
+  });
+
+  it("answers a replayed call on an exported object from the journal", async () => {
+    const { events, module } = toolsModule();
+    const memory = memoryJournal();
+    const first = setup(module, { journal: memory.journal }).bridge;
+    expect(result(await first.call("host/codemode:tools#export-github:0.ping", []))).toBe(
+      "pong github",
+    );
+    memory.restart();
+    const second = setup(module, { journal: memory.journal }).bridge;
+    expect(result(await second.call("host/codemode:tools#export-github:0.ping", []))).toBe(
+      "pong github",
+    );
+    expect(events).toEqual(["ping github"]);
+  });
+
+  it("refuses a live call on an export a later deploy dropped", async () => {
+    const memory = memoryJournal();
+    const before = setup(toolsModule(["github", "slack"]).module, { journal: memory.journal });
+    result(await before.bridge.call("host/codemode:tools#export-slack:0.ping", []));
+    memory.restart();
+    const after = setup(toolsModule(["github"]).module, { journal: memory.journal });
+    // Replayed from the journal, as any answered call is.
+    expect(result(await after.bridge.call("host/codemode:tools#export-slack:0.ping", []))).toBe(
+      "pong slack",
+    );
+    // A new call has nothing to rebuild the object from.
+    expect(errorOf(await after.bridge.call("host/codemode:tools#export-slack:0.ping", []))).toBe(
+      'Unknown codemode object "codemode:tools#export-slack:0".',
+    );
+  });
+});
+
+describe("WorkspaceRuntimeBridge fallback members", () => {
+  it("answers any key with the fallback, the key first in the arguments", async () => {
+    const { events, module } = toolsModule();
+    const { bridge } = setup(module);
+    for (const tool of ["list_issues", "list-issues", "files.read"]) {
+      expect(
+        result(await bridge.call("host/codemode:tools#export-github:0.@any:", [tool, { a: 1 }])),
+      ).toEqual({ tool, args: [{ a: 1 }] });
+    }
+    expect(events).toEqual(["github.list_issues", "github.list-issues", "github.files.read"]);
+  });
+
+  it("answers a replayed fallback call from the journal", async () => {
+    const { events, module } = toolsModule();
+    const memory = memoryJournal();
+    const first = setup(module, { journal: memory.journal }).bridge;
+    result(await first.call("host/codemode:tools#export-github:0.@any:", ["list_issues", 1]));
+    memory.restart();
+    const second = setup(module, { journal: memory.journal }).bridge;
+    expect(
+      result(await second.call("host/codemode:tools#export-github:0.@any:", ["list_issues", 1])),
+    ).toEqual({ tool: "list_issues", args: [1] });
+    expect(events).toEqual(["github.list_issues"]);
+  });
+
+  it("refuses a fallback call without a key", async () => {
+    const { bridge } = setup(toolsModule().module);
+    expect(errorOf(await bridge.call("host/codemode:tools#export-github:0.@any:", []))).toMatch(
+      /takes a key/,
+    );
+  });
+
+  it("refuses a fallback call on an object without one", async () => {
+    const { bridge } = setup(toolsModule().module);
+    expect(errorOf(await bridge.call("host/codemode:tools#export-plain:0.@any:", ["go"]))).toMatch(
+      /has no fallback/,
+    );
+  });
+
+  it("refuses a key whose member isn't the shape the fallback promised", async () => {
+    const tools = createCodemodeModule();
+    const Odd = tools.define("Odd", () => ({
+      [fallback]: (key: string) =>
+        key === "odd" ? (field(1) as never) : async () => `called ${key}`,
+    }));
+    const { bridge } = setup(tools.module({ odd: Odd({}) }));
+    expect(result(await bridge.call("host/codemode:tools#export-odd:0.@any:", ["even"]))).toBe(
+      "called even",
+    );
+    expect(errorOf(await bridge.call("host/codemode:tools#export-odd:0.@any:", ["odd"]))).toMatch(
+      /fallback answered "odd" with a different shape/,
+    );
+  });
+
+  it("describes an object a call returns with its fallback", async () => {
+    const tools = createCodemodeModule();
+    const Server = tools.define("Server", ({ name }: { name: string }) => ({
+      [fallback]: () => async () => name,
+    }));
+    const { bridge } = setup(
+      tools.module({ connect: async ([name]) => Server({ name: String(name) }) }),
+    );
+    const response = await bridge.call("host/codemode:tools.connect", ["linear"]);
+    expect(result(response)).toEqual({ [OBJECT_MARKER]: 0 });
+    expect(response).toMatchObject({
+      objects: [{ ref: "codemode:tools#c1:0", kind: "Server", fallback: "method", methods: [] }],
+    });
+    expect(result(await bridge.call("host/codemode:tools#c1:0.@any:", ["anything"]))).toBe(
+      "linear",
+    );
+  });
+
+  it("describes an object without a fallback exactly as before", async () => {
+    const tools = createCodemodeModule();
+    const Job = tools.define("Job", ({ id }: { id: string }) => ({
+      id: field(id),
+      start: async () => null,
+    }));
+    const { bridge } = setup(tools.module({ make: async () => Job({ id: "j" }) }));
+    const response = await bridge.call("host/codemode:tools.make", []);
+    expect(response).toEqual({
+      result: { [OBJECT_MARKER]: 0 },
+      objects: [{ ref: "codemode:tools#c1:0", kind: "Job", fields: { id: "j" } }],
+    });
+  });
+
+  it("refuses a fallback that doesn't answer with a method", () => {
+    const tools = createCodemodeModule();
+    const Bad = tools.define("Bad", () => ({ [fallback]: () => "nope" as never }));
+    expect(() => setup(tools.module({ bad: Bad({}) }))).toThrow(
+      /fallback must answer with a method/,
+    );
+  });
+});

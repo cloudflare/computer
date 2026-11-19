@@ -1,4 +1,6 @@
-import { assertHostModuleExports } from "./export-names";
+import { deserialize, serialize } from "capnweb";
+
+import { assertExportNames } from "./export-names";
 import type {
   WorkspaceModuleCallContext,
   WorkspaceModuleExecution,
@@ -14,6 +16,22 @@ declare const codemodeModuleBrand: unique symbol;
 const CODEMODE_MODULE = Symbol.for("@cloudflare/computer/codemode-module");
 const DEFINITION = Symbol.for("@cloudflare/computer/codemode-module-definition");
 const OBJECT = Symbol.for("@cloudflare/computer/codemode-object");
+
+/**
+ * The key of an object's fallback: a function that answers any key that isn't one of the
+ * object's fields or members, such as a tool name only known at run time. It takes the key and
+ * returns the member for it: a method. Every key it answers must get the same kind of member.
+ *
+ * ```ts
+ * const Server = tools.define("Server", ({ name }) => ({
+ *   [fallback]: (tool) => async (args, ctx) => mcp.call(name, tool, args, ctx),
+ * }));
+ * ```
+ *
+ * In code, `server.list_issues(args)` and `server["files.read"](args)` both call it. `then`,
+ * `toJSON` and `constructor` never reach it, so awaiting or logging an object makes no host call.
+ */
+export const fallback: unique symbol = Symbol.for("@cloudflare/computer/codemode-fallback");
 
 // Names every host call's ctx already uses, so a context can't take them.
 const RESERVED_CONTEXT_NAMES = new Set([
@@ -169,6 +187,20 @@ export function codemodeMemberKind(value: unknown): CodemodeMemberKind | undefin
  */
 export type CodemodeObjectMethods = Readonly<
   Record<string, WorkspaceModuleFunction | CodemodeMember>
+> & {
+  /** Answers any other key. See `fallback`. */
+  readonly [fallback]?: CodemodeFallback;
+};
+
+/** An object's fallback: the member for a key the object doesn't otherwise have. */
+export type CodemodeFallback = (key: string) => WorkspaceModuleFunction;
+
+/**
+ * What a codemode module exports: functions, called as `(args, ctx)`, and objects made by the
+ * same builder's kinds.
+ */
+export type CodemodeModuleExports = Readonly<
+  Record<string, WorkspaceModuleFunction | CodemodeObjectMethods>
 >;
 
 /**
@@ -239,8 +271,12 @@ export interface CodemodeModuleBuilder {
     create: (scope: WorkspaceModuleScope, host: WorkspaceModuleHost) => Value | Promise<Value>,
     options: CodemodeScopedContextOptions<Value>,
   ): CodemodeModuleBuilder;
-  /** Make the module from its exported functions. */
-  module(functions: WorkspaceModuleFunctions): CodemodeModule;
+  /**
+   * Make the module from its exports: functions, and objects this builder's kinds made. An
+   * exported object lives as long as the backend, so its kind can't have a disposer, and its
+   * fields must be JSON.
+   */
+  module(exports: CodemodeModuleExports): CodemodeModule;
 }
 
 /** A host module made by `createCodemodeModule()`. */
@@ -248,6 +284,8 @@ export interface CodemodeModule {
   readonly description?: string;
   /** The names code can import. */
   readonly exports: readonly string[];
+  /** The exports that are objects. */
+  readonly objects: readonly string[];
   readonly [codemodeModuleBrand]: true;
 }
 
@@ -264,8 +302,17 @@ export interface CodemodeModuleDefinition {
   /** Identifies the builder, so objects from another module are refused. */
   readonly owner: object;
   readonly functions: WorkspaceModuleFunctions;
+  /** Exported objects, each with the state it's rebuilt from. */
+  readonly objects: readonly CodemodeExportedObject[];
   readonly kinds: ReadonlyMap<string, (state: unknown) => CodemodeObjectMethods>;
   readonly contexts: readonly CodemodeContextDefinition[];
+}
+
+/** An object a codemode module exports. */
+export interface CodemodeExportedObject {
+  readonly name: string;
+  readonly kind: string;
+  readonly state: unknown;
 }
 
 /** What a defined object remembers about itself. */
@@ -369,23 +416,59 @@ export function createCodemodeModule(options: CodemodeModuleOptions = {}): Codem
       return builder;
     },
 
-    module(functions: WorkspaceModuleFunctions) {
+    module(exports: CodemodeModuleExports) {
       if (made && options.name === undefined) {
         throw new Error(
           "This codemode module builder already made its module. Give the builder a name to make another.",
         );
       }
-      assertHostModuleExports(options.name ?? "createCodemodeModule()", functions);
+      const label = JSON.stringify(options.name ?? "createCodemodeModule()");
+      const names = Object.keys(exports);
+      assertExportNames(options.name ?? "createCodemodeModule()", names);
+      const functions: Record<string, WorkspaceModuleFunction> = {};
+      const objects: CodemodeExportedObject[] = [];
+      for (const name of names) {
+        const value = exports[name];
+        if (typeof value === "function") {
+          functions[name] = value;
+          continue;
+        }
+        const info = codemodeObjectInfo(value);
+        const what = `Host module ${label} export ${JSON.stringify(name)}`;
+        if (info === undefined) {
+          throw new Error(`${what} must be a function or an object this module defines.`);
+        }
+        if (info.owner !== owner) throw new Error(`${what} is an object from another module.`);
+        // Code can't release it, and nothing else ends it before the backend does.
+        const disposable = value as { [Symbol.asyncDispose]?: unknown; [Symbol.dispose]?: unknown };
+        if (
+          disposable[Symbol.asyncDispose] !== undefined ||
+          disposable[Symbol.dispose] !== undefined
+        ) {
+          throw new Error(
+            `${what} can't have a disposer: an exported object lasts as long as the backend.`,
+          );
+        }
+        objects.push(
+          Object.freeze({
+            name,
+            kind: info.kind,
+            state: snapshotState(info.kind, info.state ?? null),
+          }),
+        );
+      }
       made = true;
       const definition: CodemodeModuleDefinition = Object.freeze({
         owner,
-        functions: Object.freeze({ ...functions }),
+        functions: Object.freeze(functions),
+        objects: Object.freeze(objects),
         kinds,
         contexts,
       });
       const module = {
         ...(options.description === undefined ? {} : { description: options.description }),
-        exports: Object.freeze(Object.keys(functions)),
+        exports: Object.freeze(names),
+        objects: Object.freeze(objects.map((object) => object.name)),
         [CODEMODE_MODULE]: true,
       };
       Object.defineProperty(module, DEFINITION, { value: definition });
@@ -419,4 +502,26 @@ export function codemodeObjectInfo(value: unknown): CodemodeObjectInfo | undefin
     return undefined;
   const info = (value as { [OBJECT]?: CodemodeObjectInfo })[OBJECT];
   return info === undefined ? undefined : info;
+}
+
+// Whether a value holds a URL, which Workers RPC can't carry.
+export function containsUrl(value: unknown, seen: Set<object>): boolean {
+  if (typeof value !== "object" || value === null) return false;
+  if (value instanceof URL) return true;
+  if (seen.has(value)) return false;
+  seen.add(value);
+  const children = Array.isArray(value) ? value : Object.values(value);
+  return children.some((child) => containsUrl(child, seen));
+}
+
+/** A copy of an object's state, as the journal will keep it. */
+export function snapshotState(kind: string, state: unknown): unknown {
+  try {
+    if (containsUrl(state, new Set())) throw new Error("Workers RPC can't carry a URL.");
+    return deserialize(serialize(state));
+  } catch (error) {
+    throw new Error(
+      `Codemode object ${JSON.stringify(kind)}'s state must be serializable: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
 }

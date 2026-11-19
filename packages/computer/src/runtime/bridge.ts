@@ -1,5 +1,5 @@
 import { RpcTarget } from "cloudflare:workers";
-import { deserialize, serialize } from "capnweb";
+import { serialize } from "capnweb";
 
 import { utf8ByteLength, utf8Prefix } from "../text-truncation";
 import { assertRuntimeValue, type WorkspaceRuntimeCapability } from "./capability";
@@ -10,6 +10,9 @@ import {
   codemodeMemberKind,
   type CodemodeModuleDefinition,
   codemodeObjectInfo,
+  containsUrl,
+  fallback,
+  snapshotState,
   type WorkspaceModuleScopeEnd,
 } from "./codemode-module";
 import { isUnsafeToRepeat } from "./replay-safety";
@@ -25,6 +28,8 @@ export interface CodemodeModuleRuntime {
   readonly definition: CodemodeModuleDefinition;
   /** Each connection context's value, made when the backend connected. */
   readonly connection: ReadonlyMap<string, unknown>;
+  /** Each exported object's descriptors, by export name, from `codemodeExports()`. */
+  readonly exports?: ReadonlyMap<string, readonly CodemodeObjectDescriptor[]>;
 }
 
 /**
@@ -43,6 +48,50 @@ export interface CodemodeObjectDescriptor {
   readonly members?: Readonly<Record<string, Exclude<CodemodeMemberKind, "field">>>;
   /** Field values, by name. */
   readonly fields?: Readonly<Record<string, unknown>>;
+  /** What the object's fallback answers any other key with. Only an object with one has it. */
+  readonly fallback?: CodemodeMemberShape;
+  /** The object's own methods, so that the isolate doesn't send them to its fallback. */
+  readonly methods?: readonly string[];
+}
+
+/** What a fallback answers with: a method, called as `@any:` with the key first. */
+export type CodemodeMemberShape = "method";
+
+/**
+ * The descriptors of a codemode module's exported objects, by export name. An exported object's
+ * ref is `<specifier>#export-<name>:0`, which no call ever issues, so it's the same on every
+ * backend and in every run. Its descriptor is read from the object rebuilt from its state, as
+ * the bridge would rebuild it, so describing it makes no host call. An exported object's fields
+ * go into the module's source, so they must be JSON.
+ */
+export function codemodeExports(
+  specifier: string,
+  definition: CodemodeModuleDefinition,
+): ReadonlyMap<string, readonly CodemodeObjectDescriptor[]> {
+  const described = new Map<string, readonly CodemodeObjectDescriptor[]>();
+  for (const { name, kind, state } of definition.objects ?? []) {
+    const build = definition.kinds.get(kind);
+    if (build === undefined) {
+      throw new Error(`Codemode object kind ${JSON.stringify(kind)} isn't defined by its module.`);
+    }
+    const encoded = encodeCodemodeValue(
+      specifier,
+      definition.owner,
+      build(state),
+      `export-${name}`,
+      "json",
+    );
+    described.set(name, encoded.objects);
+  }
+  return described;
+}
+
+/** What the isolate sees of a descriptor: everything but the state. */
+export function isolateDescriptor({
+  state: _state,
+  ...descriptor
+}: CodemodeObjectDescriptor): CodemodeObjectDescriptor {
+  return descriptor;
 }
 
 /**
@@ -68,15 +117,19 @@ const MEMBER_OPS = {
   abort: "writable",
 } as const satisfies Record<string, Exclude<CodemodeMemberKind, "field">>;
 type MemberOp = keyof typeof MEMBER_OPS;
+// Member operations that call a method: `@any:` calls the fallback's member for the key that
+// comes first in the arguments.
+const CALL_OPS = new Set(["any"]);
+type CallOp = "any";
 
 /** The member operation a call name is, if it is one. */
-function memberOp(name: string): { op: MemberOp; member: string } | undefined {
+function memberOp(name: string): { op: MemberOp | CallOp; member: string } | undefined {
   const method = name.slice(name.lastIndexOf(".") + 1);
   if (!method.startsWith("@")) return undefined;
   const colon = method.indexOf(":");
   const op = method.slice(1, colon);
-  if (colon === -1 || !Object.hasOwn(MEMBER_OPS, op)) return undefined;
-  return { op: op as MemberOp, member: method.slice(colon + 1) };
+  if (colon === -1 || (!Object.hasOwn(MEMBER_OPS, op) && !CALL_OPS.has(op))) return undefined;
+  return { op: op as MemberOp | CallOp, member: method.slice(colon + 1) };
 }
 
 // Reads a range of a file. Unlike the other stream calls, which a command or the isolate's own
@@ -98,7 +151,7 @@ function streamCost(name: string, bytes: number, journaled: boolean): number | u
 function isStreamCall(name: string): boolean {
   if (name === "stream.push" || name === FILE_RANGE_CALL) return true;
   const op = memberOp(name)?.op;
-  return op !== undefined && op !== "await";
+  return op !== undefined && op !== "await" && !CALL_OPS.has(op);
 }
 
 // What a member keeps between calls, while its object is live.
@@ -204,6 +257,8 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
   readonly #untrackDisposable?: (key: string) => void;
   // Every object ref this scope issued or replayed, with what rebuilds it.
   readonly #known = new Map<string, { kind: string; state: unknown }>();
+  // Refs of exported objects, which code can't release.
+  readonly #exported = new Set<string>();
   // Objects built in this scope, by ref.
   readonly #live = new Map<string, object>();
   // Numbers refs in a run without a journal.
@@ -295,6 +350,14 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
     this.#capability = capability;
     this.#hostModules = integrations.hostModules ?? new Map();
     this.#codemode = integrations.codemodeModules ?? new Map();
+    for (const runtime of this.#codemode.values()) {
+      for (const descriptors of runtime.exports?.values() ?? []) {
+        for (const { ref, kind, state } of descriptors) {
+          this.#known.set(ref, { kind, state });
+          this.#exported.add(ref);
+        }
+      }
+    }
     this.#scopedContext = integrations.scopedContext;
     this.#trackDisposable = integrations.trackDisposable;
     this.#untrackDisposable = integrations.untrackDisposable;
@@ -778,7 +841,8 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
    * unwind changes nothing, and nothing is disposed twice.
    */
   async release(ref: unknown): Promise<void> {
-    if (typeof ref !== "string" || this.#cancelled) return;
+    // An exported object lasts as long as the backend.
+    if (typeof ref !== "string" || this.#cancelled || this.#exported.has(ref)) return;
     this.#known.delete(ref);
     this.#dropMembers(ref);
     const object = this.#live.get(ref);
@@ -854,11 +918,26 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
         ? runtime.definition.functions
         : (this.#object(runtime, target) as Readonly<Record<string, unknown>>);
     const op = memberOp(name);
+    let fn: unknown;
     if (op !== undefined && target !== specifier) {
-      return this.#memberCall(specifier, runtime, target, receiver, op, args, refBase, context);
+      if (op.op !== "any") {
+        return this.#memberCall(
+          specifier,
+          runtime,
+          target,
+          receiver,
+          op as { op: MemberOp; member: string },
+          args,
+          refBase,
+          context,
+        );
+      }
+      fn = fallbackMember(target, receiver, args);
+      args = args.slice(1);
+    } else {
+      const methodName = name.slice(name.lastIndexOf(".") + 1);
+      fn = Object.hasOwn(receiver, methodName) ? receiver[methodName] : undefined;
     }
-    const methodName = name.slice(name.lastIndexOf(".") + 1);
-    const fn = Object.hasOwn(receiver, methodName) ? receiver[methodName] : undefined;
     if (typeof fn !== "function") {
       throw new Error(`Unknown Workspace host module call ${JSON.stringify(name)}.`);
     }
@@ -1280,96 +1359,25 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
     return Object.freeze(ctx) as unknown as WorkspaceModuleCallContext;
   }
 
-  // Swap each defined object in a result for a marker, and list it with
-  // a new ref. The rest follows host module value rules: JSON in a
-  // replayable run, anything Workers RPC carries otherwise.
+  // Swap each defined object in a result for a marker, and list it with a new ref. The rest
+  // follows host module value rules: JSON in a replayable run, anything Workers RPC carries
+  // otherwise. The objects become known, and live, in this scope.
   #encodeObjects(
     specifier: string,
     runtime: CodemodeModuleRuntime,
     value: unknown,
     refBase: string,
   ): CodemodeResult {
-    const objects: CodemodeObjectDescriptor[] = [];
-    const live = this.#journal === undefined;
-    const seen = new Set<object>();
-    const visit = (item: unknown): unknown => {
-      const info = codemodeObjectInfo(item);
-      if (info !== undefined) {
-        if (info.owner !== runtime.definition.owner) {
-          throw new Error(`${specifier} returned an object from another module.`);
-        }
-        const ref = `${specifier}#${refBase}:${objects.length}`;
-        const state = snapshotState(info.kind, info.state ?? null);
-        const descriptor: {
-          ref: string;
-          kind: string;
-          state: unknown;
-          members?: Record<string, Exclude<CodemodeMemberKind, "field">>;
-          fields?: Record<string, unknown>;
-        } = { ref, kind: info.kind, state };
-        const index = objects.length;
-        objects.push(descriptor);
-        this.#known.set(ref, { kind: info.kind, state });
-        this.#adopt(ref, item as object);
-        // Its fields go with it, checked as a result's values are; the isolate builds its other
-        // members from their kinds.
-        for (const [name, value] of Object.entries(item as object)) {
-          const member = codemodeMember(value);
-          if (member === undefined) continue;
-          const kind = codemodeMemberKind(member);
-          if (kind === "field") {
-            const before = objects.length;
-            const field = visit((member as Extract<CodemodeMember, { value: unknown }>).value);
-            if (objects.length !== before) {
-              throw new Error(
-                `Codemode object ${JSON.stringify(info.kind)}'s field ${JSON.stringify(name)} can't hold another object.`,
-              );
-            }
-            (descriptor.fields ??= {})[name] = field;
-          } else if (kind !== undefined) {
-            (descriptor.members ??= {})[name] = kind;
-          }
-        }
-        return { [CODEMODE_OBJECT_MARKER]: index };
-      }
-      if (
-        item === null ||
-        typeof item === "boolean" ||
-        typeof item === "string" ||
-        (typeof item === "number" && Number.isFinite(item))
-      ) {
-        return item;
-      }
-      // Byte arrays cross as they are, in every run.
-      if (item instanceof Uint8Array) return item;
-      if (typeof item === "object" && item !== null && isPlainContainer(item)) {
-        if (seen.has(item)) throw new Error("Host module values must be acyclic.");
-        seen.add(item);
-        let copy: unknown;
-        if (Array.isArray(item)) {
-          copy = item.map((child: unknown) => (child === undefined ? null : visit(child)));
-        } else {
-          const fields: Record<string, unknown> = {};
-          for (const [key, child] of Object.entries(item)) {
-            if (child !== undefined) {
-              Object.defineProperty(fields, key, {
-                value: visit(child),
-                enumerable: true,
-                writable: true,
-                configurable: true,
-              });
-            }
-          }
-          copy = fields;
-        }
-        seen.delete(item);
-        return copy;
-      }
-      if (live) return item;
-      if (typeof item !== "function" && isSerializable(item)) return item;
-      throw new Error(REPLAYABLE_RESULT);
-    };
-    return new CodemodeResult(visit(value), objects);
+    const encoded = encodeCodemodeValue(
+      specifier,
+      runtime.definition.owner,
+      value,
+      refBase,
+      this.#journal === undefined ? "live" : "serializable",
+    );
+    for (const { ref, kind, state } of encoded.objects) this.#known.set(ref, { kind, state });
+    for (const [ref, object] of encoded.built) this.#adopt(ref, object);
+    return new CodemodeResult(encoded.value, encoded.objects);
   }
 
   // What the isolate sees of a response: objects without their state.
@@ -1381,15 +1389,7 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
         this.#known.set(object.ref, { kind: object.kind, state: object.state });
       }
     }
-    return {
-      ...response,
-      objects: response.objects.map(({ ref, kind, members, fields }) => ({
-        ref,
-        kind,
-        ...(members === undefined ? {} : { members }),
-        ...(fields === undefined ? {} : { fields }),
-      })),
-    };
+    return { ...response, objects: response.objects.map(isolateDescriptor) };
   }
 
   #hostModuleOf(name: string) {
@@ -1895,23 +1895,161 @@ function isSerializable(value: unknown): boolean {
   }
 }
 
-function containsUrl(value: unknown, seen: Set<object>): boolean {
-  if (typeof value !== "object" || value === null) return false;
-  if (value instanceof URL) return true;
-  if (seen.has(value)) return false;
-  seen.add(value);
-  const children = Array.isArray(value) ? value : Object.values(value);
-  return children.some((child) => containsUrl(child, seen));
-}
-
-// A copy of an object's state, as the journal will keep it.
-function snapshotState(kind: string, state: unknown): unknown {
-  try {
-    if (containsUrl(state, new Set())) throw new Error("Workers RPC can't carry a URL.");
-    return deserialize(serialize(state));
-  } catch (error) {
+// The member a fallback answers a call's key with, the key being the call's first argument.
+function fallbackMember(
+  ref: string,
+  receiver: Readonly<Record<string, unknown>>,
+  args: readonly unknown[],
+): unknown {
+  const answer = (receiver as { [fallback]?: unknown })[fallback];
+  if (typeof answer !== "function") {
+    throw new Error(`Codemode object ${JSON.stringify(ref)} has no fallback.`);
+  }
+  const key = args[0];
+  if (typeof key !== "string") {
+    throw new TypeError("A call to a codemode object's fallback takes a key first.");
+  }
+  const member: unknown = answer.call(receiver, key);
+  const promised = answer.call(receiver, FALLBACK_PROBE);
+  if (memberShape(member) === undefined || memberShape(member) !== memberShape(promised)) {
     throw new Error(
-      `Codemode object ${JSON.stringify(kind)}'s state must be serializable: ${error instanceof Error ? error.message : String(error)}`,
+      `Codemode object ${JSON.stringify(ref)}'s fallback answered ${JSON.stringify(key)} with a different shape than it promised.`,
     );
   }
+  return member;
+}
+
+// The key a fallback is asked for when its object is described, to learn the shape of what it
+// answers. A fallback must answer any key.
+const FALLBACK_PROBE = "fallback";
+
+// The shape of a member a fallback answers with, or undefined for one it can't.
+function memberShape(member: unknown): CodemodeMemberShape | undefined {
+  return typeof member === "function" ? "method" : undefined;
+}
+
+// How values that aren't plain data are encoded: as they are in a run that doesn't replay; as
+// the journal keeps them in one that does; or refused, for an exported object's fields, which
+// go into the module's source as JSON.
+type EncodeMode = "live" | "serializable" | "json";
+
+// Swap each defined object in a value for a marker, and describe it with a new ref,
+// `<specifier>#<refBase>:<index>`. Returns the objects built, by ref, for the bridge to keep.
+function encodeCodemodeValue(
+  specifier: string,
+  owner: object,
+  value: unknown,
+  refBase: string,
+  mode: EncodeMode,
+): {
+  value: unknown;
+  objects: CodemodeObjectDescriptor[];
+  built: Array<[string, object]>;
+} {
+  const objects: CodemodeObjectDescriptor[] = [];
+  const built: Array<[string, object]> = [];
+  const seen = new Set<object>();
+  const visit = (item: unknown): unknown => {
+    const info = codemodeObjectInfo(item);
+    if (info !== undefined) {
+      if (info.owner !== owner) {
+        throw new Error(`${specifier} returned an object from another module.`);
+      }
+      const ref = `${specifier}#${refBase}:${objects.length}`;
+      const state = snapshotState(info.kind, info.state ?? null);
+      const descriptor: {
+        ref: string;
+        kind: string;
+        state: unknown;
+        members?: Record<string, Exclude<CodemodeMemberKind, "field">>;
+        fields?: Record<string, unknown>;
+        fallback?: CodemodeMemberShape;
+        methods?: string[];
+      } = { ref, kind: info.kind, state };
+      const index = objects.length;
+      objects.push(descriptor);
+      built.push([ref, item as object]);
+      // Its fields go with it, checked as a result's values are; the isolate builds its other
+      // members from their kinds.
+      for (const [name, value] of Object.entries(item as object)) {
+        const member = codemodeMember(value);
+        if (member === undefined) continue;
+        const kind = codemodeMemberKind(member);
+        if (kind === "field") {
+          const before = objects.length;
+          const field = visit((member as Extract<CodemodeMember, { value: unknown }>).value);
+          if (objects.length !== before) {
+            throw new Error(
+              `Codemode object ${JSON.stringify(info.kind)}'s field ${JSON.stringify(name)} can't hold another object.`,
+            );
+          }
+          (descriptor.fields ??= {})[name] = field;
+        } else if (kind !== undefined) {
+          (descriptor.members ??= {})[name] = kind;
+        }
+      }
+      const answer = (item as { [fallback]?: unknown })[fallback];
+      if (answer !== undefined) {
+        if (typeof answer !== "function") {
+          throw new Error(
+            `Codemode object ${JSON.stringify(info.kind)}'s fallback must be a function.`,
+          );
+        }
+        const shape = memberShape(answer.call(item, FALLBACK_PROBE));
+        if (shape === undefined) {
+          throw new Error(
+            `Codemode object ${JSON.stringify(info.kind)}'s fallback must answer with a method.`,
+          );
+        }
+        descriptor.fallback = shape;
+        descriptor.methods = Object.entries(item as object)
+          .filter(([, member]) => typeof member === "function")
+          .map(([name]) => name);
+      }
+      return { [CODEMODE_OBJECT_MARKER]: index };
+    }
+    if (
+      item === null ||
+      typeof item === "boolean" ||
+      typeof item === "string" ||
+      (typeof item === "number" && Number.isFinite(item))
+    ) {
+      return item;
+    }
+    // Byte arrays cross as they are, in every run.
+    if (item instanceof Uint8Array && mode !== "json") return item;
+    if (
+      typeof item === "object" &&
+      item !== null &&
+      isPlainContainer(item) &&
+      !(item instanceof Uint8Array)
+    ) {
+      if (seen.has(item)) throw new Error("Host module values must be acyclic.");
+      seen.add(item);
+      let copy: unknown;
+      if (Array.isArray(item)) {
+        copy = item.map((child: unknown) => (child === undefined ? null : visit(child)));
+      } else {
+        const fields: Record<string, unknown> = {};
+        for (const [key, child] of Object.entries(item)) {
+          if (child !== undefined) {
+            Object.defineProperty(fields, key, {
+              value: visit(child),
+              enumerable: true,
+              writable: true,
+              configurable: true,
+            });
+          }
+        }
+        copy = fields;
+      }
+      seen.delete(item);
+      return copy;
+    }
+    if (mode === "live") return item;
+    if (mode === "serializable" && typeof item !== "function" && isSerializable(item)) return item;
+    if (mode === "json") throw new Error("An exported codemode object's fields must be JSON.");
+    throw new Error(REPLAYABLE_RESULT);
+  };
+  return { value: visit(value), objects, built };
 }

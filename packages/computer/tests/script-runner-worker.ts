@@ -14,6 +14,7 @@ import type {
 } from "../src/index";
 import {
   createCodemodeModule,
+  fallback,
   field,
   promised,
   readable,
@@ -430,6 +431,28 @@ const testStreams = streamsModule.module({
   received: async (_args, ctx) => (streamInputs.get(ctx.execution.id) ?? []).join("").length,
 });
 
+// Exported objects: `main` and `other` are Servers, like an MCP host's, with a field, a method,
+// and a fallback that answers any tool name. Each call is counted.
+const objectsModule = createCodemodeModule({
+  description: "Test objects: `main` and `other` answer any tool.",
+});
+const TestServer = objectsModule.define("Server", ({ name }: { name: string }) => ({
+  name: field(name),
+  ping: async () => {
+    countCall(`ping ${name}`);
+    return `pong ${name}`;
+  },
+  [fallback]: (tool: string) => async (args: readonly unknown[]) => {
+    countCall(`tool ${name}.${tool}`);
+    return { tool, args: [...args] };
+  },
+}));
+const testObjects = objectsModule.module({
+  main: TestServer({ name: "main" }),
+  other: TestServer({ name: "other" }),
+  plain: async () => "plain",
+});
+
 // The Worker Loader resolves imports differently under the legacy and
 // the new module registry, so the same backend runs on both.
 const NEW_REGISTRY_BACKEND = "codemode-new-registry";
@@ -515,6 +538,7 @@ function codemodeBackend(
       "codemode:browser": testBrowser,
       "codemode:test-jobs": testJobs,
       "codemode:test-streams": testStreams,
+      "codemode:test-objects": testObjects,
       "codemode:test-host": {
         async echo(args) {
           return { args: [...args] };

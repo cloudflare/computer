@@ -1,5 +1,5 @@
 import type { WorkspaceBackendHost } from "../../backend";
-import { WorkspaceRuntimeBridge } from "../../runtime/bridge";
+import { codemodeExports, isolateDescriptor, WorkspaceRuntimeBridge } from "../../runtime/bridge";
 import type { CodemodeModuleRuntime } from "../../runtime/bridge";
 import { assertRuntimeValue, WorkspaceRuntimeCapability } from "../../runtime/capability";
 import {
@@ -548,6 +548,8 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
   readonly #emptyHostModules: ReadonlySet<string>;
   // Every host module's export names, for the module graph.
   readonly #hostModuleExports: ReadonlyMap<string, readonly string[]>;
+  // Codemode modules' exported objects, as the isolate builds them, for the module graph.
+  readonly #hostObjects: ReadonlyMap<string, ReadonlyMap<string, readonly object[]>>;
   readonly #moduleHost: WorkspaceModuleHost;
   // Codemode modules with their connection context, by specifier.
   readonly #codemodeModules: ReadonlyMap<string, CodemodeModuleRuntime>;
@@ -602,6 +604,7 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
     const exports = new Map<string, readonly string[]>();
     for (const [specifier, built] of functions) exports.set(specifier, Object.keys(built));
     const codemode = new Map<string, CodemodeModuleRuntime>();
+    const hostObjects = new Map<string, ReadonlyMap<string, readonly object[]>>();
     for (const [specifier, module] of options.modules.codemode) {
       const definition = codemodeModuleDefinition(module);
       if (definition === undefined) continue;
@@ -614,10 +617,21 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
           (context.create as (host: WorkspaceModuleHost) => unknown)(this.#moduleHost),
         );
       }
-      codemode.set(specifier, { definition, connection });
+      // Described once, from their state, so every run builds the same objects.
+      const exported = codemodeExports(specifier, definition);
+      codemode.set(specifier, { definition, connection, exports: exported });
       exports.set(specifier, module.exports);
+      if (exported.size > 0) {
+        hostObjects.set(
+          specifier,
+          new Map(
+            [...exported].map(([name, descriptors]) => [name, descriptors.map(isolateDescriptor)]),
+          ),
+        );
+      }
     }
     this.#codemodeModules = codemode;
+    this.#hostObjects = hostObjects;
     this.#hostModuleExports = exports;
     host.db.run(`
       CREATE TABLE IF NOT EXISTS workspace_runtime_executions (
@@ -1446,6 +1460,7 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
         capability,
         configuredModules: this.#preparedSourceModules(),
         hostModules: this.#hostModuleExports,
+        hostObjects: this.#hostObjects,
         emptyHostModules: this.#emptyHostModules,
         nodeModules: hasNodeModules(this.#options.compatibilityFlags),
         maxSourceBytes: this.#options.maxSourceBytes,

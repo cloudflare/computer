@@ -144,6 +144,71 @@ describe("createCodemodeModule", () => {
       expect(() => jobs.module({ b: async () => null })).not.toThrow();
     });
 
+    it("exports objects beside functions, listing every name and which are objects", () => {
+      const tools = createCodemodeModule();
+      const Server = tools.define("Server", ({ name }: { name: string }) => ({
+        ping: async () => name,
+      }));
+      const module = tools.module({ github: Server({ name: "github" }), help: async () => "" });
+      expect(module.exports).toEqual(["github", "help"]);
+      expect(module.objects).toEqual(["github"]);
+      const definition = codemodeModuleDefinition(module);
+      expect(Object.keys(definition?.functions ?? {})).toEqual(["help"]);
+      expect(definition?.objects).toEqual([
+        { name: "github", kind: "Server", state: { name: "github" } },
+      ]);
+    });
+
+    it("keeps an exported object's state as it was when the module was made", () => {
+      const tools = createCodemodeModule();
+      const Server = tools.define("Server", (state: { names: string[] }) => ({
+        ping: async () => state.names.join(),
+      }));
+      const state = { names: ["a"] };
+      const definition = codemodeModuleDefinition(tools.module({ main: Server(state) }));
+      state.names.push("b");
+      expect(definition?.objects[0]?.state).toEqual({ names: ["a"] });
+    });
+
+    it("lists no objects for a module of functions", () => {
+      const module = createCodemodeModule().module({ go: async () => null });
+      expect(module.objects).toEqual([]);
+      expect(codemodeModuleDefinition(module)?.objects).toEqual([]);
+    });
+
+    it("refuses an exported object from another module", () => {
+      const other = createCodemodeModule();
+      const Thing = other.define("Thing", () => ({ go: async () => null }));
+      expect(() => createCodemodeModule().module({ thing: Thing({}) })).toThrow(
+        /export "thing" is an object from another module/,
+      );
+    });
+
+    it("refuses an export that is neither a function nor a defined object", () => {
+      expect(() =>
+        createCodemodeModule().module({ plain: { go: async () => null } as never }),
+      ).toThrow(/must be a function or an object this module defines/);
+    });
+
+    it("refuses an exported object whose kind has a disposer", () => {
+      const tools = createCodemodeModule();
+      const Session = tools.define("Session", () => ({
+        go: async () => null,
+        [Symbol.asyncDispose]: async () => undefined,
+      }));
+      expect(() => tools.module({ session: Session({}) })).toThrow(
+        /export "session" can't have a disposer/,
+      );
+    });
+
+    it("refuses an exported object whose state the journal can't keep", () => {
+      const tools = createCodemodeModule();
+      const Server = tools.define("Server", (_state: { at: URL }) => ({ go: async () => null }));
+      expect(() => tools.module({ main: Server({ at: new URL("https://example.test") }) })).toThrow(
+        /state must be serializable/,
+      );
+    });
+
     it("shares the builder's kinds with its module", () => {
       const jobs = createCodemodeModule();
       const Job = jobs.define("Job", () => ({ start: async () => null }));

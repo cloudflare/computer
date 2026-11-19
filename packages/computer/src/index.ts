@@ -133,15 +133,18 @@ export type {
 export { unsafeToRepeat } from "./runtime/replay-safety";
 export {
   createCodemodeModule,
+  fallback,
   field,
   promised,
   readable,
   writable,
   type CodemodeContextScopeEnd,
+  type CodemodeFallback,
   type CodemodeMember,
   type CodemodeMemberKind,
   type CodemodeModule,
   type CodemodeModuleBuilder,
+  type CodemodeModuleExports,
   type CodemodeModuleOptions,
   type CodemodeObjectConstructor,
   type CodemodeObjectMethods,
