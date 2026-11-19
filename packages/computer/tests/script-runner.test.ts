@@ -3475,6 +3475,34 @@ describe("exported codemode objects", () => {
     ).toMatchObject({ status: "completed", value: "main" });
   });
 
+  it("reads objects in fields, of exported objects and of returned ones", async () => {
+    expect(
+      await run(
+        "exports-nested",
+        `
+          import { main, connect } from "codemode:test-objects";
+          export default async function () {
+            const linear = await connect("linear");
+            return {
+              exported: [main.$.server, await main.$.describe("list_issues")],
+              returned: [linear.name, linear.$.server, await linear.$.describe("x")],
+              same: main.$ === main.$,
+              json: JSON.stringify(main.$),
+            };
+          }
+        `,
+      ),
+    ).toMatchObject({
+      status: "completed",
+      value: {
+        exported: ["main", "main has list_issues"],
+        returned: ["linear", "linear", "linear has x"],
+        same: true,
+        json: "{}",
+      },
+    });
+  });
+
   it("keeps an exported object working after code disposes it", async () => {
     expect(
       await run(

@@ -697,9 +697,12 @@ function capabilitiesModule(maxCapabilityBytes: number) {
     export function objectFrom(objects) {
       return reviveObjects({ [objectMarker]: 0 }, objects);
     }
+    // Every proxy is made before any field is revived, so a field's marker can point at any
+    // object in the response.
     function reviveObjects(value, objects) {
-      const proxies = objects.map((object) =>
-        objectProxy(String(object.ref), object.members, object.fields, object.fallback, object.methods),
+      const fields = [];
+      const proxies = objects.map((object, index) =>
+        objectProxy(String(object.ref), object.members, () => fields[index], object.fallback, object.methods),
       );
       const visit = (item) => {
         if (Array.isArray(item)) return item.map(visit);
@@ -716,6 +719,9 @@ function capabilitiesModule(maxCapabilityBytes: number) {
         }
         return copy;
       };
+      objects.forEach((object, index) => {
+        fields[index] = object.fields == null ? object.fields : visit(object.fields);
+      });
       return visit(value);
     }
     // An object's fields are its values; its promises and streams are made the first time code
@@ -723,7 +729,7 @@ function capabilitiesModule(maxCapabilityBytes: number) {
     // past its deadline answers to say so, and is made again. An object with a fallback sends
     // any other key but its own methods to it, as \`@any:\` with the key first. An exported
     // object lasts as long as the backend, so disposing it does nothing.
-    function objectProxy(ref, members, fields, fallback, methodNames) {
+    function objectProxy(ref, members, fieldsOf, fallback, methodNames) {
       const exported = ref.includes("#export-");
       let released;
       const release = () => {
@@ -785,6 +791,7 @@ function capabilitiesModule(maxCapabilityBytes: number) {
           if (typeof key !== "string" || key === "then" || key === "toJSON" || key === "constructor") {
             return undefined;
           }
+          const fields = fieldsOf();
           if (fields != null && Object.hasOwn(fields, key)) return fields[key];
           if (members != null && Object.hasOwn(members, key)) return member(key, members[key]);
           let method = methods.get(key);

@@ -539,7 +539,7 @@ const Proc = procs.define("Proc", ({ id, pid }) => ({
 }));
 ```
 
-- **`field(value)`** travels with the object, so reading it makes no host call. Its value must be something a result could hold, and can't be another object.
+- **`field(value)`** travels with the object, so reading it makes no host call. Its value must be something a result could hold. It can hold other objects from the same module, anywhere in it, such as a server's client in `$: field(Client({ name }))`, and code reads each as an object of its own, `server.$.describe()`. They travel with it, each with its own state, so the journal can rebuild every one. An object whose fields lead back to itself is refused.
 - **`promised(settle)`** runs `settle` on the host the first time code reads the property. The backend then waits for it across as many host calls as it takes: a call about to reach its deadline answers "not yet", and the isolate calls again. So a promise that settles after `maxHostCallMs` still arrives, and code just awaits it.
 - **`readable(open)`** opens the host stream on the first read. Its chunks travel as host calls made only as code reads, so backpressure reaches the host stream. A chunk larger than one call can carry arrives in pieces.
 - **`writable(open)`** opens the host stream on the first write. A write is accepted once the host stream has room, and closing or aborting reaches the host stream. A write's failure shows on the next write or the close.

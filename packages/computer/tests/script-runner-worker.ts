@@ -432,12 +432,20 @@ const testStreams = streamsModule.module({
 });
 
 // Exported objects: `main` and `other` are Servers, like an MCP host's, with a field, a method,
-// and a fallback that answers any tool name. Each call is counted.
+// a fallback that answers any tool name, and a Client of their own in `$`. Each call is counted.
 const objectsModule = createCodemodeModule({
   description: "Test objects: `main` and `other` answer any tool.",
 });
+const TestClient = objectsModule.define("Client", ({ name }: { name: string }) => ({
+  server: field(name),
+  describe: async ([tool]) => {
+    countCall(`describe ${name}`);
+    return `${name} has ${String(tool)}`;
+  },
+}));
 const TestServer = objectsModule.define("Server", ({ name }: { name: string }) => ({
   name: field(name),
+  $: field(TestClient({ name })),
   ping: async () => {
     countCall(`ping ${name}`);
     return `pong ${name}`;
@@ -451,6 +459,7 @@ const testObjects = objectsModule.module({
   main: TestServer({ name: "main" }),
   other: TestServer({ name: "other" }),
   plain: async () => "plain",
+  connect: async ([name]) => TestServer({ name: String(name) }),
 });
 
 // The Worker Loader resolves imports differently under the legacy and

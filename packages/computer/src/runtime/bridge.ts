@@ -1955,6 +1955,9 @@ function encodeCodemodeValue(
       if (info.owner !== owner) {
         throw new Error(`${specifier} returned an object from another module.`);
       }
+      // An object in its own fields, however deep, would describe itself forever.
+      if (seen.has(item as object)) throw new Error("Host module values must be acyclic.");
+      seen.add(item as object);
       const ref = `${specifier}#${refBase}:${objects.length}`;
       const state = snapshotState(info.kind, info.state ?? null);
       const descriptor: {
@@ -1969,21 +1972,17 @@ function encodeCodemodeValue(
       const index = objects.length;
       objects.push(descriptor);
       built.push([ref, item as object]);
-      // Its fields go with it, checked as a result's values are; the isolate builds its other
-      // members from their kinds.
+      // Its fields go with it, checked as a result's values are. An object in a field is listed
+      // after it, with the next index, and the field holds its marker. The isolate builds the
+      // object's other members from their kinds.
       for (const [name, value] of Object.entries(item as object)) {
         const member = codemodeMember(value);
         if (member === undefined) continue;
         const kind = codemodeMemberKind(member);
         if (kind === "field") {
-          const before = objects.length;
-          const field = visit((member as Extract<CodemodeMember, { value: unknown }>).value);
-          if (objects.length !== before) {
-            throw new Error(
-              `Codemode object ${JSON.stringify(info.kind)}'s field ${JSON.stringify(name)} can't hold another object.`,
-            );
-          }
-          (descriptor.fields ??= {})[name] = field;
+          (descriptor.fields ??= {})[name] = visit(
+            (member as Extract<CodemodeMember, { value: unknown }>).value,
+          );
         } else if (kind !== undefined) {
           (descriptor.members ??= {})[name] = kind;
         }
@@ -2006,6 +2005,7 @@ function encodeCodemodeValue(
           .filter(([, member]) => typeof member === "function")
           .map(([name]) => name);
       }
+      seen.delete(item as object);
       return { [CODEMODE_OBJECT_MARKER]: index };
     }
     if (

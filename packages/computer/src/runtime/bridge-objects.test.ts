@@ -291,3 +291,110 @@ describe("WorkspaceRuntimeBridge fallback members", () => {
     );
   });
 });
+
+// A Server whose `$` field is a Client, an object of its own, as an MCP host's might be.
+function nestedModule() {
+  const events: string[] = [];
+  const tools = createCodemodeModule();
+  const Client = tools.define("Client", ({ name }: { name: string }) => ({
+    server: field(name),
+    describe: async ([tool]: readonly unknown[]) => {
+      events.push(`describe ${name} ${String(tool)}`);
+      return `${name}.${String(tool)}`;
+    },
+  }));
+  const Server = tools.define("Server", ({ name }: { name: string }) => ({
+    $: field(Client({ name })),
+    nested: field({ clients: [Client({ name: `${name}-a` })] }),
+  }));
+  const module = tools.module({
+    github: Server({ name: "github" }),
+    connect: async ([name]) => Server({ name: String(name) }),
+  });
+  return { events, module };
+}
+
+describe("WorkspaceRuntimeBridge objects in fields", () => {
+  it("describes an exported object's field objects with the next indexes", () => {
+    const { exports } = setup(nestedModule().module);
+    expect(exports.get("github")).toEqual([
+      {
+        ref: "codemode:tools#export-github:0",
+        kind: "Server",
+        state: { name: "github" },
+        fields: { $: { [OBJECT_MARKER]: 1 }, nested: { clients: [{ [OBJECT_MARKER]: 2 }] } },
+      },
+      {
+        ref: "codemode:tools#export-github:1",
+        kind: "Client",
+        state: { name: "github" },
+        fields: { server: "github" },
+      },
+      {
+        ref: "codemode:tools#export-github:2",
+        kind: "Client",
+        state: { name: "github-a" },
+        fields: { server: "github-a" },
+      },
+    ]);
+  });
+
+  it("calls an object in an exported object's field", async () => {
+    const { events, module } = nestedModule();
+    const { bridge } = setup(module);
+    expect(
+      result(await bridge.call("host/codemode:tools#export-github:1.describe", ["list"])),
+    ).toBe("github.list");
+    expect(events).toEqual(["describe github list"]);
+  });
+
+  it("lists a returned object's field objects beside it", async () => {
+    const { bridge } = setup(nestedModule().module);
+    const response = await bridge.call("host/codemode:tools.connect", ["linear"]);
+    expect(result(response)).toEqual({ [OBJECT_MARKER]: 0 });
+    expect(response).toMatchObject({
+      objects: [
+        { ref: "codemode:tools#c1:0", kind: "Server", fields: { $: { [OBJECT_MARKER]: 1 } } },
+        { ref: "codemode:tools#c1:1", kind: "Client", fields: { server: "linear" } },
+        { ref: "codemode:tools#c1:2", kind: "Client", fields: { server: "linear-a" } },
+      ],
+    });
+    expect(result(await bridge.call("host/codemode:tools#c1:1.describe", ["x"]))).toBe("linear.x");
+  });
+
+  it("rebuilds a field's object from its state after a restart", async () => {
+    const { events, module } = nestedModule();
+    const memory = memoryJournal();
+    const first = setup(module, { journal: memory.journal }).bridge;
+    const ref = (
+      (await first.call("host/codemode:tools.connect", ["linear"])) as {
+        objects: Array<{ ref: string }>;
+      }
+    ).objects[1]?.ref;
+    memory.restart();
+    const second = setup(module, { journal: memory.journal }).bridge;
+    await second.call("host/codemode:tools.connect", ["linear"]);
+    expect(result(await second.call(`host/${String(ref)}.describe`, ["y"]))).toBe("linear.y");
+    expect(events).toEqual(["describe linear y"]);
+  });
+
+  it("refuses an object whose fields lead back to it", async () => {
+    const tools = createCodemodeModule();
+    const Node = tools.define("Node", () => ({ next: field(null) }));
+    const loop = Node({});
+    (loop as Record<string, unknown>).next = field(loop);
+    const { bridge } = setup(tools.module({ loop: async () => loop }));
+    expect(errorOf(await bridge.call("host/codemode:tools.loop", []))).toMatch(/acyclic/);
+  });
+
+  it("refuses a field holding an object from another module", async () => {
+    const other = createCodemodeModule();
+    const Foreign = other.define("Foreign", () => ({ go: async () => null }));
+    const tools = createCodemodeModule();
+    const Holder = tools.define("Holder", () => ({ foreign: field(Foreign({})) }));
+    const { bridge } = setup(tools.module({ hold: async () => Holder({}) }));
+    expect(errorOf(await bridge.call("host/codemode:tools.hold", []))).toMatch(
+      /object from another module/,
+    );
+  });
+});
