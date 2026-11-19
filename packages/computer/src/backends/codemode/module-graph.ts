@@ -745,11 +745,26 @@ function capabilitiesModule(maxCapabilityBytes: number) {
           if (!waiting(answer)) return answer;
         }
       };
+      const guarded = (op, args) =>
+        released !== undefined ? Promise.reject(disposedError()) : call(namespace, op, args);
+      // A callable member is a function, with its methods as properties. \`prefix\` goes before
+      // the arguments: the key, for a fallback's member.
+      const callableFunction = (op, prefix, shape) => {
+        const fn = (...args) => guarded(op, [...prefix, ...args]);
+        const path = op.endsWith(":") ? op : op + "/";
+        for (const name of Object.keys(shape?.members ?? {})) {
+          const method = (...args) => guarded(path + name, [...prefix, ...args]);
+          Object.defineProperty(fn, name, { value: method, enumerable: true, configurable: true, writable: true });
+        }
+        return fn;
+      };
       const made = new Map();
       const member = (key, kind) => {
         if (made.has(key)) return made.get(key);
         let value;
-        if (kind === "promise") {
+        if (kind?.kind === "callable") {
+          value = callableFunction("@call:" + key, [], kind);
+        } else if (kind === "promise") {
           value = memberCall("await", key, [], (answer) => answer?.done === false).then((answer) => answer.value);
           // Rejects for code that awaits it, and isn't unhandled for code that doesn't.
           value.catch(() => {});
@@ -796,13 +811,10 @@ function capabilitiesModule(maxCapabilityBytes: number) {
           if (members != null && Object.hasOwn(members, key)) return member(key, members[key]);
           let method = methods.get(key);
           if (method === undefined) {
-            const viaFallback = fallback != null && !(methodNames ?? []).includes(key);
-            method = (...args) =>
-              released !== undefined
-                ? Promise.reject(new Error("This object was disposed, so its methods can't be called."))
-                : viaFallback
-                  ? call(namespace, "@any:", [key, ...args])
-                  : call("host/" + ref, key, args);
+            method =
+              fallback != null && !(methodNames ?? []).includes(key)
+                ? callableFunction("@any:", [key], fallback)
+                : (...args) => guarded(key, args);
             methods.set(key, method);
           }
           return method;

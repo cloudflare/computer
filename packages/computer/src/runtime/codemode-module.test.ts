@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  callable,
+  codemodeMemberKind,
   codemodeModuleDefinition,
   codemodeObjectInfo,
   createCodemodeModule,
@@ -215,6 +217,29 @@ describe("createCodemodeModule", () => {
       const definition = codemodeModuleDefinition(jobs.module({ a: async () => null }));
       expect(definition?.kinds.get("Job")).toBeTypeOf("function");
       expect(Job.kind).toBe("Job");
+    });
+  });
+
+  describe("callable", () => {
+    it("makes a member that is a method with methods of its own", () => {
+      const list = callable(async () => "page", { all: async () => "all" });
+      expect(codemodeMemberKind(list)).toBe("callable");
+    });
+
+    it("refuses a call that isn't a function", () => {
+      expect(() => callable("nope" as never)).toThrow(/callable\(\) takes a function/);
+    });
+
+    it("refuses a sub-member that isn't a method", () => {
+      expect(() => callable(async () => null, { all: "nope" as never })).toThrow(
+        /member "all" must be a method/,
+      );
+    });
+
+    it("refuses a sub-member that isn't named like an identifier", () => {
+      expect(() => callable(async () => null, { "not-ok": async () => null })).toThrow(
+        /member "not-ok" must be named like a JavaScript identifier/,
+      );
     });
   });
 

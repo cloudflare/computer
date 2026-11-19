@@ -20,7 +20,8 @@ const OBJECT = Symbol.for("@cloudflare/computer/codemode-object");
 /**
  * The key of an object's fallback: a function that answers any key that isn't one of the
  * object's fields or members, such as a tool name only known at run time. It takes the key and
- * returns the member for it: a method. Every key it answers must get the same kind of member.
+ * returns the member for it: a method, or a `callable()`. Every key it answers must get the same
+ * kind of member, with the same methods.
  *
  * ```ts
  * const Server = tools.define("Server", ({ name }) => ({
@@ -91,8 +92,9 @@ export interface WorkspaceModuleScope extends WorkspaceModuleExecution {
 const MEMBER = Symbol.for("@cloudflare/computer/codemode-member");
 
 /**
- * An object member that isn't a method: a value, a promise or a stream. Make one with `field()`,
- * `promised()`, `readable()` or `writable()`.
+ * An object member that isn't a plain method: a value, a promise, a stream, or a method with
+ * methods of its own. Make one with `field()`, `promised()`, `readable()`, `writable()` or
+ * `callable()`.
  */
 export type CodemodeMember =
   | { readonly [MEMBER]: "field"; readonly value: unknown }
@@ -111,6 +113,11 @@ export type CodemodeMember =
       readonly open: (
         ctx: WorkspaceModuleCallContext,
       ) => WritableStream<Uint8Array> | Promise<WritableStream<Uint8Array>>;
+    }
+  | {
+      readonly [MEMBER]: "callable";
+      readonly call: WorkspaceModuleFunction;
+      readonly members: Readonly<Record<string, WorkspaceModuleFunction>>;
     };
 
 /** What a member is, as an object's descriptor names it. */
@@ -167,6 +174,34 @@ export function writable(
   return Object.freeze({ [MEMBER]: "writable" as const, open });
 }
 
+/**
+ * A method that has methods of its own, such as a tool that returns one page, with `all` to
+ * return every page. In code it's a function, `list(args)`, with its methods as properties,
+ * `list.all(args)`. Each is called as `(args, ctx)`, like any method, in a host call of its own.
+ */
+export function callable(
+  call: WorkspaceModuleFunction,
+  members: Readonly<Record<string, WorkspaceModuleFunction>> = {},
+): CodemodeMember {
+  if (typeof call !== "function") throw new TypeError("callable() takes a function.");
+  for (const [name, member] of Object.entries(members)) {
+    // A member's name travels in the host calls that use it, which split on ".", ":" and "/".
+    if (!IDENTIFIER.test(name)) {
+      throw new Error(
+        `callable()'s member ${JSON.stringify(name)} must be named like a JavaScript identifier.`,
+      );
+    }
+    if (typeof member !== "function") {
+      throw new TypeError(`callable()'s member ${JSON.stringify(name)} must be a method.`);
+    }
+  }
+  return Object.freeze({
+    [MEMBER]: "callable" as const,
+    call,
+    members: Object.freeze({ ...members }),
+  });
+}
+
 /** The member a value is, or undefined for a method or anything else. */
 export function codemodeMember(value: unknown): CodemodeMember | undefined {
   return typeof value === "object" &&
@@ -192,8 +227,11 @@ export type CodemodeObjectMethods = Readonly<
   readonly [fallback]?: CodemodeFallback;
 };
 
-/** An object's fallback: the member for a key the object doesn't otherwise have. */
-export type CodemodeFallback = (key: string) => WorkspaceModuleFunction;
+/**
+ * An object's fallback: the member for a key the object doesn't otherwise have, a method or a
+ * `callable()`.
+ */
+export type CodemodeFallback = (key: string) => WorkspaceModuleFunction | CodemodeMember;
 
 /**
  * What a codemode module exports: functions, called as `(args, ctx)`, and objects made by the

@@ -132,6 +132,7 @@ export type {
 } from "./runtime/types";
 export { unsafeToRepeat } from "./runtime/replay-safety";
 export {
+  callable,
   createCodemodeModule,
   fallback,
   field,

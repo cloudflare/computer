@@ -574,7 +574,7 @@ An exported object must come from one of the same builder's kinds. `module()` ke
 
 ##### Fallback members
 
-An object can answer keys it doesn't know until run time, such as a server's tool names, with a `fallback`. It takes the key and returns the method for it:
+An object can answer keys it doesn't know until run time, such as a server's tool names, with a `fallback`. It takes the key and returns the method for it, or a callable (below):
 
 ```ts
 import { createCodemodeModule, fallback } from "@cloudflare/computer";
@@ -591,6 +591,34 @@ await github["files.read"]({ path });   // keys needn't be identifiers
 ```
 
 Code reaches the fallback for any key that isn't one of the object's fields, members or own methods. The key travels as the call's first argument, `host/<ref>.@any:` with `[key, ...args]`, so a key may hold dots or dashes. The fallback isn't journaled; it's asked again, on the object rebuilt from its state, for each call. It's also asked for one key it may not know when its object is described, to learn what it answers with, so it must answer any key, and fail when the member is called rather than when it's made. Every key must get the same kind of member, and the host refuses a call whose member isn't. `then`, `toJSON` and `constructor` never reach the fallback, so awaiting, logging or serializing an object still makes no host call; reach a tool with one of those names another way, such as a method that takes the tool's name. An object without a fallback works as before: an unknown key is a method by that name, which the host refuses when the object has no such method.
+
+##### Callable members
+
+A member can be a method with methods of its own, made with `callable(call, methods)`. In code it's a function, with its methods as properties, so one tool can return a page by default and every page with `all`:
+
+```ts
+import { callable } from "@cloudflare/computer";
+
+const Resources = tools.define("Resources", () => ({
+  list: callable(listPage, { all: listAll }),
+}));
+const Server = tools.define("Server", ({ name }) => ({
+  [fallback]: (tool) =>
+    callable((args, ctx) => mcp.call(name, tool, args[0], ctx), {
+      raw: (args, ctx) => mcp.raw(name, tool, args[0], ctx),
+      all: (args, ctx) => pages.all(name, tool, args[0], ctx),
+    }),
+}));
+```
+
+```js
+await resources.list();
+await resources.list.all();
+await github.list_issues.all({ owner, repo });
+typeof github.list_issues;       // "function"
+```
+
+Each call is a host call of its own, journaled and replayed like any method: `@call:list` and `@call:list/all` for a named member, `@any:` and `@any:all` with the key first for a fallback's. The function is made once per object and key, its methods' names must be JavaScript identifiers, and it has no `then`, so awaiting it without calling it makes no host call. A fallback that answers with a callable must give every key one with the same methods.
 
 `context(name, create)` adds `ctx[name]` to every function and method in the module. Without options it's made once, when the backend connects, from the services a factory gets. With `{ scoped: true }` it's made once for each scope of a run, from `({ id, metadata, signal }, host)`, the first time a method reads it, and `ctx[name]` is then a promise of the value:
 

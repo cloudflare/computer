@@ -15,6 +15,7 @@ import {
 } from "./bridge";
 import type { WorkspaceRuntimeCapability } from "./capability";
 import {
+  callable,
   type CodemodeModule,
   codemodeModuleDefinition,
   createCodemodeModule,
@@ -395,6 +396,136 @@ describe("WorkspaceRuntimeBridge objects in fields", () => {
     const { bridge } = setup(tools.module({ hold: async () => Holder({}) }));
     expect(errorOf(await bridge.call("host/codemode:tools.hold", []))).toMatch(
       /object from another module/,
+    );
+  });
+});
+
+// Resources whose `list` pages by default and has `all`, and a Server whose fallback answers
+// every tool with a callable that has `raw` and `all`.
+function callableModule() {
+  const events: string[] = [];
+  const tools = createCodemodeModule();
+  const Resources = tools.define("Resources", () => ({
+    list: callable(
+      async ([params]) => {
+        events.push("list");
+        return { page: params ?? null };
+      },
+      {
+        all: async () => {
+          events.push("list.all");
+          return ["every"];
+        },
+      },
+    ),
+    plain: field(1),
+  }));
+  const Server = tools.define("Server", ({ name }: { name: string }) => ({
+    [fallback]: (tool: string) =>
+      callable(
+        async (args) => {
+          events.push(`${name}.${tool}`);
+          return { call: tool, args: [...args] };
+        },
+        {
+          raw: async (args) => ({ raw: tool, args: [...args] }),
+          all: async (args) => {
+            events.push(`${name}.${tool}.all`);
+            return { all: tool, args: [...args] };
+          },
+        },
+      ),
+  }));
+  const module = tools.module({ resources: Resources({}), github: Server({ name: "github" }) });
+  return { events, module };
+}
+
+describe("WorkspaceRuntimeBridge callable members", () => {
+  it("describes a callable member and a callable fallback with their methods", () => {
+    const { exports } = setup(callableModule().module);
+    expect(exports.get("resources")?.[0]).toMatchObject({
+      members: { list: { kind: "callable", members: { all: "method" } } },
+      fields: { plain: 1 },
+    });
+    expect(exports.get("github")?.[0]).toMatchObject({
+      fallback: { kind: "callable", members: { raw: "method", all: "method" } },
+      methods: [],
+    });
+  });
+
+  it("calls a callable member, and its methods by path", async () => {
+    const { events, module } = callableModule();
+    const { bridge } = setup(module);
+    const ref = "host/codemode:tools#export-resources:0";
+    expect(result(await bridge.call(`${ref}.@call:list`, [{ cursor: "a" }]))).toEqual({
+      page: { cursor: "a" },
+    });
+    expect(result(await bridge.call(`${ref}.@call:list/all`, []))).toEqual(["every"]);
+    expect(events).toEqual(["list", "list.all"]);
+  });
+
+  it("calls a fallback's callable, and its methods, with the key first", async () => {
+    const { module } = callableModule();
+    const { bridge } = setup(module);
+    const ref = "host/codemode:tools#export-github:0";
+    expect(result(await bridge.call(`${ref}.@any:`, ["list_issues", 1]))).toEqual({
+      call: "list_issues",
+      args: [1],
+    });
+    expect(result(await bridge.call(`${ref}.@any:raw`, ["files.read", 2]))).toEqual({
+      raw: "files.read",
+      args: [2],
+    });
+    expect(result(await bridge.call(`${ref}.@any:all`, ["list_issues", 3]))).toEqual({
+      all: "list_issues",
+      args: [3],
+    });
+  });
+
+  it("refuses a method a callable doesn't have", async () => {
+    const { bridge } = setup(callableModule().module);
+    expect(
+      errorOf(await bridge.call("host/codemode:tools#export-resources:0.@call:list/nope", [])),
+    ).toMatch(/Unknown Workspace host module call/);
+    expect(
+      errorOf(await bridge.call("host/codemode:tools#export-github:0.@any:nope", ["x"])),
+    ).toMatch(/Unknown Workspace host module call/);
+  });
+
+  it("refuses @call on a member that isn't callable", async () => {
+    const { bridge } = setup(callableModule().module);
+    expect(
+      errorOf(await bridge.call("host/codemode:tools#export-resources:0.@call:plain", [])),
+    ).toMatch(/has no callable member "plain"/);
+  });
+
+  it("answers a replayed callable call from the journal", async () => {
+    const { events, module } = callableModule();
+    const memory = memoryJournal();
+    const first = setup(module, { journal: memory.journal }).bridge;
+    await first.call("host/codemode:tools#export-github:0.@any:all", ["list_issues", 1]);
+    memory.restart();
+    const second = setup(module, { journal: memory.journal }).bridge;
+    expect(
+      result(await second.call("host/codemode:tools#export-github:0.@any:all", ["list_issues", 1])),
+    ).toEqual({ all: "list_issues", args: [1] });
+    expect(events).toEqual(["github.list_issues.all"]);
+  });
+
+  it("refuses a key whose callable has other methods than the fallback promised", async () => {
+    const tools = createCodemodeModule();
+    const Odd = tools.define("Odd", () => ({
+      [fallback]: (key: string) =>
+        key === "odd"
+          ? callable(async () => "odd")
+          : callable(async () => "even", { all: async () => [] }),
+    }));
+    const { bridge } = setup(tools.module({ odd: Odd({}) }));
+    expect(result(await bridge.call("host/codemode:tools#export-odd:0.@any:", ["even"]))).toBe(
+      "even",
+    );
+    expect(errorOf(await bridge.call("host/codemode:tools#export-odd:0.@any:", ["odd"]))).toMatch(
+      /different shape/,
     );
   });
 });

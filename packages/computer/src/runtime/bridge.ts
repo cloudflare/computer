@@ -45,7 +45,7 @@ export interface CodemodeObjectDescriptor {
   readonly kind: string;
   readonly state?: unknown;
   /** Members that aren't methods, by name: what the isolate builds for each. */
-  readonly members?: Readonly<Record<string, Exclude<CodemodeMemberKind, "field">>>;
+  readonly members?: Readonly<Record<string, CodemodeDescribedMember>>;
   /** Field values, by name. */
   readonly fields?: Readonly<Record<string, unknown>>;
   /** What the object's fallback answers any other key with. Only an object with one has it. */
@@ -54,8 +54,22 @@ export interface CodemodeObjectDescriptor {
   readonly methods?: readonly string[];
 }
 
-/** What a fallback answers with: a method, called as `@any:` with the key first. */
-export type CodemodeMemberShape = "method";
+/**
+ * What a member that's called is: a method, or a callable with methods of its own, which the
+ * isolate makes a function with them as its properties.
+ */
+export type CodemodeMemberShape = "method" | CodemodeCallableShape;
+
+/** A callable member: a method whose own methods are listed by name. */
+export interface CodemodeCallableShape {
+  readonly kind: "callable";
+  readonly members: Readonly<Record<string, "method">>;
+}
+
+/** A member as an object's descriptor lists it. */
+export type CodemodeDescribedMember =
+  | Exclude<CodemodeMemberKind, "field" | "callable">
+  | CodemodeCallableShape;
 
 /**
  * The descriptors of a codemode module's exported objects, by export name. An exported object's
@@ -117,10 +131,11 @@ const MEMBER_OPS = {
   abort: "writable",
 } as const satisfies Record<string, Exclude<CodemodeMemberKind, "field">>;
 type MemberOp = keyof typeof MEMBER_OPS;
-// Member operations that call a method: `@any:` calls the fallback's member for the key that
-// comes first in the arguments.
-const CALL_OPS = new Set(["any"]);
-type CallOp = "any";
+// Member operations that call a method. `@call:<member>` calls a callable member, and
+// `@call:<member>/<method>` one of its methods. `@any:` and `@any:<method>` do the same for the
+// fallback's member for the key that comes first in the arguments.
+const CALL_OPS = new Set(["any", "call"]);
+type CallOp = "any" | "call";
 
 /** The member operation a call name is, if it is one. */
 function memberOp(name: string): { op: MemberOp | CallOp; member: string } | undefined {
@@ -920,7 +935,7 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
     const op = memberOp(name);
     let fn: unknown;
     if (op !== undefined && target !== specifier) {
-      if (op.op !== "any") {
+      if (!CALL_OPS.has(op.op)) {
         return this.#memberCall(
           specifier,
           runtime,
@@ -932,8 +947,7 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
           context,
         );
       }
-      fn = fallbackMember(target, receiver, args);
-      args = args.slice(1);
+      ({ fn, args } = callTarget(target, receiver, op as { op: CallOp; member: string }, args));
     } else {
       const methodName = name.slice(name.lastIndexOf(".") + 1);
       fn = Object.hasOwn(receiver, methodName) ? receiver[methodName] : undefined;
@@ -1910,8 +1924,11 @@ function fallbackMember(
     throw new TypeError("A call to a codemode object's fallback takes a key first.");
   }
   const member: unknown = answer.call(receiver, key);
-  const promised = answer.call(receiver, FALLBACK_PROBE);
-  if (memberShape(member) === undefined || memberShape(member) !== memberShape(promised)) {
+  const shape = memberShape(member);
+  if (
+    shape === undefined ||
+    !sameShape(shape, memberShape(answer.call(receiver, FALLBACK_PROBE)))
+  ) {
     throw new Error(
       `Codemode object ${JSON.stringify(ref)}'s fallback answered ${JSON.stringify(key)} with a different shape than it promised.`,
     );
@@ -1923,9 +1940,56 @@ function fallbackMember(
 // answers. A fallback must answer any key.
 const FALLBACK_PROBE = "fallback";
 
-// The shape of a member a fallback answers with, or undefined for one it can't.
+// The shape of a member that's called, or undefined for one that isn't.
 function memberShape(member: unknown): CodemodeMemberShape | undefined {
-  return typeof member === "function" ? "method" : undefined;
+  if (typeof member === "function") return "method";
+  const value = codemodeMember(member);
+  if (codemodeMemberKind(value) !== "callable" || value === undefined) return undefined;
+  const { members } = value as Extract<CodemodeMember, { members: unknown }>;
+  return {
+    kind: "callable",
+    members: Object.fromEntries(Object.keys(members).map((name) => [name, "method" as const])),
+  };
+}
+
+// Whether two shapes describe the same member, whatever order their methods are listed in.
+function sameShape(a: CodemodeMemberShape, b: CodemodeMemberShape | undefined): boolean {
+  if (typeof a === "string" || typeof b === "string" || b === undefined) return a === b;
+  const names = Object.keys(a.members);
+  return (
+    names.length === Object.keys(b.members).length &&
+    names.every((name) => b.members[name] === a.members[name])
+  );
+}
+
+// The method a `@call` or `@any` call names, and the arguments it's called with.
+function callTarget(
+  ref: string,
+  receiver: Readonly<Record<string, unknown>>,
+  { op, member: path }: { op: CallOp; member: string },
+  args: unknown[],
+): { fn: unknown; args: unknown[] } {
+  if (op === "any") {
+    return { fn: methodOf(fallbackMember(ref, receiver, args), path), args: args.slice(1) };
+  }
+  const slash = path.indexOf("/");
+  const name = slash === -1 ? path : path.slice(0, slash);
+  const member = Object.hasOwn(receiver, name) ? receiver[name] : undefined;
+  if (codemodeMemberKind(member) !== "callable") {
+    throw new Error(
+      `Codemode object ${JSON.stringify(ref)} has no callable member ${JSON.stringify(name)}.`,
+    );
+  }
+  return { fn: methodOf(member, slash === -1 ? "" : path.slice(slash + 1)), args };
+}
+
+// A member's method by name, `""` for the member itself, or undefined if it has none.
+function methodOf(member: unknown, name: string): unknown {
+  if (typeof member === "function") return name === "" ? member : undefined;
+  if (codemodeMemberKind(member) !== "callable") return undefined;
+  const { call, members } = member as Extract<CodemodeMember, { members: unknown }>;
+  if (name === "") return call;
+  return Object.hasOwn(members, name) ? members[name] : undefined;
 }
 
 // How values that aren't plain data are encoded: as they are in a run that doesn't replay; as
@@ -1964,7 +2028,7 @@ function encodeCodemodeValue(
         ref: string;
         kind: string;
         state: unknown;
-        members?: Record<string, Exclude<CodemodeMemberKind, "field">>;
+        members?: Record<string, CodemodeDescribedMember>;
         fields?: Record<string, unknown>;
         fallback?: CodemodeMemberShape;
         methods?: string[];
@@ -1983,6 +2047,8 @@ function encodeCodemodeValue(
           (descriptor.fields ??= {})[name] = visit(
             (member as Extract<CodemodeMember, { value: unknown }>).value,
           );
+        } else if (kind === "callable") {
+          (descriptor.members ??= {})[name] = memberShape(member) as CodemodeCallableShape;
         } else if (kind !== undefined) {
           (descriptor.members ??= {})[name] = kind;
         }
@@ -1997,7 +2063,7 @@ function encodeCodemodeValue(
         const shape = memberShape(answer.call(item, FALLBACK_PROBE));
         if (shape === undefined) {
           throw new Error(
-            `Codemode object ${JSON.stringify(info.kind)}'s fallback must answer with a method.`,
+            `Codemode object ${JSON.stringify(info.kind)}'s fallback must answer with a method or a callable().`,
           );
         }
         descriptor.fallback = shape;

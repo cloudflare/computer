@@ -13,6 +13,7 @@ import type {
   WorkspaceStub,
 } from "../src/index";
 import {
+  callable,
   createCodemodeModule,
   fallback,
   field,
@@ -450,15 +451,35 @@ const TestServer = objectsModule.define("Server", ({ name }: { name: string }) =
     countCall(`ping ${name}`);
     return `pong ${name}`;
   },
-  [fallback]: (tool: string) => async (args: readonly unknown[]) => {
-    countCall(`tool ${name}.${tool}`);
-    return { tool, args: [...args] };
-  },
+  [fallback]: (tool: string) =>
+    callable(
+      async (args) => {
+        countCall(`tool ${name}.${tool}`);
+        return { tool, args: [...args] };
+      },
+      {
+        raw: async (args) => {
+          countCall(`raw ${name}.${tool}`);
+          return { raw: tool, args: [...args] };
+        },
+        all: async (args) => {
+          countCall(`all ${name}.${tool}`);
+          return { all: tool, args: [...args] };
+        },
+      },
+    ),
+}));
+// A catalog whose `list` returns a page, or with `all` every item.
+const TestCatalog = objectsModule.define("Catalog", () => ({
+  list: callable(async ([cursor]) => ({ page: cursor ?? "first" }), {
+    all: async () => ["a", "b"],
+  }),
 }));
 const testObjects = objectsModule.module({
   main: TestServer({ name: "main" }),
   other: TestServer({ name: "other" }),
   plain: async () => "plain",
+  catalog: TestCatalog({}),
   connect: async ([name]) => TestServer({ name: String(name) }),
 });
 

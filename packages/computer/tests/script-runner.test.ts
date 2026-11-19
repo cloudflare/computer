@@ -3503,6 +3503,40 @@ describe("exported codemode objects", () => {
     });
   });
 
+  it("calls callable members, and their methods", async () => {
+    expect(
+      await run(
+        "exports-callable",
+        `
+          import { main, catalog } from "codemode:test-objects";
+          export default async function () {
+            const tool = main.list_issues;
+            return {
+              types: [typeof tool, typeof tool.all, typeof tool.raw, typeof catalog.list, typeof tool.then],
+              call: await tool({ page: 1 }),
+              raw: await tool.raw({ page: 2 }),
+              all: await main["files.read"].all({ path: "x" }),
+              list: [await catalog.list(), await catalog.list("c2"), await catalog.list.all()],
+              same: main.list_issues === tool,
+              awaited: (await tool) === tool,
+            };
+          }
+        `,
+      ),
+    ).toMatchObject({
+      status: "completed",
+      value: {
+        types: ["function", "function", "function", "function", "undefined"],
+        call: { tool: "list_issues", args: [{ page: 1 }] },
+        raw: { raw: "list_issues", args: [{ page: 2 }] },
+        all: { all: "files.read", args: [{ path: "x" }] },
+        list: [{ page: "first" }, { page: "c2" }, ["a", "b"]],
+        same: true,
+        awaited: true,
+      },
+    });
+  });
+
   it("keeps an exported object working after code disposes it", async () => {
     expect(
       await run(
