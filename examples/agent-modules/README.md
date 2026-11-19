@@ -156,4 +156,13 @@ each iterator it closes early, so a test can tell what a replay didn't send agai
 
 - [`interface.test.ts`](test/interface.test.ts): every part of `agent` and `agent:tools`, the
   approval flow, the HTTP routes and the description a model sees.
-
+- [`replay.test.ts`](test/replay.test.ts): pauses in the middle of `.pages()` and `.all()`,
+  approvals asked for inside `next()`, iterators kept across a pause, restarts while waiting
+  and while a call is in flight, `break` and `return()`, nested and concurrent iterators.
+- [`edges.test.ts`](test/edges.test.ts): tool names such as `__proto__`, `hasOwnProperty`, `123`,
+  `résumé`, `a.b-c` and `""`; reserved keys and symbols; what `typeof`, `JSON.stringify`,
+  `await`, `using` and `console.log` do with objects and callables.
+- [`errors.test.ts`](test/errors.test.ts): `ToolError` across modules, live and replayed,
+  errors that aren't ToolErrors, and errors inside an iterator.
+- [`limits.test.ts`](test/limits.test.ts): call, byte and concurrency budgets with iterators
+  and fallbacks, large iterator state, many iterators open at once.
