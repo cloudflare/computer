@@ -3,6 +3,7 @@ import { SQLiteTestStorage } from "@cloudflare/dofs/testing";
 import { describe, expect, it, vi } from "vitest";
 
 import { createGitModule } from "../../modules/git";
+import { codemodeError } from "../../runtime/codemode-error";
 import { createCodemodeModule, type WorkspaceModuleScopeEnd } from "../../runtime/codemode-module";
 import type {
   WorkspaceModule,
@@ -2515,6 +2516,131 @@ describe("CodemodeBackend", () => {
       );
     });
 
+    describe("error classes", () => {
+      const ToolError = codemodeError("ToolError", { props: ["code"] });
+
+      async function modulesFor(modules: Record<string, WorkspaceModule>, code: string) {
+        const load = completingLoader();
+        const workspace = new Workspace({
+          storage: new SQLiteTestStorage(),
+          backends: [new CodemodeBackend({ loader: { load }, modules })],
+        });
+        await workspace.fs.mkdir("/workspace", { recursive: true });
+        const execution = await workspace.runtime.exec(code);
+        await expect(execution.result()).resolves.toMatchObject({ status: "completed" });
+        return load.mock.calls[0]?.[0].modules ?? {};
+      }
+
+      it("makes a codemode module's error classes in the isolate, not host calls", async () => {
+        const modules = await modulesFor(
+          {
+            "codemode:agent": createCodemodeModule().module({
+              help: async () => "help",
+              ToolError,
+            }),
+          },
+          `import { help, ToolError } from "codemode:agent"; export default 1;`,
+        );
+
+        const agent = source(modules["__modules__/codemode:agent"]) ?? "";
+        expect(agent).toContain(`import { call, errorClass } from "../workspace-capabilities.js";`);
+        expect(agent).toContain(`const fn1 = errorClass("ToolError", ["code"]);`);
+        expect(agent).toContain("export { fn0 as help, fn1 as ToolError };");
+        expect(agent).not.toContain(`"ToolError", args`);
+      });
+
+      it("marks error classes in a codemode module's default description", () => {
+        const backend = new CodemodeBackend({
+          loader: throwingLoader("must not load"),
+          modules: {
+            "codemode:agent": createCodemodeModule().module({ help: async () => null, ToolError }),
+          },
+        });
+        expect(backend.description).toContain(
+          "- `codemode:agent`: exports `help`, `ToolError` (an error class).",
+        );
+      });
+
+      it("makes a host module without error classes as before", async () => {
+        const modules = await modulesFor(
+          {
+            "codemode:echo": { run: async () => null },
+            "codemode:jobs": createCodemodeModule().module({ start: async () => null }),
+          },
+          `import "codemode:echo"; import "codemode:jobs"; export default 1;`,
+        );
+
+        expect(source(modules["__modules__/codemode:echo"])).toBe(`
+    import { call } from "../workspace-capabilities.js";
+    const fn0 = (...args) => call("host/codemode:echo", "run", args);
+    export { fn0 as run };
+  `);
+        expect(source(modules["__modules__/codemode:jobs"])).toBe(`
+    import { call } from "../workspace-capabilities.js";
+    const fn0 = (...args) => call("host/codemode:jobs", "start", args);
+    export { fn0 as start };
+  `);
+      });
+
+      it("accepts one class exported from two modules", () => {
+        expect(
+          () =>
+            new CodemodeBackend({
+              loader: throwingLoader("must not load"),
+              modules: {
+                "codemode:a": createCodemodeModule().module({ a: async () => null, ToolError }),
+                "codemode:b": createCodemodeModule().module({ b: async () => null, ToolError }),
+              },
+            }),
+        ).not.toThrow();
+      });
+
+      it("refuses two error classes with the same name", () => {
+        const Other = codemodeError("ToolError");
+        expect(
+          () =>
+            new CodemodeBackend({
+              loader: throwingLoader("must not load"),
+              modules: {
+                "codemode:a": createCodemodeModule().module({ a: async () => null, ToolError }),
+                "codemode:b": createCodemodeModule().module({ ToolError: Other }),
+              },
+            }),
+        ).toThrow(
+          'Host module "codemode:b" exports an error class named "ToolError", and another module exports a different one. Declare each error class once and export that one.',
+        );
+      });
+
+      it("refuses an error class in an object of functions", () => {
+        expect(
+          () =>
+            new CodemodeBackend({
+              loader: throwingLoader("must not load"),
+              modules: { "codemode:tools": { run: async () => null, ToolError } as never },
+            }),
+        ).toThrow(
+          'Host module "codemode:tools" exports the error class "ToolError". Only a module made with createCodemodeModule() can export one.',
+        );
+      });
+
+      it("refuses an error class from a factory when the backend connects", async () => {
+        const workspace = new Workspace({
+          storage: new SQLiteTestStorage(),
+          backends: [
+            new CodemodeBackend({
+              loader: throwingLoader("must not load"),
+              modules: {
+                "codemode:tools": (() => ({ run: async () => null, ToolError })) as never,
+              },
+            }),
+          ],
+        });
+        await expect(workspace.runtime.exec("export default 1;")).rejects.toThrow(
+          'Host module "codemode:tools" exports the error class "ToolError".',
+        );
+      });
+    });
+
     describe("with a scheme", () => {
       async function workspaceWith(
         load: WorkspaceRuntimeLoader["load"],
@@ -2975,7 +3101,7 @@ describe("CodemodeBackend interrupted executions", () => {
     // The code the runtime loads into the isolate changed. If a run that
     // started on the old code could replay differently on the new code,
     // bump REPLAY_VERSION in journal.ts. Either way, update this digest.
-    expect(fingerprint(runtimeCode("main.js", 1024, 1024))).toBe("v1:1vphxvrlvbj19im7nouk52:61235");
+    expect(fingerprint(runtimeCode("main.js", 1024, 1024))).toBe("v1:2ainpbkbsad0jsc04abqoe:62537");
   });
 
   it("fails a run when the runtime changed under it", async () => {

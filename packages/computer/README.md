@@ -38,7 +38,7 @@ removed in a future release; each one names its replacement.
 | The `codemode:container` host module | `@cloudflare/computer/modules/container` | Experimental |
 | The `codemode:browser` host module | `@cloudflare/computer/modules/browser` | Experimental |
 | Remote exec: the `codemode:exec` module, `executor()` and `ExecSandbox`, the `remoteExec()` Vite plugin, and the `remote-exec` binary and its image | `@cloudflare/computer/remote-exec`, `@cloudflare/computer/vite`, `ghcr.io/cloudflare/computer-remote-exec` | Experimental |
-| Codemode modules: `createCodemodeModule()`, with objects and scoped context | `@cloudflare/computer`, `@cloudflare/computer/backends/codemode` | Experimental |
+| Codemode modules: `createCodemodeModule()`, with objects, scoped context and `codemodeError()` error classes | `@cloudflare/computer`, `@cloudflare/computer/backends/codemode` | Experimental |
 | `workspace.push()`, `workspace.pull()`, and the sync protocol between the durable object and `computerd` | `@cloudflare/computer` | Experimental |
 | The `computerd` daemon and its container image | `ghcr.io/cloudflare/computer-computerd-linux-x64` | Experimental |
 | The RPC wire protocol between the durable object and `computerd` (`@cloudflare/computer-rpc`) | Internal | Experimental |

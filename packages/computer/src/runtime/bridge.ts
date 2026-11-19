@@ -3,6 +3,7 @@ import { serialize } from "capnweb";
 
 import { utf8ByteLength, utf8Prefix } from "../text-truncation";
 import { assertRuntimeValue, type WorkspaceRuntimeCapability } from "./capability";
+import { codemodeErrorClassOf } from "./codemode-error";
 import {
   type CodemodeMember,
   type CodemodeMemberKind,
@@ -1748,6 +1749,8 @@ export type BridgeResponse = (
         readonly path?: string;
         /** A standard error name, such as "TypeError", for a codemode call. */
         readonly name?: string;
+        /** The `codemodeError()` class the error is of, which code rebuilds it as. */
+        readonly class?: string;
         /** A codemode error's own properties that the journal can keep. */
         readonly props?: Readonly<Record<string, unknown>>;
       };
@@ -1948,6 +1951,8 @@ const ERROR_OVERHEAD_BYTES = 64;
 // is long, and the message is cut to what is left.
 function boundedError(error: unknown, maxPayloadBytes: number, rich = false) {
   const value = error as { code?: unknown; path?: unknown };
+  // An error of a declared class is rich from any host module.
+  const declared = codemodeErrorClassOf(error);
   const message = error instanceof Error ? error.message : String(error);
   let room = Math.max(0, maxPayloadBytes - ERROR_OVERHEAD_BYTES);
   const messageReserve = Math.min(utf8ByteLength(message), room / 2);
@@ -1955,12 +1960,17 @@ function boundedError(error: unknown, maxPayloadBytes: number, rich = false) {
     code?: string;
     path?: string;
     name?: string;
+    class?: string;
     props?: Record<string, unknown>;
   } = {};
-  // A codemode error keeps a standard error name and the own properties
-  // the journal can keep, if they fit beside the message.
-  if (rich && error instanceof Error) {
-    if (ERROR_NAMES.has(error.name)) {
+  // A codemode error keeps its declared class or a standard error name,
+  // and the own properties the journal can keep, if they fit beside the
+  // message.
+  if ((rich || declared !== undefined) && error instanceof Error) {
+    if (declared !== undefined) {
+      details.class = declared;
+      room -= utf8ByteLength(declared);
+    } else if (ERROR_NAMES.has(error.name)) {
       details.name = error.name;
       room -= utf8ByteLength(error.name);
     }
@@ -1997,6 +2007,7 @@ function errorBytes(response: Extract<BridgeResponse, { error: unknown }>): numb
     utf8ByteLength(code ?? "") +
     utf8ByteLength(path ?? "") +
     utf8ByteLength(name ?? "") +
+    utf8ByteLength(response.error.class ?? "") +
     (props === undefined ? 0 : utf8ByteLength(serialize(props)))
   );
 }

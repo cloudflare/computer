@@ -2,6 +2,7 @@ import type { WorkspaceBackendHost } from "../../backend";
 import { codemodeExports, isolateDescriptor, WorkspaceRuntimeBridge } from "../../runtime/bridge";
 import type { CodemodeModuleRuntime } from "../../runtime/bridge";
 import { assertRuntimeValue, WorkspaceRuntimeCapability } from "../../runtime/capability";
+import { assertNoErrorClasses, type CodemodeErrorDeclaration } from "../../runtime/codemode-error";
 import {
   type CodemodeContextDefinition,
   codemodeModuleDefinition,
@@ -550,6 +551,8 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
   readonly #hostModuleExports: ReadonlyMap<string, readonly string[]>;
   // Codemode modules' exported objects, as the isolate builds them, for the module graph.
   readonly #hostObjects: ReadonlyMap<string, ReadonlyMap<string, readonly object[]>>;
+  // The error classes codemode modules export, which code makes itself.
+  readonly #hostModuleErrors = new Map<string, ReadonlyMap<string, CodemodeErrorDeclaration>>();
   readonly #moduleHost: WorkspaceModuleHost;
   // Codemode modules with their connection context, by specifier.
   readonly #codemodeModules: ReadonlyMap<string, CodemodeModuleRuntime>;
@@ -597,6 +600,7 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
         continue;
       }
       assertHostModuleExports(specifier, built);
+      assertNoErrorClasses(specifier, built);
       functions.set(specifier, built);
     }
     this.#hostModuleFunctions = functions;
@@ -629,6 +633,7 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
           ),
         );
       }
+      if (definition.errors.size > 0) this.#hostModuleErrors.set(specifier, definition.errors);
     }
     this.#codemodeModules = codemode;
     this.#hostObjects = hostObjects;
@@ -1461,6 +1466,7 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
         configuredModules: this.#preparedSourceModules(),
         hostModules: this.#hostModuleExports,
         hostObjects: this.#hostObjects,
+        hostModuleErrors: this.#hostModuleErrors,
         emptyHostModules: this.#emptyHostModules,
         nodeModules: hasNodeModules(this.#options.compatibilityFlags),
         maxSourceBytes: this.#options.maxSourceBytes,

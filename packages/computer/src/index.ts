@@ -132,6 +132,12 @@ export type {
 } from "./runtime/types";
 export { unsafeToRepeat } from "./runtime/replay-safety";
 export {
+  codemodeError,
+  type CodemodeErrorClass,
+  type CodemodeErrorOptions,
+  type CodemodeErrorProps,
+} from "./runtime/codemode-error";
+export {
   callable,
   createCodemodeModule,
   fallback,

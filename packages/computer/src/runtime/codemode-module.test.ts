@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { codemodeError } from "./codemode-error";
 import {
   callable,
   codemodeMemberKind,
@@ -210,6 +211,29 @@ describe("createCodemodeModule", () => {
       expect(() => tools.module({ main: Server({ at: new URL("https://example.test") }) })).toThrow(
         /state must be serializable/,
       );
+    });
+
+    it("exports error classes beside its functions, without making them host calls", () => {
+      const ToolError = codemodeError("ToolError", { props: ["code"] });
+      const help = async () => "help";
+      const module = createCodemodeModule().module({ help, ToolError, Failure: ToolError });
+      expect(module.exports).toEqual(["help", "ToolError", "Failure"]);
+      expect(module.errors).toEqual(["ToolError", "Failure"]);
+      const definition = codemodeModuleDefinition(module);
+      expect(definition?.functions).toEqual({ help });
+      expect(definition?.errors).toEqual(
+        new Map([
+          ["ToolError", { name: "ToolError", props: ["code"] }],
+          ["Failure", { name: "ToolError", props: ["code"] }],
+        ]),
+      );
+    });
+
+    it("has no error classes unless it exports one", () => {
+      const definition = codemodeModuleDefinition(
+        createCodemodeModule().module({ go: async () => null }),
+      );
+      expect(definition?.errors.size).toBe(0);
     });
 
     it("shares the builder's kinds with its module", () => {

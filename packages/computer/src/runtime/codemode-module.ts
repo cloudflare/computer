@@ -1,5 +1,6 @@
 import { deserialize, serialize } from "capnweb";
 
+import { type CodemodeErrorDeclaration, codemodeErrorDeclaration } from "./codemode-error";
 import { assertExportNames } from "./export-names";
 import type {
   WorkspaceRuntimeValue,
@@ -281,11 +282,14 @@ export type CodemodeObjectMethods = Readonly<
 export type CodemodeFallback = (key: string) => WorkspaceModuleFunction | CodemodeMember;
 
 /**
- * What a codemode module exports: functions, called as `(args, ctx)`, and objects made by the
- * same builder's kinds.
+ * What a codemode module exports: functions, called as `(args, ctx)`, objects made by the same
+ * builder's kinds, and error classes made by `codemodeError()`.
  */
 export type CodemodeModuleExports = Readonly<
-  Record<string, WorkspaceModuleFunction | CodemodeObjectMethods>
+  Record<
+    string,
+    WorkspaceModuleFunction | CodemodeObjectMethods | (abstract new (...args: never[]) => Error)
+  >
 >;
 
 /**
@@ -357,9 +361,9 @@ export interface CodemodeModuleBuilder {
     options: CodemodeScopedContextOptions<Value>,
   ): CodemodeModuleBuilder;
   /**
-   * Make the module from its exports: functions, and objects this builder's kinds made. An
-   * exported object lives as long as the backend, so its kind can't have a disposer, and its
-   * fields must be JSON.
+   * Make the module from its exports: functions, error classes made by `codemodeError()`, and
+   * objects this builder's kinds made. An exported object lives as long as the backend, so its
+   * kind can't have a disposer, and its fields must be JSON.
    */
   module(exports: CodemodeModuleExports): CodemodeModule;
 }
@@ -371,6 +375,8 @@ export interface CodemodeModule {
   readonly exports: readonly string[];
   /** The exports that are objects. */
   readonly objects: readonly string[];
+  /** The exports that are error classes made by `codemodeError()`. */
+  readonly errors: readonly string[];
   readonly [codemodeModuleBrand]: true;
 }
 
@@ -389,6 +395,8 @@ export interface CodemodeModuleDefinition {
   readonly functions: WorkspaceModuleFunctions;
   /** Exported objects, each with the state it's rebuilt from. */
   readonly objects: readonly CodemodeExportedObject[];
+  /** The error classes it exports, by export name. */
+  readonly errors: ReadonlyMap<string, CodemodeErrorDeclaration>;
   readonly kinds: ReadonlyMap<string, (state: unknown) => CodemodeObjectMethods>;
   readonly contexts: readonly CodemodeContextDefinition[];
 }
@@ -512,10 +520,14 @@ export function createCodemodeModule(options: CodemodeModuleOptions = {}): Codem
       assertExportNames(options.name ?? "createCodemodeModule()", names);
       const functions: Record<string, WorkspaceModuleFunction> = {};
       const objects: CodemodeExportedObject[] = [];
+      const errors = new Map<string, CodemodeErrorDeclaration>();
       for (const name of names) {
         const value = exports[name];
         if (typeof value === "function") {
-          functions[name] = value;
+          // An error class is made in code, so it isn't a host call.
+          const declaration = codemodeErrorDeclaration(value);
+          if (declaration === undefined) functions[name] = value as WorkspaceModuleFunction;
+          else errors.set(name, declaration);
           continue;
         }
         const info = codemodeObjectInfo(value);
@@ -547,6 +559,7 @@ export function createCodemodeModule(options: CodemodeModuleOptions = {}): Codem
         owner,
         functions: Object.freeze(functions),
         objects: Object.freeze(objects),
+        errors,
         kinds,
         contexts,
       });
@@ -554,6 +567,7 @@ export function createCodemodeModule(options: CodemodeModuleOptions = {}): Codem
         ...(options.description === undefined ? {} : { description: options.description }),
         exports: Object.freeze(names),
         objects: Object.freeze(objects.map((object) => object.name)),
+        errors: Object.freeze([...errors.keys()]),
         [CODEMODE_MODULE]: true,
       };
       Object.defineProperty(module, DEFINITION, { value: definition });

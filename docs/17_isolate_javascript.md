@@ -333,7 +333,7 @@ Modules code can import:
 - Node.js built-ins: `node:path`, `node:url`, ... Bare names such as `path` work too.
 ```
 
-A factory adds its own text through a `description` property, as the prebuilt modules do. The backend reads it each time it describes itself, not once when it is constructed, so a factory can define `description` as a getter and describe something that exists only later, as `codemode:tools` does with the agent's tools. A codemode module takes `description` as an option. An object of functions, or a codemode module without a description, is listed by its export names; say more about it in the `exec` tool's backend description if the model needs it.
+A factory adds its own text through a `description` property, as the prebuilt modules do. The backend reads it each time it describes itself, not once when it is constructed, so a factory can define `description` as a getter and describe something that exists only later, as `codemode:tools` does with the agent's tools. A codemode module takes `description` as an option. An object of functions, or a codemode module without a description, is listed by its export names, with a codemode module's objects marked `(an object)` and its error classes `(an error class)`; say more about it in the `exec` tool's backend description if the model needs it.
 
 ### Built-in filesystem
 
@@ -693,7 +693,43 @@ In a run that doesn't replay, a codemode module can also take callbacks, and ret
 
 An `AbortSignal` can be passed to a codemode module in any run, anywhere in plain data, although Workers RPC can't carry one. The isolate sends its abort as a call of its own, journaled in a replayable run, and the function gets an ordinary `AbortSignal` that aborts with an `AbortError` carrying the reason's message. A signal that was already aborted arrives aborted.
 
-In a replayable run, arguments, results and object state can be JSON plus `Date`, `bigint`, byte arrays, `ArrayBuffer` and other typed arrays, `Headers`, `NaN` and `Infinity`, and errors. The journal stores them with [Cap'n Web](https://github.com/cloudflare/capnweb)'s encoding, and plain JSON keeps the format older journals use. In results, `undefined` follows JSON's rules in every run: an `undefined` field is left out, and an `undefined` array item or result becomes `null`. `URL`, `Map`, `Set` and `RegExp` can't be used there: Workers RPC can't carry a `URL`, and Cap'n Web can't encode the others yet. A thrown error keeps its standard name, such as `RangeError`, and its own properties, live and on replay. A builder makes one module, unless it has a `name`. Codemode modules are experimental and may change in any release.
+In a replayable run, arguments, results and object state can be JSON plus `Date`, `bigint`, byte arrays, `ArrayBuffer` and other typed arrays, `Headers`, `NaN` and `Infinity`, and errors. The journal stores them with [Cap'n Web](https://github.com/cloudflare/capnweb)'s encoding, and plain JSON keeps the format older journals use. In results, `undefined` follows JSON's rules in every run: an `undefined` field is left out, and an `undefined` array item or result becomes `null`. `URL`, `Map`, `Set` and `RegExp` can't be used there: Workers RPC can't carry a `URL`, and Cap'n Web can't encode the others yet. A thrown error keeps its standard name, such as `RangeError`, and its own properties, live and on replay, and one of a [declared class](#error-classes) arrives as that class. A builder makes one module, unless it has a `name`. Codemode modules are experimental and may change in any release.
+
+##### Error classes
+
+`codemodeError(name, { props })` declares an error class that code can import and test with `instanceof`. Throw it from host code, and export it from any codemode module that should offer it:
+
+```ts
+import { codemodeError, createCodemodeModule } from "@cloudflare/computer";
+
+export const ToolError = codemodeError("ToolError", { props: ["code", "actionId"] });
+
+const tools = createCodemodeModule({ description: "..." });
+const agent = createCodemodeModule({ description: "..." });
+modules: {
+  "codemode:tools": tools.module({
+    create_issue: async ([args]) => {
+      if (!args?.owner) throw new ToolError("create_issue: owner is required", { code: "failed" });
+      return github.createIssue(args);
+    },
+    ToolError,
+  }),
+  "codemode:agent": agent.module({ help: async () => HELP, ToolError }),
+}
+```
+
+```js
+import { create_issue, ToolError } from "codemode:tools";
+try {
+  await create_issue({});
+} catch (error) {
+  if (error instanceof ToolError) console.log(error.code); // "failed"
+}
+```
+
+The class is an `Error` subclass whose `name` is the class's name. Its constructor takes the message and an object of props: it sets each declared prop it's given as an own property, and passes `cause` on. Code gets one class of that name, made in the isolate, however many modules export it, so an error thrown by any module matches the class imported from any other, and code can make one itself with `new ToolError(message, { code })`. An error of the class arrives with its own properties that the journal can keep, live and on replay, from a codemode module or an object of functions alike. Code gets the class even when it imports none of the modules that export it.
+
+An exported class is made in code, not called on the host, and is listed with the module's exports. Names must be JavaScript identifiers, and can't be a built-in error's, such as `TypeError`. Props can't be `message`, `stack`, `name` or `cause`. Two different classes with the same name are refused when the backend is constructed: declare each class once and export that one. Only a codemode module can export a class. An object of functions or a factory that exports one is refused, since its exports are all host calls. An error that isn't of a declared class arrives as before, so one that only sets an own `name` keeps it as a property and stays an `Error`.
 
 ### `codemode:git`
 

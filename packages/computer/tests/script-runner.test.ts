@@ -778,6 +778,8 @@ describe("WorkspaceRuntime", () => {
       "echo",
       "execution",
       "executionGate",
+      "failNamed",
+      "failTool",
       "gate",
       "hold",
       "invalidResult",
@@ -2424,6 +2426,84 @@ describe("interrupts", () => {
       },
     });
     expect(await calls()).toMatchObject({ richer: 1, failRich: 1 });
+  });
+
+  it("rebuilds declared error classes from any module, live and on replay", async () => {
+    await start(
+      "objects-error-classes",
+      `
+        import { approve, failTool as hostFail, failNamed as hostNamed } from "codemode:test-host";
+        import { failTool, failNamed, ToolError } from "codemode:test-agent";
+        import { failTool as toolsFail, ToolError as ToolsError } from "codemode:test-tools";
+        const caught = async (call) => { try { await call(); } catch (error) { return error; } };
+        const describe = (error) => ({
+          tool: error instanceof ToolError,
+          tools: error instanceof ToolsError,
+          error: error instanceof Error,
+          name: error.name,
+          message: error.message,
+          code: error.code,
+          actionId: error.actionId,
+          keys: Object.keys(error),
+          constructor: error.constructor === ToolError,
+        });
+        export default async function () {
+          const before = await caught(failTool);
+          await approve("deploy");
+          const made = new ToolError("made here", { code: "local", other: 1 });
+          return {
+            same: ToolError === ToolsError,
+            agent: describe(before),
+            tools: describe(await caught(toolsFail)),
+            host: describe(await caught(hostFail)),
+            named: describe(await caught(failNamed)),
+            hostNamed: describe(await caught(hostNamed)),
+            made: describe(made),
+            string: String(made),
+          };
+        }
+      `,
+    );
+    const call = await waitingCall("objects-error-classes");
+    await respond("objects-error-classes", call.callId, { ok: true });
+    const declared = { tool: true, tools: true, error: true, name: "ToolError", constructor: true };
+    // The second scope replays the first failTool from the journal.
+    expect(await result("objects-error-classes")).toMatchObject({
+      status: "completed",
+      value: {
+        same: true,
+        agent: {
+          ...declared,
+          message: "owner is required",
+          code: "failed",
+          actionId: "a1",
+          keys: ["code", "actionId"],
+        },
+        tools: { ...declared, message: "denied", code: "denied", keys: ["code"] },
+        host: { ...declared, message: "from a host module", code: "host", keys: ["code"] },
+        // An undeclared error is as it was: a codemode module's keeps its own name, a plain
+        // host module's keeps its message and code.
+        named: {
+          tool: false,
+          error: true,
+          name: "ToolError",
+          code: "failed",
+          keys: ["name", "code"],
+          constructor: false,
+        },
+        hostNamed: {
+          tool: false,
+          error: true,
+          name: "Error",
+          code: "failed",
+          keys: ["code"],
+          constructor: false,
+        },
+        made: { ...declared, message: "made here", code: "local", keys: ["code"] },
+        string: "ToolError: made here",
+      },
+    });
+    expect(await calls()).toMatchObject({ "agent failTool": 1 });
   });
 
   it("refuses a callback to a codemode module in a replayable run", async () => {

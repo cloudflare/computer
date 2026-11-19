@@ -1,7 +1,12 @@
 import { parse } from "acorn";
 
 import type { WorkspaceRuntimeCapability } from "../../runtime/capability";
-import { type CodemodeModule, isCodemodeModule } from "../../runtime/codemode-module";
+import { assertNoErrorClasses, type CodemodeErrorDeclaration } from "../../runtime/codemode-error";
+import {
+  type CodemodeModule,
+  codemodeModuleDefinition,
+  isCodemodeModule,
+} from "../../runtime/codemode-module";
 import { assertExportNames, assertHostModuleExports } from "../../runtime/export-names";
 import type {
   WorkspaceModule,
@@ -160,6 +165,8 @@ export function parseModules(
   const host = new Map<string, WorkspaceModuleFactory>();
   const codemode = new Map<string, CodemodeModule>();
   const lines: Array<string | (() => string)> = [FILESYSTEM_DESCRIPTION];
+  // Each error class code can import, by name, so two can't share one.
+  const errorClasses = new Map<string, CodemodeErrorDeclaration>();
   for (const [specifier, module] of Object.entries(modules)) {
     const name = `\`${specifier}\``;
     if (BUILT_IN_MODULES.some((builtIn) => builtIn === specifier)) {
@@ -192,11 +199,24 @@ export function parseModules(
     }
     if (isCodemodeModule(module)) {
       assertExportNames(specifier, module.exports);
+      for (const declaration of codemodeModuleDefinition(module)?.errors.values() ?? []) {
+        const known = errorClasses.get(declaration.name);
+        if (known !== undefined && known !== declaration) {
+          throw new Error(
+            `Host module ${JSON.stringify(specifier)} exports an error class named ${JSON.stringify(declaration.name)}, and another module exports a different one. Declare each error class once and export that one.`,
+          );
+        }
+        errorClasses.set(declaration.name, declaration);
+      }
       codemode.set(specifier, module);
-      // A module from an older copy of this package lists no objects.
+      // A module from an older copy of this package lists no objects or error classes.
       const objects = new Set((module.objects as readonly string[] | undefined) ?? []);
+      const errors = new Set((module.errors as readonly string[] | undefined) ?? []);
       const exports = module.exports
-        .map((key) => `\`${key}\`${objects.has(key) ? " (an object)" : ""}`)
+        .map(
+          (key) =>
+            `\`${key}\`${objects.has(key) ? " (an object)" : errors.has(key) ? " (an error class)" : ""}`,
+        )
         .join(", ");
       lines.push(`- ${name}: ${module.description ?? `exports ${exports}.`}`);
       continue;
@@ -212,6 +232,7 @@ export function parseModules(
       );
     }
     assertHostModuleExports(specifier, module);
+    assertNoErrorClasses(specifier, module);
     host.set(specifier, () => module);
     const exports = Object.keys(module).map((key) => `\`${key}\``);
     lines.push(`- ${name}: exports ${exports.join(", ")}.`);
@@ -240,6 +261,8 @@ export interface BuildModuleGraphOptions {
    * specifier and export name. Every other export is a function.
    */
   hostObjects?: ReadonlyMap<string, ReadonlyMap<string, readonly object[]>>;
+  /** The error classes codemode modules export, by specifier and then export name. */
+  hostModuleErrors?: ReadonlyMap<string, ReadonlyMap<string, CodemodeErrorDeclaration>>;
   /** Host modules whose factory built no functions on this connection, so they are left out. */
   emptyHostModules?: ReadonlySet<string>;
   /** Whether the Dynamic Worker has the Node.js built-ins. */
@@ -416,7 +439,13 @@ export async function buildModuleGraph(options: BuildModuleGraphOptions) {
   const toCapabilities = relativeSpecifier(storedName("module"), CAPABILITIES_MODULE);
   for (const [specifier, names] of options.hostModules) {
     modules[storedName(specifier)] = {
-      js: hostModule(toCapabilities, specifier, names, options.hostObjects?.get(specifier)),
+      js: hostModule(
+        toCapabilities,
+        specifier,
+        names,
+        options.hostObjects?.get(specifier),
+        options.hostModuleErrors?.get(specifier),
+      ),
     };
   }
   for (const [specifier, source] of Object.entries(options.configuredModules)) {
@@ -672,9 +701,11 @@ function capabilitiesModule(maxCapabilityBytes: number) {
       // A replayable run sees responses in the order it first saw them.
       payload = await deliver(payload);
       if (payload.error !== undefined) {
-        // A codemode error keeps its standard name and its own properties.
+        // A codemode error keeps its declared class or standard name, and its own properties.
         const name = payload.error.name;
-        const ErrorType = typeof name === "string" && Object.hasOwn(errorTypes, name) ? errorTypes[name] : Error;
+        const declared = payload.error.class;
+        const ErrorType = typeof declared === "string" ? errorClass(declared)
+          : typeof name === "string" && Object.hasOwn(errorTypes, name) ? errorTypes[name] : Error;
         const error = new ErrorType(payload.error.message);
         if (payload.error.props !== undefined && payload.error.props !== null) {
           for (const [key, value] of Object.entries(payload.error.props)) {
@@ -692,6 +723,28 @@ function capabilitiesModule(maxCapabilityBytes: number) {
     // methods are host calls on that ref.
     const objectMarker = "\\u0000codemode";
     const errorTypes = { TypeError, RangeError, SyntaxError, ReferenceError, EvalError, URIError };
+    // The error classes host modules declare, by name: one class each, whichever module exports
+    // or throws it, so \`instanceof\` works across modules. \`props\` are those its constructor sets.
+    const errorClasses = new Map();
+    export function errorClass(name, props = []) {
+      let entry = errorClasses.get(name);
+      if (entry === undefined) {
+        const declared = new Set();
+        const ErrorClass = class extends Error {
+          constructor(message, values) {
+            const given = values !== null && typeof values === "object" ? values : undefined;
+            super(message, given !== undefined && "cause" in given ? { cause: given.cause } : undefined);
+            for (const prop of declared) if (given?.[prop] !== undefined) this[prop] = given[prop];
+          }
+        };
+        Object.defineProperty(ErrorClass, "name", { value: name });
+        Object.defineProperty(ErrorClass.prototype, "name", { value: name, writable: true, configurable: true });
+        entry = { ErrorClass, declared };
+        errorClasses.set(name, entry);
+      }
+      for (const prop of props) entry.declared.add(prop);
+      return entry.ErrorClass;
+    }
     // An object a codemode module exports, built from its descriptors when the module is
     // evaluated. The first is the object; any others are objects in its fields.
     export function objectFrom(objects) {
@@ -965,22 +1018,34 @@ function capabilitiesModule(maxCapabilityBytes: number) {
 // Exports go through `export { local as name }` rather than
 // `export const name`, so a reserved word such as `delete` still works
 // as an export name. An exported object is built from its descriptors,
-// which makes no host call, so importing the module does no I/O.
+// which makes no host call, so importing the module does no I/O. An
+// exported error class is made in the isolate, the same class for every
+// module that exports it.
 function hostModule(
   capabilitiesImport: string,
   specifier: string,
   names: readonly string[],
   objects: ReadonlyMap<string, readonly object[]> = new Map(),
+  errors: ReadonlyMap<string, CodemodeErrorDeclaration> = new Map(),
 ) {
   const namespace = JSON.stringify(`host/${specifier}`);
   const local = (name: string, index: number) => {
     const descriptors = objects.get(name);
-    return descriptors === undefined
-      ? `const fn${index} = (...args) => call(${namespace}, ${JSON.stringify(name)}, args);`
-      : `const fn${index} = objectFrom(${JSON.stringify(descriptors)});`;
+    if (descriptors !== undefined)
+      return `const fn${index} = objectFrom(${JSON.stringify(descriptors)});`;
+    const error = errors.get(name);
+    if (error !== undefined) {
+      return `const fn${index} = errorClass(${JSON.stringify(error.name)}, ${JSON.stringify(error.props)});`;
+    }
+    return `const fn${index} = (...args) => call(${namespace}, ${JSON.stringify(name)}, args);`;
   };
+  const imports = [
+    "call",
+    ...(objects.size === 0 ? [] : ["objectFrom"]),
+    ...(errors.size === 0 ? [] : ["errorClass"]),
+  ];
   return `
-    import { ${objects.size === 0 ? "call" : "call, objectFrom"} } from ${JSON.stringify(capabilitiesImport)};
+    import { ${imports.join(", ")} } from ${JSON.stringify(capabilitiesImport)};
     ${names.map(local).join("\n")}
     export { ${names.map((name, index) => `fn${index} as ${name}`).join(", ")} };
   `;

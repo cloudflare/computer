@@ -14,6 +14,7 @@ import type {
 } from "../src/index";
 import {
   callable,
+  codemodeError,
   createCodemodeModule,
   fallback,
   field,
@@ -289,6 +290,27 @@ const testJobs = jobsModule.module({
       },
     }) as never;
   },
+});
+
+// Error classes: two codemode modules export the same ToolError, and each throws it. A plain
+// host module throws it too, and both throw an error that only names itself ToolError.
+const TestToolError = codemodeError("ToolError", { props: ["code", "actionId"] });
+const testAgent = createCodemodeModule().module({
+  failTool: async () => {
+    countCall("agent failTool");
+    throw new TestToolError("owner is required", { code: "failed", actionId: "a1" });
+  },
+  failNamed: async () => {
+    throw Object.assign(new Error("named"), { name: "ToolError", code: "failed" });
+  },
+  ToolError: TestToolError,
+});
+const testTools = createCodemodeModule().module({
+  failTool: async () => {
+    countCall("tools failTool");
+    throw new TestToolError("denied", { code: "denied" });
+  },
+  ToolError: TestToolError,
 });
 
 // A process-like object for members that aren't methods: `pid` and `name` fields, an
@@ -582,6 +604,8 @@ function codemodeBackend(
       "codemode:test-jobs": testJobs,
       "codemode:test-streams": testStreams,
       "codemode:test-objects": testObjects,
+      "codemode:test-agent": testAgent,
+      "codemode:test-tools": testTools,
       "codemode:test-host": {
         async echo(args) {
           return { args: [...args] };
@@ -631,6 +655,12 @@ function codemodeBackend(
         async invalidResult() {
           // SAFETY: The test hands the bridge a non-JSON value on purpose to check that it rejects it.
           return new Date() as never;
+        },
+        async failTool() {
+          throw new TestToolError("from a host module", { code: "host" });
+        },
+        async failNamed() {
+          throw Object.assign(new Error("named"), { name: "ToolError", code: "failed" });
         },
         async largeError() {
           throw new Error("x".repeat(5000));
