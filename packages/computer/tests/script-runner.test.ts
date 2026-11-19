@@ -1924,6 +1924,36 @@ describe("durable executions", () => {
     });
   });
 
+  it("continues an iterator from its last journaled page after a restart", async () => {
+    await start("durable-pages", {
+      source: `
+        import { gate } from "codemode:test-host";
+        import { main } from "codemode:test-objects";
+        export default async function () {
+          const pages = main.list_issues.pages({});
+          const first = await pages.next();
+          await gate();
+          const rest = [];
+          for await (const page of pages) rest.push(page.cursor);
+          return { first: first.value.cursor, rest };
+        }
+      `,
+      onInterrupt: "replay",
+    });
+    expect(await result("durable-pages")).toMatchObject({
+      status: "completed",
+      value: { first: 0, rest: [1, 2] },
+    });
+    // The first page came from the journal after the restart, and the rest were read live from
+    // the state it carried, so each page was read once.
+    expect(await calls()).toEqual({
+      "page main.list_issues 0": 1,
+      gate: 2,
+      "page main.list_issues 1": 1,
+      "page main.list_issues 2": 1,
+    });
+  });
+
   it("resumes runs when the host calls recover", async () => {
     await start("durable-recover", { source, onInterrupt: "replay" });
     await SELF.fetch("https://example.test/durable-recover", { method: "POST" });
@@ -3535,6 +3565,46 @@ describe("exported codemode objects", () => {
         awaited: true,
       },
     });
+  });
+
+  it("iterates pages with for await, a host call each, and closes on break", async () => {
+    expect(
+      await run(
+        "exports-pages",
+        `
+          import { main } from "codemode:test-objects";
+          export default async function () {
+            const every = [];
+            for await (const page of main.iterate_all.pages({})) every.push(page.cursor);
+            const early = [];
+            for await (const page of main.break_early.pages({})) {
+              early.push(page.cursor);
+              break;
+            }
+            const pages = main.list_issues.pages({});
+            return {
+              every,
+              early,
+              typeof: [typeof main.list_issues.pages, typeof pages.next, typeof pages[Symbol.asyncIterator]],
+            };
+          }
+        `,
+      ),
+    ).toMatchObject({
+      status: "completed",
+      value: { every: [0, 1, 2], early: [0], typeof: ["function", "function", "function"] },
+    });
+    const calls = (await (await SELF.fetch("https://example.test/durable-calls")).json()) as Record<
+      string,
+      number
+    >;
+    expect(calls).toMatchObject({
+      "page main.iterate_all 2": 1,
+      "page main.break_early 0": 1,
+      "close main.break_early 1": 1,
+    });
+    expect(calls["page main.break_early 1"]).toBeUndefined();
+    expect(calls["close main.iterate_all 3"]).toBeUndefined();
   });
 
   it("keeps an exported object working after code disposes it", async () => {

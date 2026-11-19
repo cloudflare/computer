@@ -55,15 +55,16 @@ export interface CodemodeObjectDescriptor {
 }
 
 /**
- * What a member that's called is: a method, or a callable with methods of its own, which the
- * isolate makes a function with them as its properties.
+ * What a member that's called is: a method; an iterator, a method that returns an async
+ * iterator; or a callable with methods and iterators of its own, which the isolate makes a
+ * function with them as its properties.
  */
-export type CodemodeMemberShape = "method" | CodemodeCallableShape;
+export type CodemodeMemberShape = "method" | "iterator" | CodemodeCallableShape;
 
-/** A callable member: a method whose own methods are listed by name. */
+/** A callable member: a method whose own methods and iterators are listed by name. */
 export interface CodemodeCallableShape {
   readonly kind: "callable";
-  readonly members: Readonly<Record<string, "method">>;
+  readonly members: Readonly<Record<string, "method" | "iterator">>;
 }
 
 /** A member as an object's descriptor lists it. */
@@ -136,15 +137,26 @@ type MemberOp = keyof typeof MEMBER_OPS;
 // fallback's member for the key that comes first in the arguments.
 const CALL_OPS = new Set(["any", "call"]);
 type CallOp = "any" | "call";
+// Member operations on an iterator, at a path: `<member>`, `<member>/<iterator>` for a
+// callable's, and `*` or `*/<iterator>` for the fallback's member for the key that comes first in
+// `@iter`'s arguments. `@iter` starts one and answers its id and first state, `@next` answers
+// its next value and state, and `@return` closes it. `@next` and `@return` take the id.
+const ITERATOR_OPS = new Set(["iter", "next", "return"]);
+type IteratorOp = "iter" | "next" | "return";
 
 /** The member operation a call name is, if it is one. */
-function memberOp(name: string): { op: MemberOp | CallOp; member: string } | undefined {
+function memberOp(
+  name: string,
+): { op: MemberOp | CallOp | IteratorOp; member: string } | undefined {
   const method = name.slice(name.lastIndexOf(".") + 1);
   if (!method.startsWith("@")) return undefined;
   const colon = method.indexOf(":");
   const op = method.slice(1, colon);
-  if (colon === -1 || (!Object.hasOwn(MEMBER_OPS, op) && !CALL_OPS.has(op))) return undefined;
-  return { op: op as MemberOp | CallOp, member: method.slice(colon + 1) };
+  if (colon === -1) return undefined;
+  if (!Object.hasOwn(MEMBER_OPS, op) && !CALL_OPS.has(op) && !ITERATOR_OPS.has(op)) {
+    return undefined;
+  }
+  return { op: op as MemberOp | CallOp | IteratorOp, member: method.slice(colon + 1) };
 }
 
 // Reads a range of a file. Unlike the other stream calls, which a command or the isolate's own
@@ -166,8 +178,22 @@ function streamCost(name: string, bytes: number, journaled: boolean): number | u
 function isStreamCall(name: string): boolean {
   if (name === "stream.push" || name === FILE_RANGE_CALL) return true;
   const op = memberOp(name)?.op;
-  return op !== undefined && op !== "await" && !CALL_OPS.has(op);
+  return op !== undefined && op !== "await" && !CALL_OPS.has(op) && !ITERATOR_OPS.has(op);
 }
+
+// What the bridge keeps of an iterator: where it is, and the state its last answer gave.
+interface IteratorEntry {
+  readonly ref: string;
+  readonly path: string;
+  // The fallback's key, for an iterator at `*`.
+  readonly key?: string;
+  state: unknown;
+  done: boolean;
+  // A next() still running when the last call had to answer, while the object is live.
+  pending?: Promise<IteratorStep>;
+}
+
+type IteratorStep = { done: true } | { value: unknown; state: unknown };
 
 // What a member keeps between calls, while its object is live.
 type MemberState =
@@ -280,6 +306,10 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
   #refCounter = 0;
   // Promise and stream members of live objects, by `<ref>\0<member>`.
   readonly #members = new Map<string, MemberState>();
+  // Iterators this scope started or replayed, by id, `<ref>~<call>`. Each answer that's applied,
+  // live or from the journal, updates its state, so a run resumed live after a restart carries
+  // on from the last journaled step.
+  readonly #iterators = new Map<string, IteratorEntry>();
   // A replayable run's stream arguments, by id.
   readonly #argumentStreams = new Map<string, ArgumentStream>();
   // Signal arguments, by id. Made by whichever comes first: the call that takes it, or its abort.
@@ -517,6 +547,7 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
         if (isStreamCall(name)) this.#streamBytes += streamCost(name, bytes, true) ?? 0;
         else this.#responseBytes += bytes;
       }
+      this.#noteIterator(name, args, step.response);
       return Promise.resolve(
         this.#forIsolate({ ...step.response, at: step.at, ordinal: step.ordinal }),
       );
@@ -699,6 +730,7 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
       .then((response) => {
         // An interrupted call answers nothing: it runs again once answered.
         if (this.#waiting.has(abort)) return this.#unanswered();
+        this.#noteIterator(name, args, response);
         // Write before deliver: the journal holds the response before the
         // isolate can act on it. A filesystem change is synchronous SQL on
         // the same database, with no I/O between it and here, so it and
@@ -802,6 +834,7 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
     }
     await Promise.allSettled([...this.#inFlight]);
     this.#dropMembers();
+    this.#iterators.clear();
     for (const entry of this.#argumentStreams.values()) {
       if (!entry.closed) {
         entry.closed = true;
@@ -860,6 +893,7 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
     if (typeof ref !== "string" || this.#cancelled || this.#exported.has(ref)) return;
     this.#known.delete(ref);
     this.#dropMembers(ref);
+    for (const [id, entry] of this.#iterators) if (entry.ref === ref) this.#iterators.delete(id);
     const object = this.#live.get(ref);
     this.#live.delete(ref);
     if (object === undefined || disposerOf(object) === undefined) return;
@@ -935,6 +969,18 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
     const op = memberOp(name);
     let fn: unknown;
     if (op !== undefined && target !== specifier) {
+      if (ITERATOR_OPS.has(op.op)) {
+        return this.#iteratorCall(
+          specifier,
+          runtime,
+          target,
+          receiver,
+          op as { op: IteratorOp; member: string },
+          args,
+          refBase,
+          context,
+        );
+      }
       if (!CALL_OPS.has(op.op)) {
         return this.#memberCall(
           specifier,
@@ -1053,6 +1099,99 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
       case "close":
       case "abort":
         return plain(await this.#writeMember(key, member, open, op, args[0], by, context.signal));
+    }
+  }
+
+  // `@iter`, `@next` and `@return` on an object's iterator. A next() that would answer past the
+  // call's deadline answers `{ again: true }` and carries on, and the isolate asks again.
+  async #iteratorCall(
+    specifier: string,
+    runtime: CodemodeModuleRuntime,
+    ref: string,
+    receiver: Readonly<Record<string, unknown>>,
+    { op, member: path }: { op: IteratorOp; member: string },
+    args: unknown[],
+    refBase: string,
+    context: WorkspaceModuleCallContext,
+  ): Promise<CodemodeResult> {
+    const plain = (value: unknown) => new CodemodeResult(value, []);
+    if (op === "iter") {
+      const target = iteratorTarget(ref, receiver, path, args);
+      const started = await target.iterator.start(
+        this.#withArguments(target.args, undefined) as WorkspaceRuntimeValue[],
+        this.#codemodeContext(specifier, runtime, context),
+      );
+      return plain({
+        iterator: `${ref}~${refBase}`,
+        state: snapshotState(path, started ?? null, iteratorState(path)),
+      });
+    }
+    const id = args[0];
+    const entry = typeof id === "string" ? this.#iterators.get(id) : undefined;
+    if (entry === undefined || entry.ref !== ref || entry.path !== path) {
+      throw new Error(`Unknown iterator ${JSON.stringify(id)}.`);
+    }
+    const iterator = () =>
+      iteratorTarget(ref, receiver, path, entry.key === undefined ? [] : [entry.key]).iterator;
+    if (op === "return") {
+      if (!entry.done) {
+        entry.done = true;
+        await iterator().close?.(entry.state, this.#codemodeContext(specifier, runtime, context));
+      }
+      return plain(null);
+    }
+    if (entry.done) return plain({ done: true });
+    if (entry.pending === undefined) {
+      // Read with the state the last answer gave, journaled or live.
+      const { next: read } = iterator();
+      const { state } = entry;
+      const ctx = this.#memberContext(specifier, runtime, context);
+      entry.pending = Promise.resolve()
+        .then(() => read(state, ctx))
+        .then((step) => iteratorStep(path, step));
+    }
+    let outcome: { value: IteratorStep } | undefined;
+    try {
+      outcome = await until(
+        entry.pending,
+        answerBy(context.deadline, this.#maxCallDurationMs),
+        context.signal,
+      );
+    } catch (error) {
+      entry.pending = undefined;
+      throw error;
+    }
+    if (outcome === undefined) return plain({ again: true });
+    if ("done" in outcome.value) return plain({ done: true });
+    return this.#encodeObjects(specifier, runtime, outcome.value, refBase);
+  }
+
+  // Keep what an answer to an iterator call says, as it's delivered or replayed: a new
+  // iterator's first state, a step's next state, or that it's done.
+  #noteIterator(name: string, args: readonly unknown[], response: BridgeResponse) {
+    const op = memberOp(name);
+    if (op === undefined || !ITERATOR_OPS.has(op.op) || !("result" in response)) return;
+    const result = response.result as { iterator?: unknown; state?: unknown; done?: unknown };
+    if (op.op === "iter") {
+      const ref = moduleSpecifier(name);
+      if (ref === undefined || typeof result?.iterator !== "string") return;
+      this.#iterators.set(result.iterator, {
+        ref,
+        path: op.member,
+        ...(op.member.startsWith("*") ? { key: String(args[0]) } : {}),
+        state: result.state,
+        done: false,
+      });
+      return;
+    }
+    const entry = typeof args[0] === "string" ? this.#iterators.get(args[0]) : undefined;
+    if (entry === undefined) return;
+    if (op.op === "return" || result?.done === true) {
+      entry.done = true;
+      entry.pending = undefined;
+    } else if (typeof result === "object" && result !== null && "state" in result) {
+      entry.state = result.state;
+      entry.pending = undefined;
     }
   }
 
@@ -1943,12 +2082,18 @@ const FALLBACK_PROBE = "fallback";
 // The shape of a member that's called, or undefined for one that isn't.
 function memberShape(member: unknown): CodemodeMemberShape | undefined {
   if (typeof member === "function") return "method";
+  if (codemodeMemberKind(member) === "iterator") return "iterator";
   const value = codemodeMember(member);
   if (codemodeMemberKind(value) !== "callable" || value === undefined) return undefined;
   const { members } = value as Extract<CodemodeMember, { members: unknown }>;
   return {
     kind: "callable",
-    members: Object.fromEntries(Object.keys(members).map((name) => [name, "method" as const])),
+    members: Object.fromEntries(
+      Object.entries(members).map(([name, method]) => [
+        name,
+        typeof method === "function" ? ("method" as const) : ("iterator" as const),
+      ]),
+    ),
   };
 }
 
@@ -1983,13 +2128,66 @@ function callTarget(
   return { fn: methodOf(member, slash === -1 ? "" : path.slice(slash + 1)), args };
 }
 
+type IteratorMember = Extract<CodemodeMember, { next: unknown }>;
+
+// The iterator at a path, and the arguments `start` takes.
+function iteratorTarget(
+  ref: string,
+  receiver: Readonly<Record<string, unknown>>,
+  path: string,
+  args: unknown[],
+): { iterator: IteratorMember; args: unknown[] } {
+  const slash = path.indexOf("/");
+  const head = slash === -1 ? path : path.slice(0, slash);
+  let member: unknown;
+  let rest = args;
+  if (head === "*") {
+    member = fallbackMember(ref, receiver, args);
+    rest = args.slice(1);
+  } else {
+    member = Object.hasOwn(receiver, head) ? receiver[head] : undefined;
+  }
+  if (slash !== -1) {
+    const name = path.slice(slash + 1);
+    const members =
+      codemodeMemberKind(member) === "callable"
+        ? (member as Extract<CodemodeMember, { members: unknown }>).members
+        : {};
+    member = Object.hasOwn(members, name) ? members[name] : undefined;
+  }
+  if (codemodeMemberKind(member) !== "iterator") {
+    throw new Error(
+      `Codemode object ${JSON.stringify(ref)} has no iterator ${JSON.stringify(path)}.`,
+    );
+  }
+  return { iterator: member as IteratorMember, args: rest };
+}
+
+const iteratorState = (path: string) => `Iterator ${JSON.stringify(path)}'s state`;
+
+// What an iterator's next() answered, checked, with its state as the journal will keep it.
+function iteratorStep(path: string, step: unknown): IteratorStep {
+  if (typeof step === "object" && step !== null) {
+    if ((step as { done?: unknown }).done === true) return { done: true };
+    if ("state" in step) {
+      const { value, state } = step as { value?: unknown; state: unknown };
+      return {
+        value: value ?? null,
+        state: snapshotState(path, state ?? null, iteratorState(path)),
+      };
+    }
+  }
+  throw new TypeError("An iterator's next() must answer { value, state } or { done: true }.");
+}
+
 // A member's method by name, `""` for the member itself, or undefined if it has none.
 function methodOf(member: unknown, name: string): unknown {
   if (typeof member === "function") return name === "" ? member : undefined;
   if (codemodeMemberKind(member) !== "callable") return undefined;
   const { call, members } = member as Extract<CodemodeMember, { members: unknown }>;
   if (name === "") return call;
-  return Object.hasOwn(members, name) ? members[name] : undefined;
+  const method = Object.hasOwn(members, name) ? members[name] : undefined;
+  return typeof method === "function" ? method : undefined;
 }
 
 // How values that aren't plain data are encoded: as they are in a run that doesn't replay; as

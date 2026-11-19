@@ -21,6 +21,7 @@ import {
   createCodemodeModule,
   fallback,
   field,
+  iterator,
 } from "./codemode-module";
 
 const OBJECT_MARKER = "\u0000codemode";
@@ -97,7 +98,10 @@ function toolsModule(servers: readonly string[] = ["github"]) {
   return { events, module };
 }
 
-function setup(module: CodemodeModule, options: { journal?: BridgeJournal } = {}) {
+function setup(
+  module: CodemodeModule,
+  options: { journal?: BridgeJournal; maxCalls?: number; maxCallDurationMs?: number } = {},
+) {
   const definition = codemodeModuleDefinition(module);
   if (definition === undefined) throw new Error("not a codemode module");
   const exports = codemodeExports("codemode:tools", definition);
@@ -108,7 +112,7 @@ function setup(module: CodemodeModule, options: { journal?: BridgeJournal } = {}
         ["codemode:tools", { definition, connection: new Map<string, unknown>(), exports }],
       ]),
       execution: { id: "exec-1", metadata: {} },
-      ...(options.journal === undefined ? {} : { journal: options.journal }),
+      ...options,
     },
   );
   return { bridge, exports };
@@ -526,6 +530,184 @@ describe("WorkspaceRuntimeBridge callable members", () => {
     );
     expect(errorOf(await bridge.call("host/codemode:tools#export-odd:0.@any:", ["odd"]))).toMatch(
       /different shape/,
+    );
+  });
+});
+
+// A Server whose fallback answers each tool with a callable whose `pages` reads three pages, one
+// a call, and a Feed whose `items` iterates on its own. Every page read and close is recorded.
+function pagesModule(options: { slowMs?: number } = {}) {
+  const events: string[] = [];
+  const tools = createCodemodeModule();
+  const pages = (tool: string) =>
+    iterator<{ cursor: number; size: number }, { cursor: number; items: string[] }>({
+      start: ([args]) => ({
+        cursor: 0,
+        size: Number((args as { size?: number } | null)?.size ?? 2),
+      }),
+      next: async (state) => {
+        if (options.slowMs !== undefined) await new Promise((r) => setTimeout(r, options.slowMs));
+        if (state.cursor >= 3) return { done: true };
+        events.push(`read ${tool} ${state.cursor}`);
+        const items = Array.from({ length: state.size }, (_, i) => `${tool}-${state.cursor}-${i}`);
+        return {
+          value: { cursor: state.cursor, items },
+          state: { ...state, cursor: state.cursor + 1 },
+        };
+      },
+      close: async (state) => {
+        events.push(`close ${tool} ${state.cursor}`);
+      },
+    });
+  const Server = tools.define("Server", () => ({
+    [fallback]: (tool: string) => callable(async () => `called ${tool}`, { pages: pages(tool) }),
+  }));
+  const Feed = tools.define("Feed", () => ({ items: pages("feed") }));
+  const module = tools.module({ github: Server({}), feed: Feed({}) });
+  return { events, module };
+}
+
+const GITHUB = "host/codemode:tools#export-github:0";
+
+async function startPages(bridge: WorkspaceRuntimeBridge, tool = "list_issues") {
+  const started = result(await bridge.call(`${GITHUB}.@iter:*/pages`, [tool, { size: 1 }])) as {
+    iterator: string;
+    state: unknown;
+  };
+  return started.iterator;
+}
+
+describe("WorkspaceRuntimeBridge value iterators", () => {
+  it("describes iterators beside methods, in members, callables and fallbacks", () => {
+    const { exports } = setup(pagesModule().module);
+    expect(exports.get("github")?.[0]).toMatchObject({
+      fallback: { kind: "callable", members: { pages: "iterator" } },
+    });
+    expect(exports.get("feed")?.[0]).toMatchObject({ members: { items: "iterator" } });
+  });
+
+  it("starts an iterator, then answers each next with a value and its state", async () => {
+    const { events, module } = pagesModule();
+    const { bridge } = setup(module);
+    const started = result(
+      await bridge.call(`${GITHUB}.@iter:*/pages`, ["list_issues", { size: 1 }]),
+    );
+    expect(started).toEqual({
+      iterator: "codemode:tools#export-github:0~c1",
+      state: { cursor: 0, size: 1 },
+    });
+    const id = (started as { iterator: string }).iterator;
+    const answers = [];
+    for (let i = 0; i < 4; i++)
+      answers.push(result(await bridge.call(`${GITHUB}.@next:*/pages`, [id])));
+    expect(answers).toEqual([
+      { value: { cursor: 0, items: ["list_issues-0-0"] }, state: { cursor: 1, size: 1 } },
+      { value: { cursor: 1, items: ["list_issues-1-0"] }, state: { cursor: 2, size: 1 } },
+      { value: { cursor: 2, items: ["list_issues-2-0"] }, state: { cursor: 3, size: 1 } },
+      { done: true },
+    ]);
+    expect(events).toEqual(["read list_issues 0", "read list_issues 1", "read list_issues 2"]);
+  });
+
+  it("iterates a member that is an iterator itself", async () => {
+    const { bridge } = setup(pagesModule().module);
+    const feed = "host/codemode:tools#export-feed:0";
+    const { iterator: id } = result(await bridge.call(`${feed}.@iter:items`, [])) as {
+      iterator: string;
+    };
+    expect(result(await bridge.call(`${feed}.@next:items`, [id]))).toMatchObject({
+      value: { cursor: 0, items: ["feed-0-0", "feed-0-1"] },
+    });
+  });
+
+  it("closes an iterator code stops early, with its latest state", async () => {
+    const { events, module } = pagesModule();
+    const { bridge } = setup(module);
+    const id = await startPages(bridge);
+    await bridge.call(`${GITHUB}.@next:*/pages`, [id]);
+    expect(result(await bridge.call(`${GITHUB}.@return:*/pages`, [id]))).toBeNull();
+    expect(result(await bridge.call(`${GITHUB}.@next:*/pages`, [id]))).toEqual({ done: true });
+    expect(events).toEqual(["read list_issues 0", "close list_issues 1"]);
+  });
+
+  it("answers every next from the journal when the run replays", async () => {
+    const { events, module } = pagesModule();
+    const memory = memoryJournal();
+    const first = setup(module, { journal: memory.journal }).bridge;
+    const id = await startPages(first);
+    const live = [];
+    for (let i = 0; i < 4; i++) live.push(await first.call(`${GITHUB}.@next:*/pages`, [id]));
+    memory.restart();
+    const second = setup(module, { journal: memory.journal }).bridge;
+    expect(await startPages(second)).toBe(id);
+    const replayed = [];
+    for (let i = 0; i < 4; i++) replayed.push(await second.call(`${GITHUB}.@next:*/pages`, [id]));
+    expect(replayed.map(result)).toEqual(live.map(result));
+    expect(events).toEqual(["read list_issues 0", "read list_issues 1", "read list_issues 2"]);
+  });
+
+  it("continues from the last journaled state after a restart mid-iteration", async () => {
+    const { events, module } = pagesModule();
+    const memory = memoryJournal();
+    const first = setup(module, { journal: memory.journal }).bridge;
+    const id = await startPages(first);
+    await first.call(`${GITHUB}.@next:*/pages`, [id]);
+    await first.call(`${GITHUB}.@next:*/pages`, [id]);
+    // A new bridge, as after a restart: nothing of the first one's iterators is left but the
+    // journal.
+    memory.restart();
+    const second = setup(module, { journal: memory.journal }).bridge;
+    await startPages(second);
+    await second.call(`${GITHUB}.@next:*/pages`, [id]);
+    await second.call(`${GITHUB}.@next:*/pages`, [id]);
+    expect(result(await second.call(`${GITHUB}.@next:*/pages`, [id]))).toEqual({
+      value: { cursor: 2, items: ["list_issues-2-0"] },
+      state: { cursor: 3, size: 1 },
+    });
+    expect(result(await second.call(`${GITHUB}.@next:*/pages`, [id]))).toEqual({ done: true });
+    expect(events).toEqual(["read list_issues 0", "read list_issues 1", "read list_issues 2"]);
+  });
+
+  it("answers again when a page would arrive past the call's deadline", async () => {
+    const { events, module } = pagesModule({ slowMs: 300 });
+    const { bridge } = setup(module, { maxCallDurationMs: 200 });
+    const id = await startPages(bridge);
+    expect(result(await bridge.call(`${GITHUB}.@next:*/pages`, [id]))).toEqual({ again: true });
+    expect(result(await bridge.call(`${GITHUB}.@next:*/pages`, [id]))).toMatchObject({
+      value: { cursor: 0 },
+    });
+    expect(events).toEqual(["read list_issues 0"]);
+  });
+
+  it("counts each next against the run's calls", async () => {
+    const { bridge } = setup(pagesModule().module, { maxCalls: 3 });
+    const id = await startPages(bridge);
+    result(await bridge.call(`${GITHUB}.@next:*/pages`, [id]));
+    result(await bridge.call(`${GITHUB}.@next:*/pages`, [id]));
+    expect(errorOf(await bridge.call(`${GITHUB}.@next:*/pages`, [id]))).toMatch(
+      /exceeds 3 capability calls/,
+    );
+  });
+
+  it("refuses an iterator the run wasn't given", async () => {
+    const { bridge } = setup(pagesModule().module);
+    expect(
+      errorOf(await bridge.call(`${GITHUB}.@next:*/pages`, ["codemode:tools#export-github:0~c9"])),
+    ).toMatch(/Unknown iterator/);
+  });
+
+  it("refuses a next that doesn't answer with a value and a state", async () => {
+    const tools = createCodemodeModule();
+    const Bad = tools.define("Bad", () => ({
+      items: iterator({ start: () => null, next: async () => "nope" as never }),
+    }));
+    const { bridge } = setup(tools.module({ bad: Bad({}) }));
+    const ref = "host/codemode:tools#export-bad:0";
+    const { iterator: id } = result(await bridge.call(`${ref}.@iter:items`, [])) as {
+      iterator: string;
+    };
+    expect(errorOf(await bridge.call(`${ref}.@next:items`, [id]))).toMatch(
+      /next\(\) must answer \{ value, state \} or \{ done: true \}/,
     );
   });
 });

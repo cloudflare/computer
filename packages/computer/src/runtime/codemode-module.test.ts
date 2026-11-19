@@ -7,6 +7,7 @@ import {
   codemodeObjectInfo,
   createCodemodeModule,
   isCodemodeModule,
+  iterator,
 } from "./codemode-module";
 
 describe("createCodemodeModule", () => {
@@ -240,6 +241,21 @@ describe("createCodemodeModule", () => {
       expect(() => callable(async () => null, { "not-ok": async () => null })).toThrow(
         /member "not-ok" must be named like a JavaScript identifier/,
       );
+    });
+  });
+
+  describe("iterator", () => {
+    it("makes a member, which a callable can hold beside its methods", () => {
+      const pages = iterator({ start: () => 0, next: async () => ({ done: true }) });
+      expect(codemodeMemberKind(pages)).toBe("iterator");
+      expect(codemodeMemberKind(callable(async () => null, { pages }))).toBe("callable");
+    });
+
+    it("refuses a definition without start and next functions", () => {
+      expect(() => iterator({ start: () => 0 } as never)).toThrow(/start and next functions/);
+      expect(() =>
+        iterator({ start: () => 0, next: async () => ({ done: true }), close: 1 as never }),
+      ).toThrow(/close must be a function/);
     });
   });
 

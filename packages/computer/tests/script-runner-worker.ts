@@ -17,6 +17,7 @@ import {
   createCodemodeModule,
   fallback,
   field,
+  iterator,
   promised,
   readable,
   unsafeToRepeat,
@@ -466,6 +467,18 @@ const TestServer = objectsModule.define("Server", ({ name }: { name: string }) =
           countCall(`all ${name}.${tool}`);
           return { all: tool, args: [...args] };
         },
+        // Three pages, each read counted, and a close counted with the cursor it stopped at.
+        pages: iterator<{ cursor: number }, { cursor: number; tool: string }>({
+          start: () => ({ cursor: 0 }),
+          next: async ({ cursor }) => {
+            if (cursor >= 3) return { done: true };
+            countCall(`page ${name}.${tool} ${cursor}`);
+            return { value: { cursor, tool }, state: { cursor: cursor + 1 } };
+          },
+          close: async ({ cursor }) => {
+            countCall(`close ${name}.${tool} ${cursor}`);
+          },
+        }),
       },
     ),
 }));

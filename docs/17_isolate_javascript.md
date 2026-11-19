@@ -620,6 +620,40 @@ typeof github.list_issues;       // "function"
 
 Each call is a host call of its own, journaled and replayed like any method: `@call:list` and `@call:list/all` for a named member, `@any:` and `@any:all` with the key first for a fallback's. The function is made once per object and key, its methods' names must be JavaScript identifiers, and it has no `then`, so awaiting it without calling it makes no host call. A fallback that answers with a callable must give every key one with the same methods.
 
+##### Value iterators
+
+`iterator({ start, next, close })` makes a method that returns an async iterator of values in code, such as a listing's pages. Its state is explicit, so a run can pick it up from the journal:
+
+```ts
+import { iterator } from "@cloudflare/computer";
+
+const pages = (name, tool) =>
+  iterator({
+    start: ([args]) => ({ args, cursor: null }),
+    next: async ({ args, cursor }, ctx) => {
+      if (cursor === undefined) return { done: true };
+      const page = await mcp.call(name, tool, { ...args, cursor }, ctx);
+      return { value: page, state: { args, cursor: page.nextCursor } };
+    },
+    close: async (state, ctx) => {},     // optional: when code stops early
+  });
+const Server = tools.define("Server", ({ name }) => ({
+  [fallback]: (tool) => callable(call(name, tool), { pages: pages(name, tool) }),
+}));
+```
+
+```js
+for await (const page of github.list_issues.pages({ owner, repo })) {
+  if (page.issues.some(isTheOne)) break;   // break calls close
+}
+```
+
+An iterator can be an object's member, a callable's (as here), or what a fallback answers with. The first `next()` starts it: `start` gets the method's arguments and returns the first state. Then each `next()` is one host call, `next(state, ctx)` on the host, which returns `{ value, state }` for the next value and the state after it, or `{ done: true }`. `break`, or `return()`, calls `close` with the latest state. Code's calls on one iterator go one at a time.
+
+The state must be something object state can be. It travels in every answer, so the journal holds each one. A replay answers every `next()` from the journal without calling `next`, and a run that carries on live after a pause or a restart calls `next` with the last state it journaled, so it picks up where it was, and no value is read twice. The iterator keeps nothing else, so it needn't be rebuilt. Each `next()` counts against `maxCapabilityCalls` and the capability byte budgets like any call, and one that would answer past `maxHostCallMs` says so, and the isolate asks again while `next` carries on. On the wire, `@iter:<path>` starts one and answers its id, `<ref>~<call>`, and first state; `@next:<path>` and `@return:<path>` take the id. The path is the member's name, `<member>/<iterator>` for a callable's, and `*` or `*/<iterator>` for a fallback's, whose key comes first in `@iter`'s arguments.
+
+To read every page in one call, give the callable a plain method that loops `start` and `next` on the host and returns the merged result, such as `all`. A replay answers that from the journal in one step, without reading any page again.
+
 `context(name, create)` adds `ctx[name]` to every function and method in the module. Without options it's made once, when the backend connects, from the services a factory gets. With `{ scoped: true }` it's made once for each scope of a run, from `({ id, metadata, signal }, host)`, the first time a method reads it, and `ctx[name]` is then a promise of the value:
 
 ```ts

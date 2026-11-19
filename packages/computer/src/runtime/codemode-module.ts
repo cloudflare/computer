@@ -2,6 +2,7 @@ import { deserialize, serialize } from "capnweb";
 
 import { assertExportNames } from "./export-names";
 import type {
+  WorkspaceRuntimeValue,
   WorkspaceModuleCallContext,
   WorkspaceModuleExecution,
   WorkspaceModuleFunction,
@@ -94,7 +95,7 @@ const MEMBER = Symbol.for("@cloudflare/computer/codemode-member");
 /**
  * An object member that isn't a plain method: a value, a promise, a stream, or a method with
  * methods of its own. Make one with `field()`, `promised()`, `readable()`, `writable()` or
- * `callable()`.
+ * `callable()`, or a method that returns an async iterator, made with `iterator()`.
  */
 export type CodemodeMember =
   | { readonly [MEMBER]: "field"; readonly value: unknown }
@@ -117,8 +118,31 @@ export type CodemodeMember =
   | {
       readonly [MEMBER]: "callable";
       readonly call: WorkspaceModuleFunction;
-      readonly members: Readonly<Record<string, WorkspaceModuleFunction>>;
-    };
+      readonly members: Readonly<Record<string, WorkspaceModuleFunction | CodemodeMember>>;
+    }
+  | ({ readonly [MEMBER]: "iterator" } & CodemodeIterator<unknown, unknown>);
+
+/**
+ * An iterator's host side. `start` turns the call's arguments into the iterator's first state,
+ * and `next` reads one value from a state and gives the state after it, or says it's done.
+ * `close` runs when code stops early, with `break` or `return()`. A state must be what object
+ * state can be, and is all the iterator keeps: the journal holds the one each step gives, and a
+ * run that carries on live after a restart calls `next` with the last one journaled.
+ */
+export interface CodemodeIterator<State, Value> {
+  start(
+    args: readonly WorkspaceRuntimeValue[],
+    ctx: WorkspaceModuleCallContext,
+  ): State | Promise<State>;
+  next(
+    state: State,
+    ctx: WorkspaceModuleCallContext,
+  ):
+    | { value: Value; state: State }
+    | { done: true }
+    | Promise<{ value: Value; state: State } | { done: true }>;
+  close?(state: State, ctx: WorkspaceModuleCallContext): void | Promise<void>;
+}
 
 /** What a member is, as an object's descriptor names it. */
 export type CodemodeMemberKind = CodemodeMember[typeof MEMBER];
@@ -181,7 +205,7 @@ export function writable(
  */
 export function callable(
   call: WorkspaceModuleFunction,
-  members: Readonly<Record<string, WorkspaceModuleFunction>> = {},
+  members: Readonly<Record<string, WorkspaceModuleFunction | CodemodeMember>> = {},
 ): CodemodeMember {
   if (typeof call !== "function") throw new TypeError("callable() takes a function.");
   for (const [name, member] of Object.entries(members)) {
@@ -191,8 +215,10 @@ export function callable(
         `callable()'s member ${JSON.stringify(name)} must be named like a JavaScript identifier.`,
       );
     }
-    if (typeof member !== "function") {
-      throw new TypeError(`callable()'s member ${JSON.stringify(name)} must be a method.`);
+    if (typeof member !== "function" && codemodeMemberKind(member) !== "iterator") {
+      throw new TypeError(
+        `callable()'s member ${JSON.stringify(name)} must be a method or an iterator().`,
+      );
     }
   }
   return Object.freeze({
@@ -200,6 +226,27 @@ export function callable(
     call,
     members: Object.freeze({ ...members }),
   });
+}
+
+/**
+ * A method that returns an async iterator of values in code, such as the pages of a listing.
+ * `for await (const page of server.list_issues.pages(args))` calls `start` once, then `next` in
+ * a host call of its own for each value, and `close` if the loop stops early. A call that would
+ * wait for its value past its deadline answers to say so, and the isolate asks again.
+ */
+export function iterator<State, Value>(definition: CodemodeIterator<State, Value>): CodemodeMember {
+  if (typeof definition?.start !== "function" || typeof definition.next !== "function") {
+    throw new TypeError("iterator() takes start and next functions.");
+  }
+  if (definition.close !== undefined && typeof definition.close !== "function") {
+    throw new TypeError("An iterator()'s close must be a function.");
+  }
+  return Object.freeze({
+    [MEMBER]: "iterator" as const,
+    start: definition.start.bind(definition),
+    next: definition.next.bind(definition),
+    ...(definition.close === undefined ? {} : { close: definition.close.bind(definition) }),
+  }) as CodemodeMember;
 }
 
 /** The member a value is, or undefined for a method or anything else. */
@@ -229,7 +276,7 @@ export type CodemodeObjectMethods = Readonly<
 
 /**
  * An object's fallback: the member for a key the object doesn't otherwise have, a method or a
- * `callable()`.
+ * `callable()`, or a method that returns an async iterator, made with `iterator()`.
  */
 export type CodemodeFallback = (key: string) => WorkspaceModuleFunction | CodemodeMember;
 
@@ -552,14 +599,18 @@ export function containsUrl(value: unknown, seen: Set<object>): boolean {
   return children.some((child) => containsUrl(child, seen));
 }
 
-/** A copy of an object's state, as the journal will keep it. */
-export function snapshotState(kind: string, state: unknown): unknown {
+/** A copy of an object's state, or another, named by `what`, as the journal will keep it. */
+export function snapshotState(
+  kind: string,
+  state: unknown,
+  what = `Codemode object ${JSON.stringify(kind)}'s state`,
+): unknown {
   try {
     if (containsUrl(state, new Set())) throw new Error("Workers RPC can't carry a URL.");
     return deserialize(serialize(state));
   } catch (error) {
     throw new Error(
-      `Codemode object ${JSON.stringify(kind)}'s state must be serializable: ${error instanceof Error ? error.message : String(error)}`,
+      `${what} must be serializable: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
 }

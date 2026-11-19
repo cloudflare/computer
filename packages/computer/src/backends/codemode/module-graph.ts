@@ -726,9 +726,10 @@ function capabilitiesModule(maxCapabilityBytes: number) {
     }
     // An object's fields are its values; its promises and streams are made the first time code
     // reads them, and work through host calls on \`@<op>:<member>\`. A call that would have waited
-    // past its deadline answers to say so, and is made again. An object with a fallback sends
-    // any other key but its own methods to it, as \`@any:\` with the key first. An exported
-    // object lasts as long as the backend, so disposing it does nothing.
+    // past its deadline answers to say so, and is made again. Callable members are functions on
+    // \`@call:<member>\`, and iterators work through \`@iter\`, \`@next\` and \`@return\`. An object with a
+    // fallback sends any other key but its own methods to it, as \`@any:\` with the key first. An
+    // exported object lasts as long as the backend, so disposing it does nothing.
     function objectProxy(ref, members, fieldsOf, fallback, methodNames) {
       const exported = ref.includes("#export-");
       let released;
@@ -747,13 +748,54 @@ function capabilitiesModule(maxCapabilityBytes: number) {
       };
       const guarded = (op, args) =>
         released !== undefined ? Promise.reject(disposedError()) : call(namespace, op, args);
-      // A callable member is a function, with its methods as properties. \`prefix\` goes before
-      // the arguments: the key, for a fallback's member.
-      const callableFunction = (op, prefix, shape) => {
+      // An async iterator of a host iterator's values. It starts on the first next(), and each
+      // next() is one call, made one after another. Stopping early, with break or return(),
+      // closes it on the host.
+      const iteratorFrom = (path, args) => {
+        let id;
+        let done = false;
+        let queue = Promise.resolve();
+        const step = async () => {
+          if (done) return { done: true, value: undefined };
+          id ??= (await guarded("@iter:" + path, args)).iterator;
+          for (;;) {
+            const answer = await guarded("@next:" + path, [id]);
+            if (answer?.again === true) continue;
+            if (answer?.done === true) {
+              done = true;
+              return { done: true, value: undefined };
+            }
+            return { done: false, value: answer.value };
+          }
+        };
+        const finish = async (value) => {
+          if (!done && id !== undefined) await guarded("@return:" + path, [id]);
+          done = true;
+          return { done: true, value };
+        };
+        const queued = (task) => {
+          const result = queue.then(task);
+          queue = result.catch(() => {});
+          return result;
+        };
+        return {
+          next: () => queued(step),
+          return: (value) => queued(() => finish(value)),
+          [Symbol.asyncIterator]() {
+            return this;
+          },
+        };
+      };
+      // A callable member is a function, with its methods and iterators as properties. \`base\` is
+      // its name, or "*" for a fallback's member, whose key \`prefix\` puts first in the arguments.
+      const callableFunction = (base, prefix, shape) => {
+        const op = base === "*" ? "@any:" : "@call:" + base;
         const fn = (...args) => guarded(op, [...prefix, ...args]);
-        const path = op.endsWith(":") ? op : op + "/";
-        for (const name of Object.keys(shape?.members ?? {})) {
-          const method = (...args) => guarded(path + name, [...prefix, ...args]);
+        for (const [name, kind] of Object.entries(shape?.members ?? {})) {
+          const method =
+            kind === "iterator"
+              ? (...args) => iteratorFrom(base + "/" + name, [...prefix, ...args])
+              : (...args) => guarded((base === "*" ? op : op + "/") + name, [...prefix, ...args]);
           Object.defineProperty(fn, name, { value: method, enumerable: true, configurable: true, writable: true });
         }
         return fn;
@@ -763,7 +805,9 @@ function capabilitiesModule(maxCapabilityBytes: number) {
         if (made.has(key)) return made.get(key);
         let value;
         if (kind?.kind === "callable") {
-          value = callableFunction("@call:" + key, [], kind);
+          value = callableFunction(key, [], kind);
+        } else if (kind === "iterator") {
+          value = (...args) => iteratorFrom(key, args);
         } else if (kind === "promise") {
           value = memberCall("await", key, [], (answer) => answer?.done === false).then((answer) => answer.value);
           // Rejects for code that awaits it, and isn't unhandled for code that doesn't.
@@ -811,10 +855,12 @@ function capabilitiesModule(maxCapabilityBytes: number) {
           if (members != null && Object.hasOwn(members, key)) return member(key, members[key]);
           let method = methods.get(key);
           if (method === undefined) {
-            method =
-              fallback != null && !(methodNames ?? []).includes(key)
-                ? callableFunction("@any:", [key], fallback)
-                : (...args) => guarded(key, args);
+            const viaFallback = fallback != null && !(methodNames ?? []).includes(key);
+            method = !viaFallback
+              ? (...args) => guarded(key, args)
+              : fallback === "iterator"
+                ? (...args) => iteratorFrom("*", [key, ...args])
+                : callableFunction("*", [key], fallback);
             methods.set(key, method);
           }
           return method;
