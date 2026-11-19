@@ -2024,11 +2024,11 @@ describe("interrupts", () => {
     throw new Error(`no call of ${id} is waiting`);
   }
 
-  async function respond(id: string, callId: string, value: unknown) {
+  async function respond(id: string, callId: string, value: unknown, backend?: string) {
     const response = await SELF.fetch("https://example.test/interrupt-respond", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ id, callId, value }),
+      body: JSON.stringify({ id, callId, value, backend }),
     });
     return (await response.json()) as { ok: boolean; code?: string };
   }
@@ -2526,6 +2526,103 @@ describe("interrupts", () => {
       },
     });
     expect(await calls()).toMatchObject({ "agent failTool": 1 });
+  });
+
+  // The interface codemode modules are meant to build, under scheme "agent": a root module with
+  // functions, an object whose \`list\` is callable, and an error class, beside a tools module
+  // whose server answers any tool. The run waits mid-iteration, so its second scope replays
+  // every call before the wait from the journal, then carries on live.
+  it("serves the agent interface from host modules alone, across a replay", async () => {
+    await start(
+      "agent-interface",
+      `
+        import { help, search, resources, ToolError } from "agent";
+        import { github } from "agent:tools";
+        import { approve } from "agent:host";
+        export default async function () {
+          const issue = await github.get_issue({ owner: "cloudflare", issue_number: 1 });
+          const dotted = await github["files.read"]({ path: "README.md" });
+          const raw = await github.list_issues.raw({ owner: "cloudflare" });
+          const all = await github.list_issues.all({ owner: "cloudflare" });
+          const docs = await github.$.describe("list_issues");
+          const pages = [];
+          for await (const page of github.list_issues.pages({ owner: "cloudflare" })) {
+            pages.push(page.items);
+            if (pages.length === 1) await approve("keep paging");
+            if (pages.length === 2) break;
+          }
+          let failure;
+          try {
+            await github.create_issue({});
+          } catch (error) {
+            failure = { tool: error instanceof ToolError, error: error instanceof Error, name: error.name, message: error.message, code: error.code, server: error.server };
+          }
+          return {
+            help: await help(),
+            found: await search("issues"),
+            page: await resources.list(),
+            every: await resources.list.all(),
+            types: [typeof github.list_issues, typeof resources.list, typeof github.$.describe],
+            issue, dotted, raw, all, docs, pages, failure,
+          };
+        }
+      `,
+      { backend: "agent" },
+    );
+    const call = await waitingCall("agent-interface");
+    expect(await respond("agent-interface", call.callId, { ok: true }, "agent")).toEqual({
+      ok: true,
+    });
+    const response = await SELF.fetch(
+      "https://example.test/runtime-get?id=agent-interface&backend=agent",
+    );
+    expect(await response.json()).toMatchObject({
+      status: "completed",
+      value: {
+        help: "Call tools as server.tool(args).",
+        found: [{ server: "github", tool: "list_issues", words: "issues" }],
+        page: { items: ["r1"], next: "c1" },
+        every: ["r1", "r2"],
+        types: ["function", "function", "function"],
+        issue: { tool: "get_issue", args: { owner: "cloudflare", issue_number: 1 } },
+        dotted: { tool: "files.read", args: { path: "README.md" } },
+        raw: { content: [{ type: "text", text: "list_issues" }] },
+        all: { items: [1, 2, 3, 4, 5, 6] },
+        docs: "github.list_issues",
+        pages: [
+          [1, 2],
+          [3, 4],
+        ],
+        failure: {
+          tool: true,
+          error: true,
+          name: "ToolError",
+          message: "github.create_issue: owner is required",
+          code: "failed",
+          server: "github",
+        },
+      },
+    });
+    // Each call ran once: the second scope answered those before the wait from the journal.
+    // Only the call that waited ran again, to take its answer.
+    // The break closed the iterator at the page after the last one read.
+    expect(await calls()).toEqual({
+      "agent ask:keep paging": 2,
+      "agent answered:keep paging": 1,
+      "agent call github.get_issue": 1,
+      "agent call github.files.read": 1,
+      "agent raw github.list_issues": 1,
+      "agent all github.list_issues": 1,
+      "agent describe github": 1,
+      "agent page github.list_issues 0": 1,
+      "agent page github.list_issues 1": 1,
+      "agent close github.list_issues 2": 1,
+      "agent call github.create_issue": 1,
+      "agent help": 1,
+      "agent search": 1,
+      "agent resources.list": 1,
+      "agent resources.list.all": 1,
+    });
   });
 
   it("refuses a callback to a codemode module in a replayable run", async () => {
