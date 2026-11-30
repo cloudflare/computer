@@ -7,6 +7,7 @@ import type {
   WorkspaceExecutionMetadata,
   WorkspaceRuntimePendingCall,
   WorkspaceRuntimeExecExit,
+  WorkspaceRuntimeResumedExec,
   WorkspaceRuntimeValue,
   WorkspaceStub,
 } from "../src/index";
@@ -77,6 +78,8 @@ function fakeContainerBackend(): WorkspaceBackend {
 const durableCalls = new Map<string, number>();
 // Each call onWait was told about.
 const waits: WorkspaceRuntimePendingCall[] = [];
+// Each run onResumed was told about, with the session events the run had made by then.
+const resumes: Array<{ exec: WorkspaceRuntimeResumedExec; events: string[] }> = [];
 // Each exit onDetachedExit was handed, as often as it was handed it.
 const exits: WorkspaceRuntimeExecExit[] = [];
 // Execs whose next onDetachedExit call throws, as a hook that couldn't
@@ -335,6 +338,11 @@ function codemodeBackend(
     maxStdioBytes: overrides.maxStdioBytes ?? 64,
     maxCapabilityBytes: 1024,
     onWait: (call) => void waits.push(call),
+    onResumed: (exec) =>
+      void resumes.push({
+        exec,
+        events: sessionEvents.filter((item) => item.id === exec.id).map((item) => item.event),
+      }),
     onDetachedExit: (exec) => {
       if (refuseExit.delete(exec.id)) throw new Error("the app is away");
       exits.push(exec);
@@ -606,6 +614,10 @@ export class HostDO extends DurableObject<Env> {
 
   waits() {
     return waits;
+  }
+
+  resumes(id: string) {
+    return resumes.filter((resume) => resume.exec.id === id);
   }
 
   // Runs source through the exec tool with `detach`, as an agent would,
@@ -954,6 +966,10 @@ export default class extends WorkerEntrypoint<Env> {
             },
           ),
         });
+      }
+
+      if (url.pathname === "/interrupt-resumes") {
+        return Response.json(await stub.resumes(url.searchParams.get("id") ?? ""));
       }
 
       if (url.pathname === "/interrupt-waits") {

@@ -30,6 +30,7 @@ import type {
   WorkspaceRuntimeLoader,
   WorkspaceRuntimePendingCall,
   WorkspaceRuntimeExecExit,
+  WorkspaceRuntimeResumedExec,
   WorkspaceRuntimeValue,
 } from "../../runtime/types";
 import { WORKSPACE_ROOT } from "../../workspace-root";
@@ -161,6 +162,18 @@ export interface CodemodeBackendOptions {
    * change in any release.
    */
   onWait?: (call: WorkspaceRuntimePendingCall) => void | Promise<void>;
+  /**
+   * Called when a run that was waiting in `ctx.interrupt()` starts again,
+   * because its last waiting call was answered: through `respond()`,
+   * while it was being released, or after a restart. It's called as the
+   * run's isolate starts, before the run makes its next host call, so
+   * whatever serves those calls, such as a session that let go when the
+   * run paused, can come back for them. It's called at most once per
+   * resume, and a crash in between loses the call. What it throws is
+   * logged and otherwise ignored. Experimental: it may change in any
+   * release.
+   */
+  onResumed?: (exec: WorkspaceRuntimeResumedExec) => void | Promise<void>;
   /**
    * Called once a detached exec exits, however it exits, with how it
    * ended. An exec detaches through `runtime.detachExec()`, or the exec
@@ -1117,9 +1130,27 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
         cpuMs: start.cpuMs,
         journal,
       });
+      // Only an answer starts a run again without counting an attempt.
+      if (!counts) this.#notifyResumed(record);
     } catch (error) {
       fail(error instanceof Error ? error.message : String(error));
     }
+  }
+
+  #notifyResumed(record: ExecutionRecord) {
+    const { onResumed } = this.#options;
+    if (onResumed === undefined) return;
+    const exec: WorkspaceRuntimeResumedExec = {
+      id: record.id,
+      backend: this.#backendId,
+      metadata: this.#metadataOf(record.id),
+    };
+    // After the current call, so the hook can't hold up the run.
+    void Promise.resolve()
+      .then(() => onResumed(exec))
+      .catch((error: unknown) => {
+        console.error({ message: "onResumed failed", id: record.id, error: String(error) });
+      });
   }
 
   // What a run depends on to replay the same way. A run resumes only on

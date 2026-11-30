@@ -374,6 +374,19 @@ export interface WorkspaceRuntimePendingCall {
 }
 
 /**
+ * A run that starts again once its calls waiting in `ctx.interrupt()`
+ * are answered, as a backend's `onResumed` hears it. Experimental: it
+ * may change in any release.
+ */
+export interface WorkspaceRuntimeResumedExec {
+  /** The exec that resumed. */
+  readonly id: string;
+  readonly backend: string;
+  /** The `metadata` the run was started with, or an empty object. */
+  readonly metadata: WorkspaceExecutionMetadata;
+}
+
+/**
  * How a detached exec ended, as a backend's `onDetachedExit` hears it.
  * Experimental: it may change in any release.
  */
