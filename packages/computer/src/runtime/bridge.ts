@@ -358,7 +358,7 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
     }
     // The run is being released for an interrupt. A call it makes now
     // runs live when it resumes.
-    if (this.#holding) return new Promise<never>(() => undefined);
+    if (this.#holding) return this.#unanswered();
     let requestBytes: number;
     // A codemode module can take callbacks and other live values, but
     // only in a run that doesn't replay, since the journal can't keep them.
@@ -617,7 +617,7 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
       })
       .then((response) => {
         // An interrupted call answers nothing: it runs again once answered.
-        if (this.#waiting.has(abort)) return new Promise<never>(() => undefined);
+        if (this.#waiting.has(abort)) return this.#unanswered();
         // Write before deliver: the journal holds the response before the
         // isolate can act on it. A filesystem change is synchronous SQL on
         // the same database, with no I/O between it and here, so it and
@@ -659,6 +659,26 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
     // Settles only when the run is released and the call aborted.
     return new Promise<never>((_, reject) => {
       abort.signal.addEventListener("abort", () => reject(abort.signal.reason), { once: true });
+    });
+  }
+
+  /**
+   * What the isolate gets for a call the run doesn't answer: one waiting
+   * for an answer, or one made while the run is being released. Nothing
+   * until the bridge is cancelled, while the isolate could still act on
+   * it, and then an error that isn't journaled, so a released run still
+   * gets the call's real answer when it resumes. Stopping the isolate
+   * doesn't end the host's call into its Dynamic Worker while the
+   * isolate's own calls are open, and that open call keeps the Durable
+   * Object in memory, up to 15 minutes.
+   */
+  #unanswered(): Promise<BridgeResponse> {
+    const answer = () =>
+      boundedError(new Error("Workspace execution is being cancelled."), this.#maxPayloadBytes);
+    const { signal } = this.#scope;
+    if (signal.aborted) return Promise.resolve(answer());
+    return new Promise((resolve) => {
+      signal.addEventListener("abort", () => resolve(answer()), { once: true });
     });
   }
 

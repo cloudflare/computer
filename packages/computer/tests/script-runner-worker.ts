@@ -101,6 +101,45 @@ const sessionCounts = new Map<string, number>();
 // Paused closes held until the test lets them go, by execution id.
 const heldCloses = new Map<string, () => void>();
 
+// Each call into a watched backend's Dynamic Workers, by the `RUN` in its run's env, and whether
+// it has ended. One that never ends keeps the Durable Object in memory.
+const evaluations: Array<{ run: string; ended: boolean }> = [];
+
+// The Worker Loader, noting each `evaluate()` call in `evaluations`.
+function watchedLoader(loader: WorkerLoader): CodemodeBackendOptions["loader"] {
+  type Entrypoint = {
+    evaluate(
+      input: unknown,
+      host: unknown,
+      context: { env: Record<string, string> },
+    ): Promise<void>;
+  } & Partial<Disposable>;
+  return {
+    load(code) {
+      const worker = loader.load(code) as ReturnType<WorkerLoader["load"]> & Partial<Disposable>;
+      return {
+        getEntrypoint(name, options) {
+          const entrypoint = worker.getEntrypoint(name, options) as unknown as Entrypoint;
+          return {
+            evaluate(input: unknown, host: unknown, context: { env: Record<string, string> }) {
+              const evaluation = { run: context.env.RUN ?? "", ended: false };
+              evaluations.push(evaluation);
+              const done = entrypoint.evaluate(input, host, context);
+              const end = () => {
+                evaluation.ended = true;
+              };
+              done.then(end, end);
+              return done;
+            },
+            [Symbol.dispose]: () => entrypoint[Symbol.dispose]?.(),
+          };
+        },
+        [Symbol.dispose]: () => worker[Symbol.dispose]?.(),
+      };
+    },
+  };
+}
+
 function countCall(name: string): number {
   const count = (durableCalls.get(name) ?? 0) + 1;
   durableCalls.set(name, count);
@@ -313,6 +352,8 @@ const NETWORK_BACKEND = "codemode-network";
 const REPLAY_BACKEND = "codemode-replay";
 // A backend whose runs may stream only 8 KiB.
 const SMALL_STREAMS_BACKEND = "codemode-small-streams";
+// A backend whose calls into its Dynamic Workers are noted in `evaluations`.
+const WATCHED_BACKEND = "codemode-watched";
 
 function codemodeBackend(
   env: Env,
@@ -479,6 +520,11 @@ export class HostDO extends DurableObject<Env> {
           maxStdioBytes: 4096,
         }),
         codemodeBackend(env, { id: SMALL_STREAMS_BACKEND, maxStreamBytes: 8192 }),
+        codemodeBackend(env, {
+          id: WATCHED_BACKEND,
+          loader: watchedLoader(env.LOADER),
+          onInterrupt: "replay",
+        }),
         fakeContainerBackend(),
       ],
     });
@@ -536,10 +582,10 @@ export class HostDO extends DurableObject<Env> {
     return handle.id;
   }
 
-  async getRuntime(id: string, resume?: "tail", network?: boolean) {
+  async getRuntime(id: string, resume?: "tail", network?: boolean, backend?: string) {
     try {
       const handle = await this.#workspace.runtime.getExec(id, {
-        backend: network === true ? NETWORK_BACKEND : "codemode",
+        backend: backend ?? (network === true ? NETWORK_BACKEND : "codemode"),
         encoding: "utf8",
         resume,
       });
@@ -586,11 +632,14 @@ export class HostDO extends DurableObject<Env> {
     onInterrupt?: "fail" | "restart" | "replay";
     timeoutMs?: number;
     metadata?: Record<string, string>;
+    backend?: string;
+    env?: Record<string, string>;
   }) {
     durableCalls.clear();
     waits.length = 0;
     const handle = await this.#workspace.runtime.exec(input.source, {
-      backend: "codemode",
+      backend: input.backend ?? "codemode",
+      env: input.env,
       id: input.id,
       onInterrupt: input.onInterrupt ?? "replay",
       timeoutMs: input.timeoutMs,
@@ -606,6 +655,10 @@ export class HostDO extends DurableObject<Env> {
 
   waits() {
     return waits;
+  }
+
+  evaluations(run: string) {
+    return evaluations.filter((evaluation) => evaluation.run === run);
   }
 
   // Runs source through the exec tool with `detach`, as an agent would,
@@ -676,8 +729,8 @@ export class HostDO extends DurableObject<Env> {
     return release !== undefined;
   }
 
-  killRuntime(id: string) {
-    return this.#workspace.runtime.killExec(id, { backend: "codemode" });
+  killRuntime(id: string, backend?: string) {
+    return this.#workspace.runtime.killExec(id, { backend: backend ?? "codemode" });
   }
 
   disposeRuntime(id: string) {
@@ -911,6 +964,7 @@ export default class extends WorkerEntrypoint<Env> {
           url.searchParams.get("id") ?? "missing",
           url.searchParams.get("resume") === "tail" ? "tail" : undefined,
           url.searchParams.has("network"),
+          url.searchParams.get("backend") ?? undefined,
         );
         return response.ok
           ? Response.json(response.result)
@@ -951,9 +1005,15 @@ export default class extends WorkerEntrypoint<Env> {
               onInterrupt?: "fail" | "restart" | "replay";
               timeoutMs?: number;
               metadata?: Record<string, string>;
+              backend?: string;
+              env?: Record<string, string>;
             },
           ),
         });
+      }
+
+      if (url.pathname === "/evaluations") {
+        return Response.json(await stub.evaluations(url.searchParams.get("run") ?? ""));
       }
 
       if (url.pathname === "/interrupt-waits") {
@@ -1017,7 +1077,10 @@ export default class extends WorkerEntrypoint<Env> {
       }
 
       if (url.pathname === "/runtime-kill") {
-        await stub.killRuntime(url.searchParams.get("id") ?? "missing");
+        await stub.killRuntime(
+          url.searchParams.get("id") ?? "missing",
+          url.searchParams.get("backend") ?? undefined,
+        );
         return new Response(null, { status: 204 });
       }
 
