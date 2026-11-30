@@ -640,6 +640,35 @@ export class HostDO extends DurableObject<Env> {
     return reply;
   }
 
+  // Runs source through the exec tool with `detach`, as run `id`, and
+  // reads that run again when it's already there, as a host does that
+  // calls the tool again for a run it left waiting.
+  async execReattaching(source: string, id: string) {
+    const runtime = this.#workspace.runtime;
+    const exec = defineExec({
+      workspace: {
+        runtime: {
+          exec: async (command, options) => {
+            try {
+              return await runtime.getExec(id, { backend: REPLAY_BACKEND, encoding: "utf8" });
+            } catch (error) {
+              if ((error as { code?: string }).code !== "ENOENT") throw error;
+              return runtime.exec(command, { ...options, backend: REPLAY_BACKEND, id });
+            }
+          },
+          pending: () => runtime.pending(),
+          detachExec: (execId, options) => runtime.detachExec(execId, options),
+          backends: () => runtime.backends(),
+        },
+      },
+      backends: { [REPLAY_BACKEND]: {} },
+      detach: true,
+    });
+    let reply: ExecToolOutput | undefined;
+    for await (const snapshot of exec.execute({ command: source })) reply = snapshot;
+    return reply;
+  }
+
   exits(id: string) {
     return exits.filter((exec) => exec.id === id);
   }
@@ -988,6 +1017,11 @@ export default class extends WorkerEntrypoint<Env> {
           metadata: Record<string, string>;
         };
         return Response.json(await stub.execDetached(body.source, body.metadata));
+      }
+
+      if (url.pathname === "/exec-reattaching") {
+        const body = (await request.json()) as { source: string; id: string };
+        return Response.json(await stub.execReattaching(body.source, body.id));
       }
 
       if (url.pathname === "/exits") {

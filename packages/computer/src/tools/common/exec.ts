@@ -72,10 +72,17 @@ export interface ExecWorkspaceLike {
         output?: { maxBytes: number; maxLines: number };
       },
     ): Promise<ExecRuntimeHandle>;
-    // Calls waiting in ctx.interrupt(), by execution id, and noting
-    // that nothing waits on a run any more. Needed to detach.
+    // Calls waiting in ctx.interrupt(), by execution id, with whether
+    // their run has released its isolate, and noting that nothing waits
+    // on a run any more. Needed to detach. A call that doesn't say
+    // whether its run is released counts as released.
     pending?(): Promise<
-      ReadonlyArray<{ readonly id: string; readonly callId: string; readonly payload: unknown }>
+      ReadonlyArray<{
+        readonly id: string;
+        readonly callId: string;
+        readonly payload: unknown;
+        readonly released?: boolean;
+      }>
     >;
     detachExec?(id: string, options?: { backend?: string }): Promise<boolean>;
     // What each registered backend says about itself: whether it takes
@@ -117,7 +124,8 @@ export type ExecMetadata =
 /**
  * Whether the exec tool may return before a run ends, leaving it
  * running. `true` detaches a run once it waits for an answer in
- * `ctx.interrupt()`, such as for an approval. `{ afterMs }` also
+ * `ctx.interrupt()`, such as for an approval, and has released its
+ * isolate, after its other calls finished. `{ afterMs }` also
  * detaches a run that is still going after that many milliseconds.
  * Experimental: it may change in any release.
  */
@@ -363,7 +371,9 @@ export function defineExec(options: ExecToolOptions): ExecDefinition {
         if (stopped || inFlight !== undefined) return;
         const waiting = await pending.call(runtime).catch(() => []);
         const own = waiting.filter((call) => call.id === id);
-        if (own.length > 0) {
+        // Not before the run is released: its other calls in flight may
+        // still need whoever started it.
+        if (own.length > 0 && own.every((call) => call.released !== false)) {
           await tryDetach({
             status: "waiting",
             waiting: own.map((call) => ({ callId: call.callId, payload: call.payload })),
@@ -519,23 +529,23 @@ export function defineExec(options: ExecToolOptions): ExecDefinition {
           // chatty command would otherwise yield a full-buffer snapshot
           // per chunk; the terminal snapshot below always fires.
           let lastSnapshot = 0;
-          const iterator = (handle as AsyncIterable<ExecStreamEvent>)[Symbol.asyncIterator]();
+          const events = readEvents(handle as AsyncIterable<ExecStreamEvent>);
           // Whether the tool still holds the run's stream, as a `for await`
           // would: a caller that stops reading early must release it.
           let open = true;
           try {
             while (true) {
-              const next = iterator.next();
+              const next = events.next();
               const step = await Promise.race([
                 next.then((value) => ({ kind: "event" as const, value })),
                 detaching.promise.then((reason) => ({ kind: "detach" as const, reason })),
               ]);
               if (step.kind === "detach") {
-                // Stop listening without stopping the run. The read in
-                // flight settles whenever the run next prints or ends.
+                // Stop listening without stopping the run, and let go of
+                // its stream now, not once the run next prints or ends.
                 next.catch(() => undefined);
                 open = false;
-                void iterator.return?.()?.catch(() => undefined);
+                void events.stop().catch(() => undefined);
                 abortSignal?.removeEventListener("abort", onAbort);
                 yield detached(step.reason, stdout.render(), stderr.render());
                 return;
@@ -571,7 +581,7 @@ export function defineExec(options: ExecToolOptions): ExecDefinition {
             yield { ...base, error: errorMessage(err) };
             return;
           } finally {
-            if (open) await iterator.return?.()?.catch(() => undefined);
+            if (open) await events.stop().catch(() => undefined);
           }
           const late = await detaching.settle();
           if (late !== undefined) {
@@ -627,6 +637,32 @@ export function defineExec(options: ExecToolOptions): ExecDefinition {
 
 // How often a run that may detach on a wait checks for one.
 const WAIT_POLL_MS = 250;
+
+// A run's events, one at a time, and a way to stop reading them. A
+// stream, as a Workspace's handle is, is read through its reader, which
+// lets go at once even with a read waiting; an iterator's `return()`
+// waits for that read, which lasts until the run next prints or ends.
+function readEvents(source: AsyncIterable<ExecStreamEvent>): {
+  next(): Promise<IteratorResult<ExecStreamEvent>>;
+  stop(): Promise<unknown>;
+} {
+  const stream = source as Partial<ReadableStream<ExecStreamEvent>>;
+  if (typeof stream.getReader === "function") {
+    const reader = stream.getReader();
+    return {
+      next: async () => {
+        const read = await reader.read();
+        return read.done ? { done: true, value: undefined } : { done: false, value: read.value };
+      },
+      stop: () => reader.cancel(),
+    };
+  }
+  const iterator = source[Symbol.asyncIterator]();
+  return {
+    next: () => iterator.next(),
+    stop: async () => iterator.return?.(),
+  };
+}
 
 type DetachReason =
   | { status: "running" }

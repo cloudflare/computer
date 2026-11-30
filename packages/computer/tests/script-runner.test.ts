@@ -2702,6 +2702,54 @@ describe("interrupts", () => {
     ]);
   });
 
+  it("lets the exec tool detach from a run only once it's released", async () => {
+    const response = await SELF.fetch("https://example.test/exec-detached", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        source: `
+          import { approve, slowTick } from "codemode:test-host";
+          export default async () => Promise.all([slowTick(500, "slow-detach"), approve("x")]);
+        `,
+        metadata: {},
+      }),
+    });
+    const reply = (await response.json()) as { executionId: string; status: string };
+    expect(reply).toMatchObject({ status: "waiting" });
+    // The call in flight when the run started waiting had finished.
+    expect(await calls()).toMatchObject({ "slow-detach": 1 });
+    const call = await waitingCall(reply.executionId);
+    expect(call.released).toBe(true);
+    await respond(reply.executionId, call.callId, { ok: true });
+    expect(await exited(reply.executionId)).toMatchObject([{ status: "completed" }]);
+  });
+
+  async function execReattaching(source: string, id: string) {
+    const response = await SELF.fetch("https://example.test/exec-reattaching", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ source, id }),
+    });
+    expect(response.status, await response.clone().text()).toBe(200);
+    return (await response.json()) as Record<string, unknown>;
+  }
+
+  it("lets the exec tool come back to a released run again and again", async () => {
+    // More times than a run has readers: each one lets go as it detaches.
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      expect(await execReattaching(approval, "reattach")).toMatchObject({
+        executionId: "reattach",
+        status: "waiting",
+      });
+    }
+    const call = await waitingCall("reattach");
+    await respond("reattach", call.callId, { ok: true });
+    expect(await execReattaching(approval, "reattach")).toMatchObject({
+      exitCode: 0,
+      result: { ok: true },
+    });
+  });
+
   it("hands onDetachedExit an exit after a restart when the hook missed it", async () => {
     await SELF.fetch("https://example.test/refuse-exit?id=exit-restart", { method: "POST" });
     await start("exit-restart", approval);
