@@ -1915,6 +1915,7 @@ describe("interrupts", () => {
     payload: unknown;
     since: number;
     metadata: Record<string, string>;
+    released: boolean;
   };
 
   async function start(id: string, source: string, options: Record<string, unknown> = {}) {
@@ -2448,7 +2449,8 @@ describe("interrupts", () => {
     await respond("wait-notify", call.callId, { ok: true });
     expect(await result("wait-notify")).toMatchObject({ status: "completed" });
     const waits = await (await SELF.fetch("https://example.test/interrupt-waits")).json();
-    expect(waits).toEqual([call]);
+    // Its release had only started when onWait heard about it.
+    expect(waits).toEqual([{ ...call, released: false }]);
   });
 
   it("can be killed while it waits", async () => {
@@ -2460,6 +2462,122 @@ describe("interrupts", () => {
     await expect(respond("wait-kill", call.callId, { ok: true })).resolves.toMatchObject({
       code: "ENOTWAITING",
     });
+  });
+
+  type Release = {
+    exec: { id: string; backend: string; metadata: Record<string, string>; waiting: Pending[] };
+    events: string[];
+    calls: Record<string, number>;
+  };
+
+  // What onReleased heard about a run, with what the run had done by then.
+  async function releases(id: string): Promise<Release[]> {
+    const response = await SELF.fetch(
+      `https://example.test/interrupt-releases?id=${encodeURIComponent(id)}`,
+    );
+    return (await response.json()) as Release[];
+  }
+
+  it("tells onReleased once a waiting run's other calls have finished and its scope has closed", async () => {
+    await start(
+      "release-hook",
+      `
+        import { approve, slowTick } from "codemode:test-host";
+        import { use } from "codemode:test-session";
+        export default async () => {
+          await use();
+          return Promise.all([slowTick(300, "slow"), approve("x")]);
+        };
+      `,
+      { metadata: { conversation: "c4" } },
+    );
+    const call = await waitingCall("release-hook");
+    await vi.waitFor(async () => expect(await releases("release-hook")).toHaveLength(1), {
+      timeout: 2000,
+    });
+    const [release] = await releases("release-hook");
+    expect(release?.exec).toEqual({
+      id: "release-hook",
+      backend: "codemode",
+      metadata: { conversation: "c4" },
+      waiting: [{ ...call, released: true }],
+    });
+    // By then the call in flight had finished, and the scope had closed.
+    expect(release?.calls).toMatchObject({ slow: 1 });
+    expect(release?.events).toEqual(["start 1", "approve", "close paused 1", "closed 1"]);
+    await respond("release-hook", call.callId, { ok: true });
+    expect(await result("release-hook")).toMatchObject({ status: "completed" });
+    expect(await releases("release-hook")).toHaveLength(1);
+  });
+
+  it("says in pending() whether a waiting run has been released", async () => {
+    await start("release-state", session, { metadata: { holdClose: "1" } });
+    const call = await waitingCall("release-state");
+    // Its scope's close is held, so it's still being released.
+    await vi.waitFor(async () =>
+      expect(await sessionEvents("release-state")).toContain("close paused 1"),
+    );
+    expect(call.released).toBe(false);
+    expect(await pending("release-state")).toMatchObject([
+      { callId: call.callId, released: false },
+    ]);
+    expect(await releases("release-state")).toEqual([]);
+    await SELF.fetch("https://example.test/session-release?id=release-state");
+    await vi.waitFor(async () =>
+      expect(await pending("release-state")).toMatchObject([{ released: true }]),
+    );
+    expect(await releases("release-state")).toHaveLength(1);
+    await respond("release-state", call.callId, { ok: true });
+    expect(await result("release-state")).toMatchObject({ status: "completed" });
+  });
+
+  it("says a run waiting across a restart is released, without telling onReleased again", async () => {
+    await start("release-restart", approval);
+    await vi.waitFor(async () =>
+      expect(await pending("release-restart")).toMatchObject([{ released: true }]),
+    );
+    await SELF.fetch("https://example.test/durable-restart", { method: "POST" });
+    const call = await waitingCall("release-restart");
+    expect(call.released).toBe(true);
+    expect(await releases("release-restart")).toHaveLength(1);
+    await respond("release-restart", call.callId, { ok: true });
+    expect(await result("release-restart")).toMatchObject({ status: "completed" });
+  });
+
+  it("tells onReleased nothing when the answer arrives before the run is released", async () => {
+    await start(
+      "release-early",
+      `
+        import { approve, slowTick } from "codemode:test-host";
+        export default async () => Promise.all([slowTick(1000, "early"), approve("x")]);
+      `,
+    );
+    const call = await waitingCall("release-early");
+    expect(call.released).toBe(false);
+    await respond("release-early", call.callId, { ok: true });
+    expect(await result("release-early")).toMatchObject({ status: "completed" });
+    expect(await releases("release-early")).toEqual([]);
+  });
+
+  it("tells onReleased each time a run is released", async () => {
+    await start(
+      "release-twice",
+      `
+        import { approve } from "codemode:test-host";
+        export default async () => (await Promise.all([approve("one"), approve("two")])).map((a) => a.v);
+      `,
+    );
+    const first = await waitingCall("release-twice");
+    await vi.waitFor(async () => expect(await releases("release-twice")).toHaveLength(1));
+    await respond("release-twice", first.callId, { v: "first" });
+    const second = await waitingCall("release-twice", first.callId);
+    await vi.waitFor(async () => expect(await releases("release-twice")).toHaveLength(2));
+    expect((await releases("release-twice")).map((release) => release.exec.waiting)).toEqual([
+      [{ ...first, released: true }],
+      [{ ...second, released: true }],
+    ]);
+    await respond("release-twice", second.callId, { v: "second" });
+    expect(await result("release-twice")).toMatchObject({ status: "completed" });
   });
 
   it("throws in a run that can't be released", async () => {

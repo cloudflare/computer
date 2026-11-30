@@ -30,6 +30,7 @@ import type {
   WorkspaceRuntimeLoader,
   WorkspaceRuntimePendingCall,
   WorkspaceRuntimeExecExit,
+  WorkspaceRuntimeReleasedExec,
   WorkspaceRuntimeValue,
 } from "../../runtime/types";
 import { WORKSPACE_ROOT } from "../../workspace-root";
@@ -161,6 +162,20 @@ export interface CodemodeBackendOptions {
    * change in any release.
    */
   onWait?: (call: WorkspaceRuntimePendingCall) => void | Promise<void>;
+  /**
+   * Called once a run waiting in `ctx.interrupt()` has released its
+   * isolate: its other host calls have finished, its isolate has
+   * stopped, and its scope has closed with `"paused"`. From then until
+   * it's answered the run holds nothing open, so whatever serves its
+   * host calls can let go, and its Durable Object can leave memory. A
+   * run whose answers all arrive while it's being released carries
+   * straight on, and this isn't called. It's called at most once per
+   * release, and a crash in between loses the call, so treat
+   * `pending()`, which says whether each waiting run is released, as the
+   * source of truth. What it throws is logged and otherwise ignored.
+   * Experimental: it may change in any release.
+   */
+  onReleased?: (exec: WorkspaceRuntimeReleasedExec) => void | Promise<void>;
   /**
    * Called once a detached exec exits, however it exits, with how it
    * ended. An exec detaches through `runtime.detachExec()`, or the exec
@@ -844,6 +859,7 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
     if (record.status !== "running" || record.finalization) return;
     record.waiting = "released";
     this.#markSettled(record.id);
+    this.#notifyReleased(record);
     this.#resumeIfAnswered(record);
   }
 
@@ -967,12 +983,41 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
       payload: call.payload as WorkspaceRuntimeValue,
       since: call.since,
       metadata: this.#metadataOf(record.id),
+      // Its release starts now.
+      released: false,
     };
     // After the current call, so the hook can't hold up the run's release.
     void Promise.resolve()
       .then(() => onWait(pending))
       .catch((error: unknown) => {
         console.error({ message: "onWait failed", id: record.id, error: String(error) });
+      });
+  }
+
+  // Tell `onReleased` about a run that has just been released, unless
+  // every answer came while it was, and it's about to carry on.
+  #notifyReleased(record: ExecutionRecord) {
+    const { onReleased } = this.#options;
+    if (onReleased === undefined) return;
+    let waiting: WorkspaceRuntimePendingCall[];
+    try {
+      waiting = this.#pendingCalls().filter((call) => call.id === record.id);
+    } catch (error) {
+      console.error({ message: "onReleased failed", id: record.id, error: String(error) });
+      return;
+    }
+    if (waiting.length === 0) return;
+    const exec: WorkspaceRuntimeReleasedExec = {
+      id: record.id,
+      backend: this.#backendId,
+      metadata: this.#metadataOf(record.id),
+      waiting,
+    };
+    // After the current call, so the hook can't hold up the run's resume.
+    void Promise.resolve()
+      .then(() => onReleased(exec))
+      .catch((error: unknown) => {
+        console.error({ message: "onReleased failed", id: record.id, error: String(error) });
       });
   }
 
@@ -985,13 +1030,24 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
   }
 
   async pending(): Promise<Omit<WorkspaceRuntimePendingCall, "backend">[]> {
-    return waitingCalls(this.#host.db, this.#backendId).map((call) => ({
-      id: call.id,
-      callId: `${call.id}:${call.seq}`,
-      payload: call.payload as WorkspaceRuntimeValue,
-      since: call.since,
-      metadata: this.#metadataOf(call.id),
-    }));
+    return this.#pendingCalls().map(({ backend: _, ...call }) => call);
+  }
+
+  #pendingCalls(): WorkspaceRuntimePendingCall[] {
+    return waitingCalls(this.#host.db, this.#backendId).map((call) => {
+      // A run waiting across a restart was marked released when the
+      // backend connected, and one with no record has nothing running.
+      const waiting = this.#records.get(call.id)?.waiting;
+      return {
+        id: call.id,
+        backend: this.#backendId,
+        callId: `${call.id}:${call.seq}`,
+        payload: call.payload as WorkspaceRuntimeValue,
+        since: call.since,
+        metadata: this.#metadataOf(call.id),
+        released: waiting === undefined ? !this.#records.has(call.id) : waiting === "released",
+      };
+    });
   }
 
   // A run's metadata. A running record in memory has it with its
