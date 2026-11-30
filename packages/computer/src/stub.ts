@@ -482,6 +482,10 @@ export class WorkspaceRuntimeStub extends RpcTarget {
     return this.#ws.runtime.detachExec(id, options);
   }
 
+  attachExec(id: string, options: { backend?: string } = {}): Promise<boolean> {
+    return this.#ws.runtime.attachExec(id, options);
+  }
+
   // Plain data both ways, so nothing here needs disposing.
   pending(): Promise<WorkspaceRuntimePendingCall[]> {
     return this.#ws.runtime.pending();

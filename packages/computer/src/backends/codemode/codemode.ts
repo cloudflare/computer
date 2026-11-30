@@ -677,6 +677,38 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
     });
   }
 
+  // Clear the run's detached mark, unless it has already exited. One
+  // transaction, like detachExec(), so the run can't exit between the
+  // check and the change: true means its exit goes to whoever reads it,
+  // false that it went, or goes, to `onDetachedExit`. A run that was
+  // never detached has nothing to take back, and its exit goes to its
+  // readers.
+  async attachExec(input: { id: string }): Promise<boolean> {
+    assertExecutionId(input.id);
+    if (this.#options.onDetachedExit === undefined) {
+      throw new Error(`Backend ${this.#backendId} can't detach execs without onDetachedExit.`);
+    }
+    const record = this.#recordFor(input.id);
+    if (record === undefined) {
+      throw runtimeError("ENOENT", `no such execution: ${input.id}`);
+    }
+    return this.#host.db.transactionSync(() => {
+      const row = this.#host.db.one<{ status: string; detached: number }>(
+        `SELECT status, detached FROM workspace_runtime_executions WHERE backend = ? AND id = ?`,
+        this.#backendId,
+        input.id,
+      );
+      if (row === undefined) throw runtimeError("ENOENT", `no such execution: ${input.id}`);
+      if (row.status !== "running" || record.status !== "running") return row.detached !== 1;
+      this.#host.db.run(
+        `UPDATE workspace_runtime_executions SET detached = 0 WHERE backend = ? AND id = ?`,
+        this.#backendId,
+        input.id,
+      );
+      return true;
+    });
+  }
+
   #hasUndeliveredExit(id: string): boolean {
     return (
       this.#host.db.one<{ found: number }>(

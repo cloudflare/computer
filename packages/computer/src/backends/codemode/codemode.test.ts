@@ -362,12 +362,70 @@ describe("CodemodeBackend", () => {
       await again.result();
     });
 
+    it("takes back a detached exec, so its exit goes to whoever reads it", async () => {
+      const { workspace, exits, release, savedExits } = await detachedWorkspace({ answer: 42 });
+
+      const handle = await workspace.runtime.exec("export default null");
+      expect(await workspace.runtime.detachExec(handle.id)).toBe(true);
+      expect(await workspace.runtime.attachExec(handle.id)).toBe(true);
+      release();
+
+      expect(await handle.result()).toMatchObject({ exitCode: 0, value: { answer: 42 } });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(exits).toEqual([]);
+      expect(savedExits()).toBe(0);
+    });
+
+    it("won't take back an exec that exited detached, and hands its exit on once", async () => {
+      const { workspace, exits, release } = await detachedWorkspace(null);
+
+      const handle = await workspace.runtime.exec("export default null");
+      await workspace.runtime.detachExec(handle.id);
+      release();
+      await vi.waitFor(() => expect(exits).toHaveLength(1));
+
+      expect(await workspace.runtime.attachExec(handle.id)).toBe(false);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(exits).toMatchObject([{ id: handle.id, status: "completed" }]);
+    });
+
+    it("hands an exit that lands as an exec is taken back to exactly one of them", async () => {
+      for (let attempt = 0; attempt < 30; attempt += 1) {
+        const { workspace, exits, release } = await detachedWorkspace({ attempt });
+        const handle = await workspace.runtime.exec("export default null");
+        await workspace.runtime.detachExec(handle.id);
+        // The exit and the attach land in either order, closer together each time.
+        release();
+        for (let turn = 0; turn < 30 - attempt; turn += 1) await Promise.resolve();
+        const attached = await workspace.runtime.attachExec(handle.id);
+        await handle.result();
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        expect(exits).toHaveLength(attached ? 0 : 1);
+      }
+    });
+
+    it("takes back an exec nothing detached without changing anything", async () => {
+      const { workspace, exits, release } = await detachedWorkspace(null);
+
+      const handle = await workspace.runtime.exec("export default null");
+      expect(await workspace.runtime.attachExec(handle.id)).toBe(true);
+      release();
+      await handle.result();
+      // Its exit went to whoever read it, as it always would have.
+      expect(await workspace.runtime.attachExec(handle.id)).toBe(true);
+      expect(exits).toEqual([]);
+      await expect(workspace.runtime.attachExec("missing")).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+    });
+
     it("refuses to detach without onDetachedExit", async () => {
       const { workspace, release } = await detachedWorkspace(null, false);
 
       const handle = await workspace.runtime.exec("export default null");
 
       await expect(workspace.runtime.detachExec(handle.id)).rejects.toThrow(/onDetachedExit/);
+      await expect(workspace.runtime.attachExec(handle.id)).rejects.toThrow(/onDetachedExit/);
       expect(workspace.runtime.backends()[0]?.detachable).toBe(false);
       release();
       await handle.result();

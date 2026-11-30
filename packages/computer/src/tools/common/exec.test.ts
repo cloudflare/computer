@@ -227,6 +227,9 @@ function runningWorkspace(
     finish: (_code: number) => {},
     // Whether the tool stopped reading the run's events.
     cancelled: false,
+    // The runs attachExec() took back, and what it answers.
+    attached: [] as string[],
+    attachable: true,
   };
   const workspace: ExecWorkspaceLike = {
     runtime: {
@@ -270,6 +273,11 @@ function runningWorkspace(
         await state.detachDelay;
         if (going) state.detached.push(id);
         return going;
+      },
+      async attachExec(id) {
+        state.attached.push(id);
+        state.detached = state.detached.filter((item) => item !== id);
+        return state.attachable;
       },
       backends: () => backends,
     },
@@ -319,6 +327,32 @@ describe("defineExec detach", () => {
     expect(await output).toMatchObject({ status: "waiting" });
     // Not once the run next prints or ends, which may take hours.
     await vi.waitFor(() => expect(state.cancelled).toBe(true), { timeout: 200 });
+    expect(state.killed).toBe(0);
+  });
+
+  it("takes back a run it reads, so a run it detached before gives the tool its exit", async () => {
+    const { workspace, state } = runningWorkspace();
+    const exec = defineExec({ workspace, detach: true });
+    const output = last(exec.execute({ command: "refund()" }));
+    await vi.waitFor(() => expect(state.attached).toEqual(["run-1"]));
+    state.finish(0);
+
+    expect(await output).toMatchObject({ exitCode: 0, stdout: "asking\n" });
+    expect(state.detached).toEqual([]);
+  });
+
+  it("replies that a run which ended detached has its outcome on the way", async () => {
+    const { workspace, state } = runningWorkspace();
+    state.attachable = false;
+    const exec = defineExec({ workspace, detach: true });
+
+    expect(await last(exec.execute({ command: "refund()" }))).toMatchObject({
+      executionId: "run-1",
+      status: "ended",
+      note: expect.stringContaining("Don't run it again"),
+    });
+    // Its exit went to the Workspace, so the tool leaves the run's events alone.
+    expect(state.cancelled).toBe(true);
     expect(state.killed).toBe(0);
   });
 

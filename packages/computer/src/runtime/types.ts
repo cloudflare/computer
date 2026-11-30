@@ -451,6 +451,9 @@ export interface WorkspaceModuleBackendHandle {
   // Note that nothing waits on the exec any more, so its exit goes to
   // the backend's `onDetachedExit`. False if it has already exited.
   detachExec?(input: { id: string }): Promise<boolean>;
+  // Take a detached exec back, so its exit goes to whoever reads it. False
+  // if it exited detached, so its exit goes to `onDetachedExit`.
+  attachExec?(input: { id: string }): Promise<boolean>;
   // Calls waiting for an answer, and answering one.
   pending?(): Promise<Omit<WorkspaceRuntimePendingCall, "backend">[]>;
   respond?(input: { id: string; callId: string; answer: WorkspaceRuntimeValue }): Promise<void>;

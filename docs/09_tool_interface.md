@@ -418,6 +418,8 @@ With `detach`, the tool returns once a call in the run waits for an answer and t
 
 The tool doesn't deliver the outcome itself. The backend's `onDetachedExit` hears it, and the app finds the conversation through the run's `metadata` and gives the agent a new message with it. `detach` needs a runtime with `pending()` and `detachExec()`, which a `Workspace`, `workspace.stub()` and a `getWorkspace()` client have.
 
+A host can also bring the tool back to a run it detached, by having the runtime's `exec` read that run again, with `getExec()`, when the same call is made again. With a runtime that has `attachExec()`, as those three do, the tool takes back every run it reads before reading it, so the exit of a run it comes back to goes to the tool and not to `onDetachedExit` as well. A run that ended while detached gets a reply with a `status` of `"ended"`, since its outcome went to `onDetachedExit`.
+
 Wire this tool carefully: it executes arbitrary shell commands inside the configured backend. Treat its output as untrusted text when including it in later model input. Pass `exec: { backends: {} }` or `readonly: true` when command execution is not part of the agent's job, and list backends explicitly when the Workspace has one the model should not use directly.
 
 ## `publish`

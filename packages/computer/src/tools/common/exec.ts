@@ -85,6 +85,12 @@ export interface ExecWorkspaceLike {
       }>
     >;
     detachExec?(id: string, options?: { backend?: string }): Promise<boolean>;
+    // Take a detached run back, so its exit comes to whoever reads it:
+    // false if it exited detached. With detach, the tool takes back
+    // each run it reads, when the runtime can, so a run it detached
+    // before and reads again, as a host that maps a call to the same run
+    // does, gives its exit to the tool and not to onDetachedExit too.
+    attachExec?(id: string, options?: { backend?: string }): Promise<boolean>;
     // What each registered backend says about itself: whether it takes
     // structured `input`, and its description for the model. Used to
     // build the tool, to offer every backend when the caller picks none,
@@ -192,9 +198,11 @@ export type ExecToolOutput =
       command: string;
       cwd: string | null;
       backend: string;
-      // The run is still going: it detached, as `ExecToolOptions.detach` asked.
+      // The run is still going: it detached, as `ExecToolOptions.detach`
+      // asked. Or it ended while detached, so its outcome goes where a
+      // detached run's does.
       executionId: string;
-      status: "waiting" | "running";
+      status: "waiting" | "running" | "ended";
       stdout: string;
       stderr: string;
       // The calls waiting for an answer, when the run is waiting.
@@ -275,6 +283,7 @@ export function defineExec(options: ExecToolOptions): ExecDefinition {
     detach === undefined ? [] : backends.filter((b) => b.detachable).map((b) => b.id),
   );
   const detachExec = runtime.detachExec;
+  const attachExec = runtime.attachExec;
   const pending = runtime.pending;
   if (detach !== undefined) {
     if (detachExec === undefined || pending === undefined) {
@@ -439,6 +448,31 @@ export function defineExec(options: ExecToolOptions): ExecDefinition {
       } catch (err) {
         yield { ...base, error: errorMessage(err) };
         return;
+      }
+
+      // A run this tool, or an earlier call, left detached comes back to
+      // the tool, so its exit goes here and not to onDetachedExit as
+      // well. One that ended detached has its exit there already.
+      if (detachable.has(selectedBackend) && handle.id !== undefined && attachExec !== undefined) {
+        const id = handle.id;
+        const attached = await attachExec
+          .call(runtime, id, { backend: selectedBackend })
+          .catch((error: unknown) => {
+            console.error({ message: "exec: attach failed", id, error: String(error) });
+            return true;
+          });
+        if (!attached) {
+          await stopReading(handle);
+          yield {
+            ...base,
+            executionId: id,
+            status: "ended",
+            stdout: "",
+            stderr: "",
+            note: "The run already ended while nothing was waiting on it. Don't run it again: you'll get a message with its outcome.",
+          };
+          return;
+        }
       }
 
       const detaching = watchDetach(handle, selectedBackend);
@@ -637,6 +671,14 @@ export function defineExec(options: ExecToolOptions): ExecDefinition {
 
 // How often a run that may detach on a wait checks for one.
 const WAIT_POLL_MS = 250;
+
+// Let go of a run's events without reading them, if they're a stream.
+async function stopReading(handle: ExecRuntimeHandle): Promise<void> {
+  const stream = handle as Partial<ReadableStream<ExecStreamEvent>>;
+  if (typeof stream.cancel === "function" && stream.locked !== true) {
+    await stream.cancel().catch(() => undefined);
+  }
+}
 
 // A run's events, one at a time, and a way to stop reading them. A
 // stream, as a Workspace's handle is, is read through its reader, which

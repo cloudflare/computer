@@ -658,6 +658,7 @@ export class HostDO extends DurableObject<Env> {
           },
           pending: () => runtime.pending(),
           detachExec: (execId, options) => runtime.detachExec(execId, options),
+          attachExec: (execId, options) => runtime.attachExec(execId, options),
           backends: () => runtime.backends(),
         },
       },

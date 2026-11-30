@@ -194,6 +194,16 @@ if (!(await workspace.runtime.detachExec(exec.id))) {
 
 `detachExec()` returns `false`, and changes nothing, if the exec has already exited. It checks and marks the exec in one step, so every exec ends up either attached, with its result going to whoever reads it, or detached, with its exit going to `onDetachedExit`, never both and never neither. The [`exec` tool](./09_tool_interface.md#detaching) detaches this way when it's built with `detach`. `detachExec()` throws for an exec on a backend that can't detach, and `runtime.backends()` lists which backends can, as `detachable`.
 
+`attachExec()` undoes a detach, for whoever comes back to read an exec it left, such as an agent's tool call made again for a run that waited for an approval. It checks and clears the mark in one step too. It returns `true` when the exec's exit goes to whoever reads it, which is also what it returns for an exec that was never detached, and `false`, changing nothing, when the exec already exited detached: its exit goes to `onDetachedExit`, so don't act on its result as well. Call it before `getExec()`.
+
+```ts
+if (await workspace.runtime.attachExec(id)) {
+  const result = await (await workspace.runtime.getExec(id)).result();
+} else {
+  // It ended while detached: onDetachedExit has it.
+}
+```
+
 `status` is `"completed"`, `"failed"` or `"cancelled"`, and `stdout` and `stderr` hold the last 16 KiB of each. The backend saves this in the same transaction that ends the exec, and deletes it once `onDetachedExit` returns. If `onDetachedExit` throws, or the object restarts before it returns, it's called again the next time the backend connects or `runtime.recover()` runs. So `onDetachedExit` may hear about an exec more than once, and should treat its `id` as the key. A quick `onDetachedExit` that saves the exit to the app's own storage, and acts on it from there, keeps the window for a repeat small. Until `onDetachedExit` takes an exit, its exec's id stays taken, even once the exec is disposed or pruned, so a new exec can't reuse it and replace the exit. Execs that were never detached save nothing.
 
 Nothing wakes a Durable Object after a deploy, so an app with detached execs should call `recover()` from an alarm while it has some it hasn't heard back from.

@@ -2734,20 +2734,45 @@ describe("interrupts", () => {
     return (await response.json()) as Record<string, unknown>;
   }
 
+  // Goes on for a while after its answer, so the tool can come back before it ends.
+  const approvalThenWork = `
+    import { approve, wait } from "codemode:test-host";
+    export default async function () {
+      const answer = await approve("deploy");
+      await wait(500, "after-answer");
+      return answer;
+    }
+  `;
+
   it("lets the exec tool come back to a released run again and again", async () => {
     // More times than a run has readers: each one lets go as it detaches.
     for (let attempt = 0; attempt < 10; attempt += 1) {
-      expect(await execReattaching(approval, "reattach")).toMatchObject({
+      expect(await execReattaching(approvalThenWork, "reattach")).toMatchObject({
         executionId: "reattach",
         status: "waiting",
       });
     }
     const call = await waitingCall("reattach");
     await respond("reattach", call.callId, { ok: true });
-    expect(await execReattaching(approval, "reattach")).toMatchObject({
+    expect(await execReattaching(approvalThenWork, "reattach")).toMatchObject({
       exitCode: 0,
       result: { ok: true },
     });
+    // The tool took the run back, so onDetachedExit doesn't hear it too.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(await exits("reattach")).toEqual([]);
+  });
+
+  it("hands onDetachedExit a run that ended while the exec tool was away, and not the tool", async () => {
+    expect(await execReattaching(approval, "reattach-late")).toMatchObject({ status: "waiting" });
+    const call = await waitingCall("reattach-late");
+    await respond("reattach-late", call.callId, { ok: true });
+    expect(await exited("reattach-late")).toMatchObject([{ status: "completed" }]);
+    expect(await execReattaching(approval, "reattach-late")).toMatchObject({
+      executionId: "reattach-late",
+      status: "ended",
+    });
+    expect(await exits("reattach-late")).toHaveLength(1);
   });
 
   it("hands onDetachedExit an exit after a restart when the hook missed it", async () => {

@@ -255,6 +255,33 @@ export class WorkspaceRuntime {
     return handle.detachExec({ id });
   }
 
+  /**
+   * Take back an exec that `detachExec()` detached, so its exit goes to
+   * whoever reads it, as `getExec()` does, and not to `onDetachedExit`.
+   * Returns false, and changes nothing, if the exec already exited while
+   * detached: its exit goes to `onDetachedExit`, so don't act on its
+   * result as well. An exec that was never detached returns true. Call
+   * it before reading a run that may have been detached, such as one a
+   * caller left waiting for an answer and comes back to. Needs a backend
+   * that can detach. Experimental: it may change in any release.
+   */
+  async attachExec(id: string, options: { backend?: string } = {}): Promise<boolean> {
+    assertExecutionId(id);
+    const backend = this.#backend(options.backend);
+    const registered = this.#options.backends.get(backend);
+    const handle = await this.#options.backendHandle(backend);
+    if (
+      registered === undefined ||
+      !this.#detachable(registered) ||
+      handle.attachExec === undefined
+    ) {
+      throw new Error(
+        `Backend ${backend} can't detach execs: it needs somewhere to send their exits, such as CodemodeBackend's onDetachedExit.`,
+      );
+    }
+    return handle.attachExec({ id });
+  }
+
   async killExec(id: string, options: WorkspaceRuntimeKillOptions = {}): Promise<void> {
     assertExecutionId(id);
     const backend = this.#backend(options.backend);
