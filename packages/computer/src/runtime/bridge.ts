@@ -710,7 +710,6 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
         entry.controller.error(new Error("Workspace execution is being cancelled."));
       }
     }
-    await this.#finishLettingGo();
     if (this.#callTimedOut) {
       throw new Error("A Workspace capability call did not settle before its deadline.");
     }
@@ -789,8 +788,10 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
 
   // Wait for what the scope is letting go of, up to the call limit, so
   // whoever ends the scope knows the host has nothing of it running. One
-  // that runs late is reported and left to finish.
-  async #finishLettingGo(): Promise<void> {
+  // that runs late is reported and left to finish. Call it after
+  // `cancelAndDrain()`, alongside closing the scope's instances, since a
+  // stream's cancel may wait for one of them to close.
+  async finishLettingGo(): Promise<void> {
     const by = Date.now() + this.#maxCallDurationMs;
     while (this.#lettingGo.size > 0) {
       if ((await until(Promise.all([...this.#lettingGo]), by)) === undefined) {

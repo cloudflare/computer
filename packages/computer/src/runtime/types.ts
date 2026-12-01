@@ -372,10 +372,12 @@ export interface WorkspaceRuntimePendingCall {
   /** The `metadata` the run was started with, or an empty object. */
   readonly metadata: WorkspaceExecutionMetadata;
   /**
-   * Whether the run has paused to wait: its other calls have finished,
-   * its isolate has stopped, and its scope has closed, so nothing of the
-   * run is left running. False while it's still pausing. A run waiting
-   * across a restart is paused.
+   * Whether the run has paused to wait: its other calls have finished, its
+   * isolate has stopped, and its scope has closed, so nothing of the run
+   * is left running. The backend waits for that cleanup up to its host
+   * call limit, and cleanup that runs longer is left to finish while the
+   * run counts as paused. False while it's still pausing. A run
+   * waiting across a restart is paused.
    */
   readonly paused: boolean;
 }

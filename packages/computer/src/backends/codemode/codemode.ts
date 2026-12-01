@@ -164,17 +164,20 @@ export interface CodemodeBackendOptions {
   onWait?: (call: WorkspaceRuntimePendingCall) => void | Promise<void>;
   /**
    * Called once a run waiting in `ctx.interrupt()` has paused: its
-   * other host calls have finished, its isolate has stopped, the streams
-   * it left open have been cancelled, the objects it let go of have been
-   * disposed, and its scope has closed with `"paused"`, each within
-   * `maxHostCallMs`. From then until it's answered the run holds nothing
-   * open, so whatever serves its host calls can let go, and its Durable
-   * Object can leave memory. A run whose answers all arrive before it
-   * has paused carries straight on, and this isn't called. It's called
-   * at most once per pause, and a crash in between loses the call, so
-   * treat `pending()`, which says whether each waiting run is paused, as
-   * the source of truth. What it throws is logged and otherwise ignored.
-   * Experimental: it may change in any release.
+   * other host calls have finished, its isolate has stopped, the
+   * streams it left open have been cancelled, the objects it let go of
+   * have been disposed, and its scope has closed with `"paused"`. The
+   * backend waits up to `maxHostCallMs` for those; one that takes
+   * longer is reported with `console.error` and left to finish, and the
+   * run pauses anyway. Apart from that, from then until it's answered
+   * the run holds nothing open, so whatever serves its host calls can
+   * let go, and its Durable Object can leave memory. A run whose
+   * answers all arrive before it has paused carries straight on, and
+   * this isn't called. It's called at most once per pause, and a crash
+   * in between loses the call, so treat `pending()`, which says whether
+   * each waiting run is paused, as the source of truth. What it throws
+   * is logged and otherwise ignored. Experimental: it may change in any
+   * release.
    */
   onPaused?: (exec: WorkspaceRuntimePausedExec) => void | Promise<void>;
   /**
@@ -905,11 +908,14 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
     await bridge.cancelAndDrain().catch(() => undefined);
     record.control = undefined;
     record.journal = undefined;
-    // The instances close before the run counts as released, so an
-    // answer that arrives meanwhile can't resume it under them. A run
-    // that ended while its host calls drained closes them as it ends.
-    if (record.status !== "running" || record.finalization) return;
-    await this.#closeInstances(record, "paused");
+    // What the run let go of finishes, and the instances close, before
+    // the run counts as released, so an answer that arrives meanwhile
+    // can't resume it under them. They go together, since a stream's
+    // cancel may wait for an instance to close. A run that ended while
+    // its host calls drained closes them as it ends.
+    const lettingGo = bridge.finishLettingGo();
+    if (record.status !== "running" || record.finalization) return lettingGo;
+    await Promise.all([lettingGo, this.#closeInstances(record, "paused")]);
   }
 
   // Close what the run's scope holds, all at
@@ -990,7 +996,10 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
     // A run released for an interrupt ends once its released calls and
     // closes are done.
     if (record.releasing !== undefined) await record.releasing;
-    const logged = record.instances?.size ? await this.#closeInstances(record, status) : [];
+    const [logged] = await Promise.all([
+      record.instances?.size ? this.#closeInstances(record, status) : [],
+      record.bridge?.finishLettingGo(),
+    ]);
     const events: TailEvent[] = [
       ...logged.map((value) => ({ name: "stderr" as const, value })),
       ...tail,
