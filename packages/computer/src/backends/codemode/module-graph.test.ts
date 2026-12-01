@@ -59,7 +59,9 @@ const fn1 = (...args) => call("host/codemode:x", "delete", args);
       objects: new Map([["github", descriptors]]),
     });
     expect(source).toContain('import { call, objectFrom } from "../workspace-capabilities.js";');
-    expect(source).toContain(`const fn1 = objectFrom(${JSON.stringify(descriptors)});`);
+    expect(source).toContain(
+      `const fn1 = objectFrom(JSON.parse(${JSON.stringify(JSON.stringify(descriptors))}));`,
+    );
     expect(source).toContain("export { fn0 as help, fn1 as github };");
   });
 });

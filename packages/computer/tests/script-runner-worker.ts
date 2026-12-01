@@ -529,12 +529,18 @@ const TestPager = objectsModule.define("Pager", () => ({
       cursor >= 2 ? { done: true } : { value: cursor, state: { cursor: cursor + 1, token } },
   }),
 }));
+// A field whose data has an own "__proto__" key, which must stay a key.
+const TestOdd = objectsModule.define("Odd", () => ({
+  info: field(JSON.parse('{"__proto__": {"admin": true}, "ok": 1}') as unknown),
+}));
 const testObjects = objectsModule.module({
   main: TestServer({ name: "main" }),
   other: TestServer({ name: "other" }),
   plain: async () => "plain",
   catalog: TestCatalog({}),
   pager: TestPager({}),
+  odd: TestOdd({}),
+  makeOdd: async () => TestOdd({}),
   connect: async ([name]) => TestServer({ name: String(name) }),
 });
 

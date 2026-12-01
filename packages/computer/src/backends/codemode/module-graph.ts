@@ -1119,8 +1119,10 @@ function hostModule(
   const namespace = JSON.stringify(`host/${specifier}`);
   const local = (name: string, index: number) => {
     const descriptors = objects.get(name);
-    if (descriptors !== undefined)
-      return `const fn${index} = objectFrom(${JSON.stringify(descriptors)});`;
+    // Parsed as data: in an object literal, a "__proto__" key would set a prototype instead.
+    if (descriptors !== undefined) {
+      return `const fn${index} = objectFrom(JSON.parse(${JSON.stringify(JSON.stringify(descriptors))}));`;
+    }
     const error = errors.get(name);
     if (error !== undefined) {
       return `const fn${index} = errorClass(${JSON.stringify(error.name)}, ${JSON.stringify(error.props)});`;

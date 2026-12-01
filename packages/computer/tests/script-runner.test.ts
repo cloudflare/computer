@@ -4003,6 +4003,27 @@ describe("exported codemode objects", () => {
     });
   });
 
+  it("gives an exported object's fields the same keys as a returned object's", async () => {
+    expect(
+      await run(
+        "exports-proto",
+        `
+          import { odd, makeOdd } from "codemode:test-objects";
+          export default async function () {
+            const shape = (info) => ({ keys: Object.keys(info), admin: info.admin ?? null });
+            return { exported: shape(odd.info), returned: shape((await makeOdd()).info) };
+          }
+        `,
+      ),
+    ).toMatchObject({
+      status: "completed",
+      value: {
+        exported: { keys: ["__proto__", "ok"], admin: null },
+        returned: { keys: ["__proto__", "ok"], admin: null },
+      },
+    });
+  });
+
   it("keeps an exported object working after code disposes it", async () => {
     expect(
       await run(
