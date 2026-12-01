@@ -3,7 +3,7 @@
  * the bridge. Each runs in a run that doesn't replay and in one that does, with a journal that
  * answers a second attempt from the first.
  */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { decodeValue, encodeValue } from "../backends/codemode/journal";
 
@@ -860,5 +860,73 @@ describe("WorkspaceRuntimeBridge iterators that aren't safe to repeat", () => {
     };
     expect(result(await bridge.call(`${QUEUE}.@next:messages`, [id]))).toEqual({ value: 0 });
     expect(reads).toEqual([0]);
+  });
+});
+
+describe("WorkspaceRuntimeBridge iterators that ask a person", () => {
+  // A journal that also keeps interrupts and their answers, as ExecutionJournal does: a call that
+  // interrupted is made again when the run resumes, with its answer.
+  function answeringJournal() {
+    const memory = memoryJournal();
+    const answers = new Map<number, unknown>();
+    const asked: number[] = [];
+    const journal: BridgeJournal = {
+      ...memory.journal,
+      begin(name, args) {
+        const step = memory.journal.begin(name, args);
+        return step.kind === "live" && answers.has(step.seq)
+          ? { ...step, answer: { value: answers.get(step.seq) } }
+          : step;
+      },
+      interrupt(seq) {
+        asked.push(seq);
+        return 0;
+      },
+    };
+    return { journal, asked, answers, restart: memory.restart };
+  }
+
+  // Each page takes longer than a call may wait, then asks a person for it.
+  function gatedModule() {
+    const tools = createCodemodeModule();
+    const Gated = tools.define("Gated", () => ({
+      pages: iterator<{ n: number }, unknown>({
+        start: () => ({ n: 0 }),
+        next: async ({ n }, ctx) => {
+          await new Promise((resolve) => setTimeout(resolve, 300));
+          return { value: await ctx.interrupt({ page: n }), state: { n: n + 1 } };
+        },
+      }),
+    }));
+    return tools.module({ gated: Gated({}) });
+  }
+
+  const GATED = "host/codemode:tools#export-gated:0";
+
+  it("waits for its answer in the call that's waiting for the page, and reads it after a resume", async () => {
+    const module = gatedModule();
+    const memory = answeringJournal();
+    const first = setup(module, { journal: memory.journal, maxCallDurationMs: 200 }).bridge;
+    const { iterator: id } = result(await first.call(`${GATED}.@iter:pages`, [])) as {
+      iterator: string;
+    };
+    // The page isn't ready by the first call's deadline, so it answers "not yet".
+    expect(result(await first.call(`${GATED}.@next:pages`, [id]))).toEqual({ again: true });
+    // The next call is the one waiting when the page asks.
+    void first.call(`${GATED}.@next:pages`, [id]);
+    await vi.waitFor(() => expect(memory.asked).toEqual([3]));
+
+    memory.answers.set(3, "approved");
+    memory.restart();
+    const second = setup(module, { journal: memory.journal, maxCallDurationMs: 200 }).bridge;
+    result(await second.call(`${GATED}.@iter:pages`, []));
+    result(await second.call(`${GATED}.@next:pages`, [id]));
+    let answer = result(await second.call(`${GATED}.@next:pages`, [id]));
+    // The page is slow again, so the call that brought the answer may answer "not yet" first.
+    while ((answer as { again?: boolean }).again === true) {
+      answer = result(await second.call(`${GATED}.@next:pages`, [id]));
+    }
+    expect(answer).toEqual({ value: "approved" });
+    expect(memory.asked).toEqual([3]);
   });
 });

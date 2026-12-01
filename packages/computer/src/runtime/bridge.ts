@@ -219,6 +219,13 @@ interface IteratorEntry {
   done: boolean;
   // A next() still running when the last call had to answer, while the object is live.
   pending?: Promise<IteratorStep>;
+  // The @next call waiting for the pending read now, which a read's ctx.interrupt() waits in.
+  waiting?: WorkspaceModuleCallContext;
+  // A read's interrupt made between two calls, sent once the next one starts waiting.
+  ask?: () => void;
+  // An answer a resumed call brought for the read's interrupt, which the read may only ask
+  // for after that call has had to answer.
+  answer?: { readonly value: unknown };
 }
 
 type IteratorStep = { done: true } | { value: unknown; state: unknown };
@@ -340,6 +347,8 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
   // live or from the journal, updates its state, so a run resumed live after a restart carries
   // on from the last journaled step.
   readonly #iterators = new Map<string, IteratorEntry>();
+  // The answer a resumed call that had interrupted brings, by its context.
+  readonly #answers = new WeakMap<WorkspaceModuleCallContext, { readonly value: unknown }>();
   // A replayable run's stream arguments, by id.
   readonly #argumentStreams = new Map<string, ArgumentStream>();
   // Signal arguments, by id. Made by whichever comes first: the call that takes it, or its abort.
@@ -612,7 +621,7 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
       async () => {
         if (name.startsWith("host/")) {
           const refBase = step?.kind === "live" ? String(step.seq) : `c${++this.#refCounter}`;
-          return this.#callHostModule(name, args, step?.kind === "live" && step.rerun, refBase, {
+          const context: WorkspaceModuleCallContext = {
             signal: abort.signal,
             deadline,
             callId,
@@ -629,7 +638,17 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
             access: this.#capability.access,
             resolvePath: (path, options) =>
               this.#capability.resolveConfined(path, options?.allowMissing ?? false),
-          });
+          };
+          if (step?.kind === "live" && step.answer !== undefined) {
+            this.#answers.set(context, step.answer);
+          }
+          return this.#callHostModule(
+            name,
+            args,
+            step?.kind === "live" && step.rerun,
+            refBase,
+            context,
+          );
         }
         if (name === "net.fetch") return this.#fetchFor(args[0], abort.signal);
         if (name === "stream.push") return this.#push(args, deadline, abort.signal);
@@ -1193,12 +1212,22 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
       return plain(null);
     }
     if (entry.done) return plain({ done: true });
+    // This call is the one waiting for the read now, so an interrupt the read makes waits here.
+    entry.answer ??= this.#answers.get(context);
+    entry.waiting = context;
+    entry.ask?.();
+    entry.ask = undefined;
     if (entry.pending === undefined) {
       // Read with the state the last answer gave, journaled or live.
       const { next: read } = iterator();
       refuseRerun(read);
       const { state } = entry;
-      const ctx = this.#memberContext(specifier, runtime, context);
+      const ctx: WorkspaceModuleCallContext = {
+        ...this.#memberContext(specifier, runtime, context),
+        // SAFETY: The answer is whatever the person sent, as ctx.interrupt()'s own is.
+        interrupt: ((payload: WorkspaceRuntimeValue) =>
+          iteratorInterrupt(entry, payload)) as WorkspaceModuleCallContext["interrupt"],
+      };
       entry.pending = Promise.resolve()
         .then(() => read(state, ctx))
         .then((step) => iteratorStep(path, step));
@@ -1213,6 +1242,8 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
     } catch (error) {
       entry.pending = undefined;
       throw error;
+    } finally {
+      if (entry.waiting === context) entry.waiting = undefined;
     }
     if (outcome === undefined) return plain({ again: true });
     if ("done" in outcome.value) return plain({ done: true });
@@ -2249,6 +2280,31 @@ function iteratorTarget(
     );
   }
   return { iterator: member as IteratorMember, args: rest };
+}
+
+// A read's ctx.interrupt(): answered with what a resumed call brought, or made in the @next call
+// that's waiting for the read, now or as soon as the next one starts. The read can outlast the
+// call that started it, so that call may already have answered.
+function iteratorInterrupt(
+  entry: IteratorEntry,
+  payload: WorkspaceRuntimeValue,
+): Promise<WorkspaceRuntimeValue> {
+  const answer = entry.answer;
+  if (answer !== undefined) {
+    entry.answer = undefined;
+    return Promise.resolve(answer.value as WorkspaceRuntimeValue);
+  }
+  return new Promise<WorkspaceRuntimeValue>((resolve, reject) => {
+    const ask = () => {
+      const waiting = entry.waiting;
+      if (waiting === undefined) {
+        entry.ask = ask;
+        return;
+      }
+      waiting.interrupt(payload).then(resolve, reject);
+    };
+    ask();
+  });
 }
 
 const iteratorState = (path: string) => `Iterator ${JSON.stringify(path)}'s state`;
