@@ -180,6 +180,8 @@ A replayable run also gets versions of a few APIs that would otherwise differ be
 
 A replay has to take the same path as the first attempt: the same calls, with the same arguments, printing the same output. If it doesn't, the run fails with a message saying where it went differently. Everything saved for a run is deleted when it settles.
 
+A run that resumes on an older version of this package, after a rollback, is answered from its journal as on any version, up to its first live call. A live call that uses something the older version doesn't have isn't a divergence there: a call to an exported codemode object fails with `Unknown codemode object`, and one to a fallback, a callable member or an iterator fails with `Unknown Workspace host module call`, as a call to a function that doesn't exist does. Code that catches the error carries on.
+
 ### Calls that mustn't run twice
 
 A call still running when the object restarted never returned, so the replay runs it again. Each host module call gets a `context.callId` that stays the same when that happens, so a function can pass it on as an idempotency key. A function that can't, such as one that charges a card, can be wrapped in `unsafeToRepeat()`, and an interruption during it fails the run instead:
