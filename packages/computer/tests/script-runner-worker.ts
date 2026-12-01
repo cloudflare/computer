@@ -288,11 +288,43 @@ const StreamProc = streamsModule.define("Proc", ({ id, run }: { id: string; run:
     sessionEvents.push({ id: run, event: `dispose ${id} ${end.reason}` });
   },
 }));
+// Objects that take a moment to let go, as closing a real resource would: a stream whose
+// cancel waits, and an object whose disposal waits. Each start and end of either goes in
+// sessionEvents under the run.
+const lettingGo = async (run: string, what: string) => {
+  sessionEvents.push({ id: run, event: `start ${what}` });
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  sessionEvents.push({ id: run, event: `end ${what}` });
+};
+const SlowStream = streamsModule.define(
+  "SlowStream",
+  ({ id, run }: { id: string; run: string }) => ({
+    stdout: readable(
+      () =>
+        new ReadableStream<Uint8Array>({
+          pull(controller) {
+            controller.enqueue(new TextEncoder().encode("line\n"));
+          },
+          cancel: () => lettingGo(run, `cancel ${id}`),
+        }),
+    ),
+  }),
+);
+const SlowDispose = streamsModule.define(
+  "SlowDispose",
+  ({ id, run }: { id: string; run: string }) => ({
+    name: field(id),
+    [Symbol.asyncDispose]: (end: WorkspaceModuleScopeEnd) =>
+      lettingGo(run, `dispose ${id} ${end.reason}`),
+  }),
+);
 const testStreams = streamsModule.module({
   spawn: async ([name], ctx) => {
     countCall(`spawn ${String(name)}`);
     return StreamProc({ id: String(name), run: ctx.execution.id });
   },
+  slowStream: async ([name], ctx) => SlowStream({ id: String(name), run: ctx.execution.id }),
+  slowDispose: async ([name], ctx) => SlowDispose({ id: String(name), run: ctx.execution.id }),
   // Reads a stream argument to its end, as text.
   upload: async ([stream]) => {
     countCall("upload");

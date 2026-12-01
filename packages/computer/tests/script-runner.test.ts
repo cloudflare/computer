@@ -2510,6 +2510,58 @@ describe("interrupts", () => {
     expect(await releases("release-hook")).toHaveLength(1);
   });
 
+  it("tells onReleased only once a stream the run left open has finished cancelling", async () => {
+    await start(
+      "release-stream",
+      `
+        import { approve } from "codemode:test-host";
+        import { slowStream } from "codemode:test-streams";
+        export default async () => {
+          const proc = await slowStream("out");
+          await proc.stdout.getReader().read();
+          return approve("x");
+        };
+      `,
+    );
+    const call = await waitingCall("release-stream");
+    await vi.waitFor(async () => expect(await releases("release-stream")).toHaveLength(1), {
+      timeout: 2000,
+    });
+    const [release] = await releases("release-stream");
+    expect(release?.events).toEqual(["approve", "start cancel out", "end cancel out"]);
+    expect(await pending("release-stream")).toMatchObject([{ released: true }]);
+    await respond("release-stream", call.callId, { ok: true });
+    expect(await result("release-stream")).toMatchObject({ status: "completed" });
+  });
+
+  it("tells onReleased only once an object the run let go of early has been disposed", async () => {
+    await start(
+      "release-disposed",
+      `
+        import { approve } from "codemode:test-host";
+        import { slowDispose } from "codemode:test-streams";
+        export default async () => {
+          {
+            using thing = await slowDispose("thing");
+          }
+          return approve("x");
+        };
+      `,
+    );
+    const call = await waitingCall("release-disposed");
+    await vi.waitFor(async () => expect(await releases("release-disposed")).toHaveLength(1), {
+      timeout: 2000,
+    });
+    const [release] = await releases("release-disposed");
+    expect(release?.events).toEqual([
+      "start dispose thing disposed",
+      "approve",
+      "end dispose thing disposed",
+    ]);
+    await respond("release-disposed", call.callId, { ok: true });
+    expect(await result("release-disposed")).toMatchObject({ status: "completed" });
+  });
+
   it("says in pending() whether a waiting run has been released", async () => {
     await start("release-state", session, { metadata: { holdClose: "1" } });
     const call = await waitingCall("release-state");

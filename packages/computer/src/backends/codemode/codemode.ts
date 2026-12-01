@@ -165,7 +165,9 @@ export interface CodemodeBackendOptions {
   /**
    * Called once a run waiting in `ctx.interrupt()` has released its
    * isolate: its other host calls have finished, its isolate has
-   * stopped, and its scope has closed with `"paused"`. From then until
+   * stopped, the streams it left open have been cancelled, the objects
+   * it let go of have been disposed, and its scope has closed with
+   * `"paused"`, each within `maxHostCallMs`. From then until
    * it's answered the run holds nothing open, so whatever serves its
    * host calls can let go, and its Durable Object can leave memory. A
    * run whose answers all arrive while it's being released carries
