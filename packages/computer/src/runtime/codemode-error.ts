@@ -31,6 +31,8 @@ export type CodemodeErrorProps<Props extends string> = { readonly [Key in Props]
 };
 
 /** An error class made by `codemodeError()`. */
+declare const codemodeErrorBrand: unique symbol;
+
 export interface CodemodeErrorClass<Props extends string = string> {
   new (
     message?: string,
@@ -39,6 +41,8 @@ export interface CodemodeErrorClass<Props extends string = string> {
     [Key in Props]?: unknown;
   };
   readonly prototype: Error;
+  /** Only `codemodeError()` makes one, so an ordinary Error class isn't mistaken for one. */
+  readonly [codemodeErrorBrand]: true;
 }
 
 /** What `codemodeError()` takes. */
@@ -131,6 +135,13 @@ export function codemodeErrorDeclaration(value: unknown): CodemodeErrorDeclarati
   return typeof declaration === "object" && declaration !== null
     ? (declaration as CodemodeErrorDeclaration)
     : undefined;
+}
+
+/** Whether a value is `Error` or a class that extends it. */
+export function isErrorClass(value: unknown): boolean {
+  if (typeof value !== "function") return false;
+  const prototype = (value as { prototype?: unknown }).prototype;
+  return value === Error || prototype instanceof Error;
 }
 
 /** The name of the declared class an error is of, or undefined. */

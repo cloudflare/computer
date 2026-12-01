@@ -230,6 +230,21 @@ describe("createCodemodeModule", () => {
       );
     });
 
+    it("refuses an Error class that codemodeError() didn't make", () => {
+      class PlainError extends Error {}
+      for (const [name, value] of [
+        ["PlainError", PlainError],
+        ["Error", Error],
+        ["TypeError", TypeError],
+      ] as const) {
+        expect(() =>
+          createCodemodeModule().module({ go: async () => null, [name]: value as never }),
+        ).toThrow(
+          `Host module "createCodemodeModule()" export ${JSON.stringify(name)} is an Error class that codemodeError() didn't make. Declare it with codemodeError(), so code gets the class instead of a function that fails.`,
+        );
+      }
+    });
+
     it("has no error classes unless it exports one", () => {
       const definition = codemodeModuleDefinition(
         createCodemodeModule().module({ go: async () => null }),

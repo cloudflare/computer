@@ -1,6 +1,11 @@
 import { deserialize, serialize } from "capnweb";
 
-import { type CodemodeErrorDeclaration, codemodeErrorDeclaration } from "./codemode-error";
+import {
+  type CodemodeErrorClass,
+  type CodemodeErrorDeclaration,
+  codemodeErrorDeclaration,
+  isErrorClass,
+} from "./codemode-error";
 import { assertExportNames } from "./export-names";
 import { isUnsafeToRepeat, unsafeToRepeat } from "./replay-safety";
 import type {
@@ -314,10 +319,7 @@ export type CodemodeFallback = (
  * builder's kinds, and error classes made by `codemodeError()`.
  */
 export type CodemodeModuleExports = Readonly<
-  Record<
-    string,
-    WorkspaceModuleFunction | CodemodeObjectMethods | (abstract new (...args: never[]) => Error)
-  >
+  Record<string, WorkspaceModuleFunction | CodemodeObjectMethods | CodemodeErrorClass<never>>
 >;
 
 /**
@@ -553,15 +555,23 @@ export function createCodemodeModule(options: CodemodeModuleOptions = {}): Codem
       const errors = new Map<string, CodemodeErrorDeclaration>();
       for (const name of names) {
         const value = exports[name];
+        const what = `Host module ${label} export ${JSON.stringify(name)}`;
         if (typeof value === "function") {
           // An error class is made in code, so it isn't a host call.
           const declaration = codemodeErrorDeclaration(value);
-          if (declaration === undefined) functions[name] = value as WorkspaceModuleFunction;
-          else errors.set(name, declaration);
+          if (declaration !== undefined) {
+            errors.set(name, declaration);
+          } else if (isErrorClass(value)) {
+            // As a host call it would only throw that a class needs `new`.
+            throw new Error(
+              `${what} is an Error class that codemodeError() didn't make. Declare it with codemodeError(), so code gets the class instead of a function that fails.`,
+            );
+          } else {
+            functions[name] = value as WorkspaceModuleFunction;
+          }
           continue;
         }
         const info = codemodeObjectInfo(value);
-        const what = `Host module ${label} export ${JSON.stringify(name)}`;
         if (info === undefined) {
           throw new Error(`${what} must be a function or an object this module defines.`);
         }
