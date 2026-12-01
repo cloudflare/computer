@@ -788,6 +788,27 @@ describe("WorkspaceRuntimeBridge value iterators", () => {
     );
   });
 
+  it("doesn't count the calls a slow next() answers again against the run's calls", async () => {
+    const { bridge } = setup(pagesModule({ slowMs: 300 }).module, {
+      maxCalls: 3,
+      maxCallDurationMs: 200,
+    });
+    const id = await startPages(bridge);
+    const pages = [];
+    for (let calls = 0; pages.length < 2 && calls < 10; calls++) {
+      const answer = result(await bridge.call(`${GITHUB}.@next:*/pages`, [id])) as {
+        again?: true;
+        value?: { cursor: number };
+      };
+      if (answer.again !== true) pages.push(answer.value?.cursor);
+    }
+    // Starting it and two pages are the three calls; the answers that said "not yet" aren't.
+    expect(pages).toEqual([0, 1]);
+    expect(errorOf(await bridge.call(`${GITHUB}.@next:*/pages`, [id]))).toMatch(
+      /exceeds 3 capability calls/,
+    );
+  });
+
   it("refuses an iterator the run wasn't given", async () => {
     const { bridge } = setup(pagesModule().module);
     expect(

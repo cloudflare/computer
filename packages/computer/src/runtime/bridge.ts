@@ -597,6 +597,7 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
         else this.#responseBytes += bytes;
       }
       this.#noteIterator(name, args, step.response);
+      this.#refundAgain(name, step.response);
       return Promise.resolve(
         this.#forIsolate({ ...step.response, at: step.at, ordinal: step.ordinal }),
       );
@@ -791,6 +792,7 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
         // An interrupted call answers nothing: it runs again once answered.
         if (this.#waiting.has(abort)) return this.#unanswered();
         this.#noteIterator(name, args, response);
+        this.#refundAgain(name, response);
         // Write before deliver: the journal holds the response before the
         // isolate can act on it. A filesystem change is synchronous SQL on
         // the same database, with no I/O between it and here, so it and
@@ -1282,6 +1284,13 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
       entry.state = response.state;
       entry.pending = undefined;
     }
+  }
+
+  // An iterator's answer that its next value isn't ready yet reads nothing, so it doesn't spend
+  // one of the run's calls: a slow next() would otherwise use up the budget waiting.
+  #refundAgain(name: string, response: BridgeResponse) {
+    if (memberOp(name)?.op !== "next" || !("result" in response)) return;
+    if ((response.result as { again?: unknown } | null)?.again === true) this.#calls -= 1;
   }
 
   // Close an iterator still open when the run ends, with the state its last answer gave. Not
