@@ -12,8 +12,10 @@ export const CONTAINERS_CA = "/etc/cloudflare/certs/cloudflare-containers-ca.crt
 export const CA_BUNDLE = "/etc/computer-remote-exec/ca-bundle.crt";
 
 /**
- * Given to the container with `start()`, so commands get them as part of the image's environment.
- * Every HTTPS connection on 443 is intercepted, so these clients see the containers' CA there.
+ * For clients that don't read the system's trust store, such as Node, or that read a bundle of
+ * their own. Every HTTPS connection on 443 is intercepted, so these clients see the containers' CA
+ * there. The env given to `start()` reaches only the entrypoint, so `ContainerExec` adds these to
+ * the `start()` env and to each command it runs through an egress.
  */
 export const CA_ENV: Record<string, string> = {
   NODE_EXTRA_CA_CERTS: CONTAINERS_CA,
