@@ -228,7 +228,7 @@ Once none of its calls are waiting, the run replays to the call and the function
 - A run is released once each call in flight has finished or is waiting too, and those waits are answered together. A call the run makes after the first interrupt is held until it resumes, so a call that interrupts straight away can leave the next one to wait for a later round.
 - `respond()` throws `ENOTWAITING` for a call that isn't waiting, such as one already answered, so answering twice changes nothing.
 - Every answer replays the run from the top.
-- A released run holds nothing open in the Durable Object, so the object can leave memory while the run waits. The stopped isolate's calls that weren't answered fail there, but that failure is never journaled: the resumed run gets the real answer. Code that catches the failure and carries on, say by waiting on a timer, keeps the call into the isolate open, and the object in memory, until it returns.
+- Once a waiting run releases its isolate, it holds nothing open in the Durable Object, so the object can be evicted while the run waits. Pending calls inside the stopped isolate fail with a cancellation error, but that error is never journaled. When the run resumes, it receives the real answer. If code catches that error and keeps running (for example, by awaiting a timer), it will keep the isolate call open and hold the Durable Object in memory until it returns.
 
 ### Detaching a run that waits
 
