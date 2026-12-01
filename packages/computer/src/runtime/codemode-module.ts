@@ -33,7 +33,9 @@ const OBJECT = Symbol.for("@cloudflare/computer/codemode-object");
  * ```
  *
  * In code, `server.list_issues(args)` and `server["files.read"](args)` both call it. `then`,
- * `toJSON` and `constructor` never reach it, so awaiting or logging an object makes no host call.
+ * `toJSON`, `constructor`, `toString`, `toLocaleString`, `valueOf` and symbols never reach it, so
+ * awaiting, logging or turning an object into a string makes no host call. A key can be any
+ * string code writes, such as `__proto__`, so look it up with `Object.hasOwn()` or a `Map`.
  */
 export const fallback: unique symbol = Symbol.for("@cloudflare/computer/codemode-fallback");
 

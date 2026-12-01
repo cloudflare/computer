@@ -779,12 +779,14 @@ function capabilitiesModule(maxCapabilityBytes: number) {
     export function objectFrom(objects) {
       return reviveObjects({ [objectMarker]: 0 }, objects);
     }
+    // Where an object's proxy keeps its fields, as the target's own properties.
+    const objectTargets = new WeakMap();
+    const inspectSymbol = Symbol.for("nodejs.util.inspect.custom");
     // Every proxy is made before any field is revived, so a field's marker can point at any
     // object in the response.
     function reviveObjects(value, objects) {
-      const fields = [];
-      const proxies = objects.map((object, index) =>
-        objectProxy(String(object.ref), object.members, () => fields[index], object.fallback, object.methods),
+      const proxies = objects.map((object) =>
+        objectProxy(String(object.ref), String(object.kind), object.members, object.fallback, object.methods),
       );
       const visit = (item) => {
         if (Array.isArray(item)) return item.map(visit);
@@ -802,7 +804,11 @@ function capabilitiesModule(maxCapabilityBytes: number) {
         return copy;
       };
       objects.forEach((object, index) => {
-        fields[index] = object.fields == null ? object.fields : visit(object.fields);
+        if (object.fields == null) return;
+        const target = objectTargets.get(proxies[index]);
+        for (const [key, field] of Object.entries(visit(object.fields))) {
+          Object.defineProperty(target, key, { value: field, enumerable: true, writable: false, configurable: true });
+        }
       });
       return visit(value);
     }
@@ -811,9 +817,38 @@ function capabilitiesModule(maxCapabilityBytes: number) {
     // past its deadline answers to say so, and is made again. Callable members are functions on
     // \`@call:<member>\`, and iterators work through \`@iter\`, \`@next\` and \`@return\`. An object with a
     // fallback sends any other key but its own methods to it, as \`@any:\` with the key first. An
-    // exported object lasts as long as the backend, so disposing it does nothing.
-    function objectProxy(ref, members, fieldsOf, fallback, methodNames) {
+    // exported object lasts as long as the backend, so disposing it does nothing. Its fields are
+    // its own properties, for \`in\`, \`Object.keys\`, spread and JSON; turning it or its functions
+    // into a string, or inspecting them, describes them without a host call; and code can't
+    // change any of them.
+    function objectProxy(ref, kind, members, fallback, methodNames) {
       const exported = ref.includes("#export-");
+      const target = Object.create(null);
+      const describeObject = () => {
+        let fields;
+        try {
+          fields = JSON.stringify(target);
+        } catch {
+          fields = "{ ... }";
+        }
+        return kind + " " + fields;
+      };
+      const toString = () => describeObject();
+      Object.defineProperty(target, inspectSymbol, {
+        value: (depth, options, inspect) =>
+          depth < 0 || typeof inspect !== "function" ? "[" + kind + "]" : kind + " " + inspect({ ...target }, options),
+      });
+      // A method or callable as code sees it: described by its name, and read-only.
+      const named = (label, fn) => {
+        const description = "[Function: " + label + "]";
+        Object.defineProperty(fn, "name", { value: label, configurable: true });
+        Object.defineProperty(fn, Symbol.toPrimitive, { value: () => description });
+        Object.defineProperty(fn, inspectSymbol, { value: () => description });
+        return Object.freeze(fn);
+      };
+      const readOnly = () => {
+        throw new TypeError("An object from a host module is read-only.");
+      };
       let released;
       const release = () => {
         released ??= Promise.resolve(host?.release(ref)).catch(() => undefined);
@@ -879,26 +914,27 @@ function capabilitiesModule(maxCapabilityBytes: number) {
       };
       // A callable member is a function, with its methods and iterators as properties. \`base\` is
       // its name, or "*" for a fallback's member, whose key \`prefix\` puts first in the arguments.
-      const callableFunction = (base, prefix, shape) => {
+      const callableFunction = (base, prefix, shape, label) => {
         const op = base === "*" ? "@any:" : "@call:" + base;
         const fn = (...args) => guarded(op, [...prefix, ...args]);
-        for (const [name, kind] of Object.entries(shape?.members ?? {})) {
+        for (const [name, memberKind] of Object.entries(shape?.members ?? {})) {
           const method =
-            kind === "iterator"
+            memberKind === "iterator"
               ? (...args) => iteratorFrom(base + "/" + name, [...prefix, ...args])
               : (...args) => guarded((base === "*" ? op : op + "/") + name, [...prefix, ...args]);
-          Object.defineProperty(fn, name, { value: method, enumerable: true, configurable: true, writable: true });
+          Object.defineProperty(fn, name, { value: named(label + "." + name, method), enumerable: true });
         }
-        return fn;
+        return named(label, fn);
       };
+      const label = (key) => kind + "." + key;
       const made = new Map();
       const member = (key, kind) => {
         if (made.has(key)) return made.get(key);
         let value;
         if (kind?.kind === "callable") {
-          value = callableFunction(key, [], kind);
+          value = callableFunction(key, [], kind, label(key));
         } else if (kind === "iterator") {
-          value = (...args) => iteratorFrom(key, args);
+          value = named(label(key), (...args) => iteratorFrom(key, args));
         } else if (kind === "promise") {
           value = memberCall("await", key, [], (answer) => answer?.done === false).then((answer) => answer.value);
           // Rejects for code that awaits it, and isn't unhandled for code that doesn't.
@@ -933,16 +969,20 @@ function capabilitiesModule(maxCapabilityBytes: number) {
         return value;
       };
       const methods = new Map();
-      return new Proxy(Object.create(null), {
-        get(_target, key) {
+      const proxy = new Proxy(target, {
+        get(target, key) {
           if (key === Symbol.dispose) return exported ? () => {} : () => void release();
           if (key === Symbol.asyncDispose) return exported ? async () => {} : release;
+          if (key === Symbol.toPrimitive) return toString;
+          if (key === inspectSymbol) return target[inspectSymbol];
           // Left alone so awaiting, logging or serializing a proxy doesn't call the host.
           if (typeof key !== "string" || key === "then" || key === "toJSON" || key === "constructor") {
             return undefined;
           }
-          const fields = fieldsOf();
-          if (fields != null && Object.hasOwn(fields, key)) return fields[key];
+          if (Object.hasOwn(target, key)) return target[key];
+          // What String(), a template or "+" ask for, answered here rather than by the host.
+          if (key === "toString" || key === "toLocaleString") return toString;
+          if (key === "valueOf") return valueOf;
           if (members != null && Object.hasOwn(members, key)) return member(key, members[key]);
           // A method's name is an identifier, and one starting with "@" would name a member
           // operation, so it's no method. A fallback gets it as a key like any other.
@@ -951,15 +991,22 @@ function capabilitiesModule(maxCapabilityBytes: number) {
           if (method === undefined) {
             const viaFallback = fallback != null && !(methodNames ?? []).includes(key);
             method = !viaFallback
-              ? (...args) => guarded(key, args)
+              ? named(label(key), (...args) => guarded(key, args))
               : fallback === "iterator"
-                ? (...args) => iteratorFrom("*", [key, ...args])
-                : callableFunction("*", [key], fallback);
+                ? named(label(key), (...args) => iteratorFrom("*", [key, ...args]))
+                : callableFunction("*", [key], fallback, label(key));
             methods.set(key, method);
           }
           return method;
         },
+        set: readOnly,
+        defineProperty: readOnly,
+        deleteProperty: readOnly,
+        setPrototypeOf: () => false,
       });
+      const valueOf = () => proxy;
+      objectTargets.set(proxy, target);
+      return proxy;
     }
     function toBytes(chunk) {
       if (chunk instanceof Uint8Array) return chunk;

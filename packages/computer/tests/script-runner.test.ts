@@ -3683,7 +3683,7 @@ describe("exported codemode objects", () => {
       status: "completed",
       value: {
         keys: ["undefined", "undefined", "undefined"],
-        json: "{}",
+        json: '{"name":"main","$":{"server":"main"}}',
         awaited: true,
       },
     });
@@ -3727,7 +3727,7 @@ describe("exported codemode objects", () => {
         exported: ["main", "main has list_issues"],
         returned: ["linear", "linear", "linear has x"],
         same: true,
-        json: "{}",
+        json: '{"server":"main"}',
       },
     });
   });
@@ -3870,6 +3870,137 @@ describe("exported codemode objects", () => {
       number
     >;
     expect(calls["close main.left_open 1"]).toBe(1);
+  });
+
+  it("turns objects and callables into strings without a host call", async () => {
+    const before = (await (
+      await SELF.fetch("https://example.test/durable-calls")
+    ).json()) as Record<string, number>;
+    const settled = await run(
+      "exports-strings",
+      `
+        import { main, catalog } from "codemode:test-objects";
+        export default async function () {
+          // The test backend keeps 64 bytes of output.
+          console.log(main.$);
+          console.log(\`c \${catalog}\`);
+          return {
+            strings: [String(main), "" + main.$, String(catalog), \`\${main.list_issues}\`],
+            functions: [String(main.list_issues.all), String(main.ping), String(catalog.list)],
+            methods: [main.toString(), main.toLocaleString(), main.valueOf() === main],
+          };
+        }
+      `,
+    );
+    expect(settled).toMatchObject({
+      status: "completed",
+      stdout: 'Client {"server":"main"}\nc Catalog {}\n',
+      value: {
+        strings: [
+          'Server {"name":"main","$":{"server":"main"}}',
+          'Client {"server":"main"}',
+          "Catalog {}",
+          "[Function: Server.list_issues]",
+        ],
+        functions: [
+          "[Function: Server.list_issues.all]",
+          "[Function: Server.ping]",
+          "[Function: Catalog.list]",
+        ],
+        methods: [
+          'Server {"name":"main","$":{"server":"main"}}',
+          'Server {"name":"main","$":{"server":"main"}}',
+          true,
+        ],
+      },
+    });
+    const after = (await (await SELF.fetch("https://example.test/durable-calls")).json()) as Record<
+      string,
+      number
+    >;
+    for (const name of ["toString", "valueOf", "toLocaleString"]) {
+      expect(after[`tool main.${name}`] ?? 0).toBe(before[`tool main.${name}`] ?? 0);
+    }
+  });
+
+  it("shows an object's fields to node:util's inspect, without a host call", async () => {
+    expect(
+      await run(
+        "exports-inspect",
+        `
+          import { inspect } from "node:util";
+          import { main } from "codemode:test-objects";
+          export default async function () {
+            return [inspect(main.$), inspect(main.list_issues)];
+          }
+        `,
+      ),
+    ).toMatchObject({
+      status: "completed",
+      value: ["Client { server: 'main' }", "[Function: Server.list_issues]"],
+    });
+  });
+
+  it("shows an object's fields as its own properties, and nothing else", async () => {
+    expect(
+      await run(
+        "exports-fields-own",
+        `
+          import { main } from "codemode:test-objects";
+          export default async function () {
+            const client = main.$;
+            return {
+              in: ["server" in client, "describe" in client, "anything" in main],
+              keys: [Object.keys(main), Object.keys(client)],
+              spread: { ...client },
+              json: JSON.stringify(main),
+              own: Object.getOwnPropertyNames(main.list_issues).filter((name) => !["length", "name"].includes(name)).sort(),
+            };
+          }
+        `,
+      ),
+    ).toMatchObject({
+      status: "completed",
+      value: {
+        in: [true, false, false],
+        keys: [["name", "$"], ["server"]],
+        spread: { server: "main" },
+        json: '{"name":"main","$":{"server":"main"}}',
+        own: ["all", "pages", "raw"],
+      },
+    });
+  });
+
+  it("refuses properties code sets on objects and callables", async () => {
+    expect(
+      await run(
+        "exports-read-only",
+        `
+          import { main } from "codemode:test-objects";
+          export default async function () {
+            const refused = [];
+            for (const assign of [
+              () => { main.note = "mine"; },
+              () => { main.name = "other"; },
+              () => { main.list_issues.note = "mine"; },
+              () => { main.list_issues.all = null; },
+              () => { delete main.name; },
+            ]) {
+              try {
+                assign();
+                refused.push(false);
+              } catch (error) {
+                refused.push(error instanceof TypeError);
+              }
+            }
+            return { refused, name: main.name, all: typeof main.list_issues.all };
+          }
+        `,
+      ),
+    ).toMatchObject({
+      status: "completed",
+      value: { refused: [true, true, true, true, true], name: "main", all: "function" },
+    });
   });
 
   it("keeps an exported object working after code disposes it", async () => {
