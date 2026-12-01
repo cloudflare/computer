@@ -75,10 +75,12 @@ export type CodemodeDescribedMember =
 
 /**
  * The descriptors of a codemode module's exported objects, by export name. An exported object's
- * ref is `<specifier>#export-<name>:0`, which no call ever issues, so it's the same on every
- * backend and in every run. Its descriptor is read from the object rebuilt from its state, as
- * the bridge would rebuild it, so describing it makes no host call. An exported object's fields
- * go into the module's source, so they must be JSON.
+ * ref is `<specifier>#export-<name>:0`, which no call ever issues. An object in its fields is
+ * named by where it sits, such as `<specifier>#export-<name>:0/$`, so a deploy that adds or
+ * moves another field doesn't change it. Each descriptor is read from the object rebuilt from
+ * its state, as the bridge would rebuild it, so describing it makes no host call. An exported
+ * object's fields go into the module's source, so they must be JSON, and none of its objects can
+ * have a disposer, since code can't release one.
  */
 export function codemodeExports(
   specifier: string,
@@ -96,10 +98,35 @@ export function codemodeExports(
       build(state),
       `export-${name}`,
       "json",
+      "path",
     );
+    for (const [ref, object] of encoded.built) {
+      if (disposerOf(object) === undefined) continue;
+      const at = ref.slice(ref.indexOf("/") + 1);
+      throw new Error(
+        `Exported object ${JSON.stringify(name)}'s field object at ${JSON.stringify(at)} can't have a disposer: an exported object lasts as long as the backend.`,
+      );
+    }
     described.set(name, encoded.objects);
   }
   return described;
+}
+
+/**
+ * The kind and state of every exported object, by ref, from each codemode module's
+ * `codemodeExports()`. A run keeps these from when it started, so a run resumed after a deploy
+ * rebuilds the objects its code was described, whatever the deploy exports now.
+ */
+export function exportedObjectStates(
+  exports: ReadonlyMap<string, ReadonlyMap<string, readonly CodemodeObjectDescriptor[]>>,
+): ReadonlyMap<string, { readonly kind: string; readonly state: unknown }> {
+  const states = new Map<string, { kind: string; state: unknown }>();
+  for (const described of exports.values()) {
+    for (const descriptors of described.values()) {
+      for (const { ref, kind, state } of descriptors) states.set(ref, { kind, state });
+    }
+  }
+  return states;
 }
 
 /** What the isolate sees of a descriptor: everything but the state. */
@@ -361,6 +388,9 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
       hostModules?: ReadonlyMap<string, WorkspaceModuleFunctions>;
       // Modules made by createCodemodeModule(), by specifier.
       codemodeModules?: ReadonlyMap<string, CodemodeModuleRuntime>;
+      // The exported objects the run started with, by ref, from exportedObjectStates(). Without
+      // them, the codemode modules' own.
+      exportedObjects?: ReadonlyMap<string, { readonly kind: string; readonly state: unknown }>;
       // This scope's value of a scoped context, started the first time
       // it's asked for.
       scopedContext?: (specifier: string, name: string, signal: AbortSignal) => Promise<unknown>;
@@ -396,13 +426,20 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
     this.#capability = capability;
     this.#hostModules = integrations.hostModules ?? new Map();
     this.#codemode = integrations.codemodeModules ?? new Map();
-    for (const runtime of this.#codemode.values()) {
-      for (const descriptors of runtime.exports?.values() ?? []) {
-        for (const { ref, kind, state } of descriptors) {
-          this.#known.set(ref, { kind, state });
-          this.#exported.add(ref);
-        }
-      }
+    // A run's own exported objects if it kept them, or else the backend's.
+    const exported =
+      integrations.exportedObjects ??
+      exportedObjectStates(
+        new Map(
+          [...this.#codemode].map(([specifier, runtime]) => [
+            specifier,
+            runtime.exports ?? new Map(),
+          ]),
+        ),
+      );
+    for (const [ref, { kind, state }] of exported) {
+      this.#known.set(ref, { kind, state });
+      this.#exported.add(ref);
     }
     this.#scopedContext = integrations.scopedContext;
     this.#trackDisposable = integrations.trackDisposable;
@@ -2207,13 +2244,16 @@ function methodOf(member: unknown, name: string): unknown {
 type EncodeMode = "live" | "serializable" | "json";
 
 // Swap each defined object in a value for a marker, and describe it with a new ref,
-// `<specifier>#<refBase>:<index>`. Returns the objects built, by ref, for the bridge to keep.
+// `<specifier>#<refBase>:<index>`, or with `refs` "path" the first's ref followed by where each
+// other sits in the fields, `<specifier>#<refBase>:0/<field>/<key>`. Returns the objects built,
+// by ref, for the bridge to keep.
 function encodeCodemodeValue(
   specifier: string,
   owner: object,
   value: unknown,
   refBase: string,
   mode: EncodeMode,
+  refs: "index" | "path" = "index",
 ): {
   value: unknown;
   objects: CodemodeObjectDescriptor[];
@@ -2222,7 +2262,7 @@ function encodeCodemodeValue(
   const objects: CodemodeObjectDescriptor[] = [];
   const built: Array<[string, object]> = [];
   const seen = new Set<object>();
-  const visit = (item: unknown): unknown => {
+  const visit = (item: unknown, path: readonly string[] = []): unknown => {
     const info = codemodeObjectInfo(item);
     if (info !== undefined) {
       if (info.owner !== owner) {
@@ -2231,7 +2271,10 @@ function encodeCodemodeValue(
       // An object in its own fields, however deep, would describe itself forever.
       if (seen.has(item as object)) throw new Error("Host module values must be acyclic.");
       seen.add(item as object);
-      const ref = `${specifier}#${refBase}:${objects.length}`;
+      const ref =
+        refs === "index" || path.length === 0
+          ? `${specifier}#${refBase}:${objects.length}`
+          : `${specifier}#${refBase}:0/${path.map(refSegment).join("/")}`;
       const state = snapshotState(info.kind, info.state ?? null);
       const descriptor: {
         ref: string;
@@ -2255,6 +2298,7 @@ function encodeCodemodeValue(
         if (kind === "field") {
           (descriptor.fields ??= {})[name] = visit(
             (member as Extract<CodemodeMember, { value: unknown }>).value,
+            [...path, name],
           );
         } else if (kind === "callable") {
           (descriptor.members ??= {})[name] = memberShape(member) as CodemodeCallableShape;
@@ -2303,13 +2347,15 @@ function encodeCodemodeValue(
       seen.add(item);
       let copy: unknown;
       if (Array.isArray(item)) {
-        copy = item.map((child: unknown) => (child === undefined ? null : visit(child)));
+        copy = item.map((child: unknown, index) =>
+          child === undefined ? null : visit(child, [...path, String(index)]),
+        );
       } else {
         const fields: Record<string, unknown> = {};
         for (const [key, child] of Object.entries(item)) {
           if (child !== undefined) {
             Object.defineProperty(fields, key, {
-              value: visit(child),
+              value: visit(child, [...path, key]),
               enumerable: true,
               writable: true,
               configurable: true,
@@ -2327,4 +2373,19 @@ function encodeCodemodeValue(
     throw new Error(REPLAYABLE_RESULT);
   };
   return { value: visit(value), objects, built };
+}
+
+// A field name or key as part of a ref: kept as it is if it's letters, digits, "_", "$" or "-",
+// and otherwise as the percent-encoded UTF-8 of each other character, so a ref never holds the
+// "." and ":" that split a call's name, or the "/" between its parts.
+function refSegment(segment: string): string {
+  return [...segment]
+    .map((character) =>
+      /^[A-Za-z0-9_$-]$/.test(character)
+        ? character
+        : [...new TextEncoder().encode(character)]
+            .map((byte) => `%${byte.toString(16).toUpperCase().padStart(2, "0")}`)
+            .join(""),
+    )
+    .join("");
 }

@@ -4,7 +4,12 @@ import { describe, expect, it, vi } from "vitest";
 
 import { createGitModule } from "../../modules/git";
 import { codemodeError } from "../../runtime/codemode-error";
-import { createCodemodeModule, type WorkspaceModuleScopeEnd } from "../../runtime/codemode-module";
+import {
+  type CodemodeModule,
+  createCodemodeModule,
+  field,
+  type WorkspaceModuleScopeEnd,
+} from "../../runtime/codemode-module";
 import type {
   WorkspaceModule,
   WorkspaceRuntimeExecExit,
@@ -3245,6 +3250,87 @@ describe("CodemodeBackend interrupted executions", () => {
     await later.runtime.recover();
     await vi.waitFor(() => expect(seen).toHaveLength(1));
     expect(seen).toEqual([{ id: "run", metadata: { conversation: "c1" } }]);
+    await later.close();
+    await first.close();
+  });
+
+  // v1's Server has a Client in `$`. v2 adds a field before it, and is built with another name.
+  function serverModule(version: 1 | 2, name: string) {
+    const tools = createCodemodeModule();
+    const Client = tools.define("Client", (state: { name: string }) => ({
+      describe: async () => `client of ${state.name}`,
+    }));
+    const Resources = tools.define("Resources", (state: { name: string }) => ({
+      describe: async () => `resources of ${state.name}`,
+    }));
+    const Server = tools.define("Server", (state: { name: string }) =>
+      version === 1
+        ? { $: field(Client(state)) }
+        : { resources: field(Resources(state)), $: field(Client(state)) },
+    );
+    return { "codemode:tools": tools.module({ github: Server({ name }) }) };
+  }
+
+  // A loader whose runs call the `$` of codemode:tools' github, as the source the run started
+  // with describes it, then hang.
+  function describing(seen: unknown[]) {
+    return {
+      load() {
+        return {
+          getEntrypoint() {
+            return {
+              async evaluate(
+                _input: unknown,
+                host: { call(name: string, args: unknown[]): Promise<{ result?: unknown }> },
+              ) {
+                seen.push(
+                  (await host.call("host/codemode:tools#export-github:0/$.describe", [])).result,
+                );
+                await new Promise<void>(() => undefined);
+              },
+            };
+          },
+        };
+      },
+    };
+  }
+
+  async function startOn(storage: SQLiteTestStorage, modules: Record<string, CodemodeModule>) {
+    const workspace = open(storage, { modules });
+    await workspace.fs.mkdir("/workspace", { recursive: true });
+    await workspace.runtime.exec("export default 1", {
+      backend: "codemode",
+      id: "run",
+      onInterrupt: "replay",
+    });
+    return workspace;
+  }
+
+  it("resumes a run with the exported objects it started with, after a deploy changes them", async () => {
+    const storage = new SQLiteTestStorage();
+    const first = await startOn(storage, serverModule(1, "started"));
+    const seen: unknown[] = [];
+    const later = open(storage, { loader: describing(seen), modules: serverModule(2, "deployed") });
+    await later.runtime.recover();
+    await vi.waitFor(() => expect(seen).toHaveLength(1));
+    expect(seen).toEqual(["client of started"]);
+    await later.close();
+    await first.close();
+  });
+
+  it("resumes a run saved without its exported objects with the backend's own", async () => {
+    const storage = new SQLiteTestStorage();
+    const first = await startOn(storage, serverModule(1, "started"));
+    const db = new Database(storage);
+    const saved = loadResume(db, "codemode", "run");
+    if (saved === undefined) throw new Error("expected a saved run");
+    const { exports: _exports, ...start } = saved.start;
+    saveResume(db, "codemode", "run", saved.policy, start as ResumeStart);
+    const seen: unknown[] = [];
+    const later = open(storage, { loader: describing(seen), modules: serverModule(2, "deployed") });
+    await later.runtime.recover();
+    await vi.waitFor(() => expect(seen).toHaveLength(1));
+    expect(seen).toEqual(["client of deployed"]);
     await later.close();
     await first.close();
   });

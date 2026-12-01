@@ -1,5 +1,10 @@
 import type { WorkspaceBackendHost } from "../../backend";
-import { codemodeExports, isolateDescriptor, WorkspaceRuntimeBridge } from "../../runtime/bridge";
+import {
+  codemodeExports,
+  exportedObjectStates,
+  isolateDescriptor,
+  WorkspaceRuntimeBridge,
+} from "../../runtime/bridge";
 import type { CodemodeModuleRuntime } from "../../runtime/bridge";
 import { assertRuntimeValue, WorkspaceRuntimeCapability } from "../../runtime/capability";
 import { assertNoErrorClasses, type CodemodeErrorDeclaration } from "../../runtime/codemode-error";
@@ -45,6 +50,8 @@ import {
   RESUME_TABLES,
   ExecutionJournal,
   fingerprint,
+  decodeValue,
+  encodeValue,
   fromBase64,
   INTERRUPT_POLICIES,
   JOURNAL_VERSION,
@@ -553,6 +560,11 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
   readonly #hostModuleExports: ReadonlyMap<string, readonly string[]>;
   // Codemode modules' exported objects, as the isolate builds them, for the module graph.
   readonly #hostObjects: ReadonlyMap<string, ReadonlyMap<string, readonly object[]>>;
+  // Every exported object's kind and state, by ref, which a run keeps from its start.
+  readonly #exportedObjects: ReadonlyMap<
+    string,
+    { readonly kind: string; readonly state: unknown }
+  >;
   // The error classes codemode modules export, which code makes itself.
   readonly #hostModuleErrors = new Map<string, ReadonlyMap<string, CodemodeErrorDeclaration>>();
   readonly #moduleHost: WorkspaceModuleHost;
@@ -639,6 +651,11 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
     }
     this.#codemodeModules = codemode;
     this.#hostObjects = hostObjects;
+    this.#exportedObjects = exportedObjectStates(
+      new Map(
+        [...codemode].map(([specifier, runtime]) => [specifier, runtime.exports ?? new Map()]),
+      ),
+    );
     this.#hostModuleExports = exports;
     host.db.run(`
       CREATE TABLE IF NOT EXISTS workspace_runtime_executions (
@@ -1337,6 +1354,14 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
           timeoutMs: remainingMs,
           cpuMs: start.cpuMs,
           journal,
+          // The objects the saved modules were described, or for a run saved before they were
+          // kept, the backend's own.
+          exportedObjects:
+            start.exports === undefined
+              ? this.#exportedObjects
+              : new Map(
+                  decodeValue(start.exports) as Array<[string, { kind: string; state: unknown }]>,
+                ),
         },
         onStarted,
       );
@@ -1531,6 +1556,7 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
             seed,
             fingerprint: this.#fingerprint(),
             metadata: { ...input.metadata },
+            exports: encodeValue([...this.#exportedObjects]),
           });
           if (policy === "replay") {
             journal = this.#journalFor(record);
@@ -1550,6 +1576,7 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
         timeoutMs,
         cpuMs,
         journal,
+        exportedObjects: this.#exportedObjects,
       });
       return { id, events: this.#stream(record) };
     } finally {
@@ -1616,6 +1643,7 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
       timeoutMs: number;
       cpuMs: number;
       journal: ExecutionJournal | undefined;
+      exportedObjects: ReadonlyMap<string, { readonly kind: string; readonly state: unknown }>;
     },
     // Called once the run's isolate has started: when its runner hands
     // over its output, which it does before it imports the run's code.
@@ -1628,6 +1656,7 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
       const bridge = new WorkspaceRuntimeBridge(spec.capability, {
         hostModules: this.#hostModuleFunctions,
         codemodeModules: this.#codemodeModules,
+        exportedObjects: spec.exportedObjects,
         ...this.#scopeIntegrations(record, execution),
         maxPayloadBytes: this.#options.maxCapabilityBytes,
         maxCallDurationMs: this.#options.maxHostCallMs,

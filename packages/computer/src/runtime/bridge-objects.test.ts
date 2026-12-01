@@ -11,6 +11,7 @@ import {
   type BridgeJournal,
   type BridgeResponse,
   codemodeExports,
+  exportedObjectStates,
   WorkspaceRuntimeBridge,
 } from "./bridge";
 import type { WorkspaceRuntimeCapability } from "./capability";
@@ -320,7 +321,7 @@ function nestedModule() {
 }
 
 describe("WorkspaceRuntimeBridge objects in fields", () => {
-  it("describes an exported object's field objects with the next indexes", () => {
+  it("names an exported object's field objects by where they sit in its fields", () => {
     const { exports } = setup(nestedModule().module);
     expect(exports.get("github")).toEqual([
       {
@@ -330,13 +331,13 @@ describe("WorkspaceRuntimeBridge objects in fields", () => {
         fields: { $: { [OBJECT_MARKER]: 1 }, nested: { clients: [{ [OBJECT_MARKER]: 2 }] } },
       },
       {
-        ref: "codemode:tools#export-github:1",
+        ref: "codemode:tools#export-github:0/$",
         kind: "Client",
         state: { name: "github" },
         fields: { server: "github" },
       },
       {
-        ref: "codemode:tools#export-github:2",
+        ref: "codemode:tools#export-github:0/nested/clients/0",
         kind: "Client",
         state: { name: "github-a" },
         fields: { server: "github-a" },
@@ -348,9 +349,95 @@ describe("WorkspaceRuntimeBridge objects in fields", () => {
     const { events, module } = nestedModule();
     const { bridge } = setup(module);
     expect(
-      result(await bridge.call("host/codemode:tools#export-github:1.describe", ["list"])),
+      result(await bridge.call("host/codemode:tools#export-github:0/$.describe", ["list"])),
     ).toBe("github.list");
     expect(events).toEqual(["describe github list"]);
+  });
+
+  it("keeps a field object's ref when a later deploy adds a field before it", async () => {
+    const tools = (version: 1 | 2) => {
+      const module = createCodemodeModule();
+      const Client = module.define("Client", ({ name }: { name: string }) => ({
+        describe: async () => `client of ${name}`,
+      }));
+      const Resources = module.define("Resources", ({ name }: { name: string }) => ({
+        describe: async () => `resources of ${name}`,
+      }));
+      const Server = module.define("Server", ({ name }: { name: string }) =>
+        version === 1
+          ? { $: field(Client({ name })) }
+          : { resources: field(Resources({ name })), $: field(Client({ name })) },
+      );
+      return module.module({ github: Server({ name: "github" }) });
+    };
+    const before = setup(tools(1)).exports.get("github")?.[1]?.ref;
+    const { bridge } = setup(tools(2));
+    expect(result(await bridge.call(`host/${String(before)}.describe`, []))).toBe(
+      "client of github",
+    );
+  });
+
+  it("escapes field keys a ref can't hold", () => {
+    const tools = createCodemodeModule();
+    const Client = tools.define("Client", () => ({ go: async () => null }));
+    const Server = tools.define("Server", () => ({
+      odd: field({ "a.b/c d": Client({}), "ü~": [Client({})] }),
+    }));
+    const { exports } = setup(tools.module({ server: Server({}) }));
+    expect(exports.get("server")?.map((object) => object.ref)).toEqual([
+      "codemode:tools#export-server:0",
+      "codemode:tools#export-server:0/odd/a%2Eb%2Fc%20d",
+      "codemode:tools#export-server:0/odd/%C3%BC%7E/0",
+    ]);
+  });
+
+  it("rebuilds exported objects from the state a run started with, when it's given", async () => {
+    const tools = (name: string) => {
+      const module = createCodemodeModule();
+      const Server = module.define("Server", (state: { name: string }) => ({
+        whoami: async () => state.name,
+      }));
+      return module.module({ github: Server({ name }) });
+    };
+    const started = setup(tools("started")).exports;
+    const definition = codemodeModuleDefinition(tools("now"));
+    if (definition === undefined) throw new Error("not a codemode module");
+    const bridge = new WorkspaceRuntimeBridge(
+      { access: "read-write" } as WorkspaceRuntimeCapability,
+      {
+        codemodeModules: new Map([
+          [
+            "codemode:tools",
+            {
+              definition,
+              connection: new Map<string, unknown>(),
+              exports: codemodeExports("codemode:tools", definition),
+            },
+          ],
+        ]),
+        exportedObjects: exportedObjectStates(new Map([["codemode:tools", started]])),
+      },
+    );
+    expect(result(await bridge.call("host/codemode:tools#export-github:0.whoami", []))).toBe(
+      "started",
+    );
+    // An exported object stays one code can't release.
+    await bridge.release("codemode:tools#export-github:0");
+    expect(result(await bridge.call("host/codemode:tools#export-github:0.whoami", []))).toBe(
+      "started",
+    );
+  });
+
+  it("refuses an exported object whose field object has a disposer", () => {
+    const tools = createCodemodeModule();
+    const Session = tools.define("Session", () => ({
+      go: async () => null,
+      [Symbol.dispose]: () => undefined,
+    }));
+    const Server = tools.define("Server", () => ({ session: field(Session({})) }));
+    expect(() => setup(tools.module({ server: Server({}) }))).toThrow(
+      /"session" can't have a disposer/,
+    );
   });
 
   it("lists a returned object's field objects beside it", async () => {
