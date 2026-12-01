@@ -223,7 +223,13 @@ function runningWorkspace(
     ended: false,
     detached: [] as string[],
     detachDelay: undefined as Promise<void> | undefined,
-    waiting: [] as Array<{ id: string; callId: string; payload: unknown; paused?: boolean }>,
+    waiting: [] as Array<{
+      id: string;
+      callId: string;
+      payload: unknown;
+      paused?: boolean;
+      backend?: string;
+    }>,
     finish: (_code: number) => {},
     // Whether the tool stopped reading the run's events.
     cancelled: false,
@@ -392,6 +398,19 @@ describe("defineExec detach", () => {
 
     expect(await output).toMatchObject({ exitCode: 0, stdout: "asking\n" });
     expect(state.detached).toEqual([]);
+  });
+
+  it("only counts waits on its own run's backend, where another uses the same id", async () => {
+    const { workspace, state } = runningWorkspace();
+    const exec = defineExec({ workspace, detach: true });
+    const output = last(exec.execute({ command: "refund()" }));
+    state.waiting = [
+      { id: "run-1", backend: "elsewhere", callId: "run-1:1", payload: null, paused: false },
+      { id: "run-1", backend: "codemode", callId: "run-1:2", payload: null, paused: true },
+    ];
+
+    expect(await output).toMatchObject({ status: "waiting", waiting: [{ callId: "run-1:2" }] });
+    expect(state.detached).toEqual(["run-1"]);
   });
 
   it("returns once the run has gone on for afterMs", async () => {

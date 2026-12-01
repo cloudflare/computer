@@ -72,13 +72,15 @@ export interface ExecWorkspaceLike {
         output?: { maxBytes: number; maxLines: number };
       },
     ): Promise<ExecRuntimeHandle>;
-    // Calls waiting in ctx.interrupt(), by execution id, with whether
-    // their run has paused, and noting that nothing waits on a run any
-    // more. Needed to detach. A call that doesn't say whether its run
-    // has paused counts as paused.
+    // Calls waiting in ctx.interrupt(), by execution id and backend, with
+    // whether their run has paused, and noting that nothing waits on a
+    // run any more. Needed to detach. A call that doesn't say whether its
+    // run has paused counts as paused, and one that doesn't name its
+    // backend counts as on the run's.
     pending?(): Promise<
       ReadonlyArray<{
         readonly id: string;
+        readonly backend?: string;
         readonly callId: string;
         readonly payload: unknown;
         readonly paused?: boolean;
@@ -396,7 +398,10 @@ export function defineExec(options: ExecToolOptions): ExecDefinition {
       const poll = async () => {
         if (stopped || inFlight !== undefined) return;
         const waiting = await pending.call(runtime).catch(() => []);
-        const own = waiting.filter((call) => call.id === id);
+        // Backends keep their own ids, so another's run can share this one's.
+        const own = waiting.filter(
+          (call) => call.id === id && (call.backend === undefined || call.backend === backend),
+        );
         // Not before the run has paused: its other calls in flight may
         // still need whoever started it.
         if (own.length > 0 && own.every((call) => call.paused !== false)) {
