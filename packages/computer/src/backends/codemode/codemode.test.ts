@@ -3374,7 +3374,7 @@ describe("CodemodeBackend interrupted executions", () => {
     // The code the runtime loads into the isolate changed. If a run that
     // started on the old code could replay differently on the new code,
     // bump REPLAY_VERSION in journal.ts. Either way, update this digest.
-    expect(fingerprint(runtimeCode("main.js", 1024, 1024))).toBe("v1:0pygk7jfonr12hi787bm0y:62790");
+    expect(fingerprint(runtimeCode("main.js", 1024, 1024))).toBe("v1:0o7x4nm9rzy1gpbc972tqf:63167");
   });
 
   it("fails a run when the runtime changed under it", async () => {

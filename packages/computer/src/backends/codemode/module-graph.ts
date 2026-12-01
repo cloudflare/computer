@@ -831,8 +831,8 @@ function capabilitiesModule(maxCapabilityBytes: number) {
       const guarded = (op, args) =>
         released !== undefined ? Promise.reject(disposedError()) : call(namespace, op, args);
       // An async iterator of a host iterator's values. It starts on the first next(), and each
-      // next() is one call, made one after another. Stopping early, with break or return(),
-      // closes it on the host.
+      // next() is one call, made one after another. Stopping early, with break or return(), or
+      // a step that fails, closes it on the host.
       const iteratorFrom = (path, args) => {
         let id;
         let done = false;
@@ -841,7 +841,16 @@ function capabilitiesModule(maxCapabilityBytes: number) {
           if (done) return { done: true, value: undefined };
           id ??= (await guarded("@iter:" + path, args)).iterator;
           for (;;) {
-            const answer = await guarded("@next:" + path, [id]);
+            let answer;
+            try {
+              answer = await guarded("@next:" + path, [id]);
+            } catch (error) {
+              // A failed step ends the iterator, as a throw ends a generator, and closes it on the
+              // host, which for await wouldn't.
+              done = true;
+              await guarded("@return:" + path, [id]).catch(() => {});
+              throw error;
+            }
             if (answer?.again === true) continue;
             if (answer?.done === true) {
               done = true;

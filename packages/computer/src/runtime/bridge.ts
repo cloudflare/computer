@@ -1260,24 +1260,61 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
     if (op.op === "iter") {
       const ref = moduleSpecifier(name);
       if (ref === undefined || typeof result?.iterator !== "string") return;
-      this.#iterators.set(result.iterator, {
+      const entry: IteratorEntry = {
         ref,
         path: op.member,
         ...(op.member.startsWith("*") ? { key: String(args[0]) } : {}),
         state: response.state,
         done: false,
-      });
+      };
+      this.#iterators.set(result.iterator, entry);
+      this.#trackIterator(name, result.iterator, entry);
       return;
     }
-    const entry = typeof args[0] === "string" ? this.#iterators.get(args[0]) : undefined;
+    const id = args[0];
+    const entry = typeof id === "string" ? this.#iterators.get(id) : undefined;
     if (entry === undefined) return;
     if (op.op === "return" || result?.done === true) {
       entry.done = true;
       entry.pending = undefined;
+      this.#untrackDisposable?.(`iterator:${String(id)}`);
     } else if ("state" in response) {
       entry.state = response.state;
       entry.pending = undefined;
     }
+  }
+
+  // Close an iterator still open when the run ends, with the state its last answer gave. Not
+  // when the run pauses: the next scope carries on from that state.
+  #trackIterator(name: string, id: string, entry: IteratorEntry) {
+    const codemode = this.#codemodeModuleOf(name);
+    if (codemode === undefined) return;
+    this.#trackDisposable?.(`iterator:${id}`, async (end) => {
+      if (end.reason === "paused" || entry.done) return;
+      entry.done = true;
+      const receiver = this.#object(codemode.runtime, entry.ref) as Readonly<
+        Record<string, unknown>
+      >;
+      const key = entry.key === undefined ? [] : [entry.key];
+      const { close } = iteratorTarget(entry.ref, receiver, entry.path, key).iterator;
+      const context: WorkspaceModuleCallContext = {
+        signal: end.signal,
+        deadline: end.deadline,
+        callId: `${this.#execution.id}:close:${id}`,
+        execution: this.#execution,
+        interrupt: () =>
+          Promise.reject(
+            new Error("ctx.interrupt() can't wait for an answer once a run has ended."),
+          ),
+        access: this.#capability.access,
+        resolvePath: (path, options) =>
+          this.#capability.resolveConfined(path, options?.allowMissing ?? false),
+      };
+      await close?.(
+        entry.state,
+        this.#codemodeContext(codemode.specifier, codemode.runtime, context),
+      );
+    });
   }
 
   async #awaitMember(

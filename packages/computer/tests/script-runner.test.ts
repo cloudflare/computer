@@ -3825,6 +3825,53 @@ describe("exported codemode objects", () => {
     });
   });
 
+  it("closes an iterator whose next() fails, and ends it", async () => {
+    expect(
+      await run(
+        "exports-pages-fail",
+        `
+          import { main } from "codemode:test-objects";
+          export default async function () {
+            const got = [];
+            const pages = main.fails_at_1.pages({});
+            try {
+              for await (const page of pages) got.push(page.cursor);
+            } catch (error) {
+              got.push(error.message);
+            }
+            got.push((await pages.next()).done);
+            return got;
+          }
+        `,
+      ),
+    ).toMatchObject({ status: "completed", value: [0, "page 1 is unavailable", true] });
+    const calls = (await (await SELF.fetch("https://example.test/durable-calls")).json()) as Record<
+      string,
+      number
+    >;
+    expect(calls["close main.fails_at_1 1"]).toBe(1);
+  });
+
+  it("closes the iterators still open when the run ends", async () => {
+    expect(
+      await run(
+        "exports-pages-open",
+        `
+          import { main } from "codemode:test-objects";
+          export default async function () {
+            const pages = main.left_open.pages({});
+            return (await pages.next()).value.cursor;
+          }
+        `,
+      ),
+    ).toMatchObject({ status: "completed", value: 0 });
+    const calls = (await (await SELF.fetch("https://example.test/durable-calls")).json()) as Record<
+      string,
+      number
+    >;
+    expect(calls["close main.left_open 1"]).toBe(1);
+  });
+
   it("keeps an exported object working after code disposes it", async () => {
     expect(
       await run(

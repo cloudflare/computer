@@ -23,6 +23,7 @@ import {
   fallback,
   field,
   iterator,
+  type WorkspaceModuleScopeEnd,
 } from "./codemode-module";
 import { unsafeToRepeat } from "./replay-safety";
 
@@ -928,5 +929,85 @@ describe("WorkspaceRuntimeBridge iterators that ask a person", () => {
     }
     expect(answer).toEqual({ value: "approved" });
     expect(memory.asked).toEqual([3]);
+  });
+});
+
+describe("WorkspaceRuntimeBridge iterators when a scope ends", () => {
+  function tracking(journal?: BridgeJournal) {
+    const { events, module } = pagesModule();
+    const definition = codemodeModuleDefinition(module);
+    if (definition === undefined) throw new Error("not a codemode module");
+    const tracked = new Map<string, (end: WorkspaceModuleScopeEnd) => Promise<void>>();
+    const bridge = new WorkspaceRuntimeBridge(
+      { access: "read-write" } as WorkspaceRuntimeCapability,
+      {
+        codemodeModules: new Map([
+          [
+            "codemode:tools",
+            {
+              definition,
+              connection: new Map<string, unknown>(),
+              exports: codemodeExports("codemode:tools", definition),
+            },
+          ],
+        ]),
+        trackDisposable: (key, close) => void tracked.set(key, close),
+        untrackDisposable: (key) => void tracked.delete(key),
+        ...(journal === undefined ? {} : { journal }),
+      },
+    );
+    const end = (reason: "paused" | "completed") =>
+      Promise.all(
+        [...tracked.values()].map((close) =>
+          close({
+            reason,
+            signal: new AbortController().signal,
+            deadline: Date.now() + 1000,
+            log: () => undefined,
+          } as WorkspaceModuleScopeEnd),
+        ),
+      );
+    return { bridge, events, tracked, end };
+  }
+
+  it("closes an iterator still open when the run ends, with its latest state", async () => {
+    const { bridge, events, end } = tracking();
+    const id = await startPages(bridge);
+    await bridge.call(`${GITHUB}.@next:*/pages`, [id]);
+    await end("completed");
+    expect(events).toEqual(["read list_issues 0", "close list_issues 1"]);
+  });
+
+  it("leaves an iterator open when the run pauses, for the next scope to carry on", async () => {
+    const { bridge, events, end } = tracking();
+    const id = await startPages(bridge);
+    await bridge.call(`${GITHUB}.@next:*/pages`, [id]);
+    await end("paused");
+    expect(events).toEqual(["read list_issues 0"]);
+  });
+
+  it("closes an iterator a resumed run only replayed, when the run ends", async () => {
+    const memory = memoryJournal();
+    const first = tracking(memory.journal);
+    const id = await startPages(first.bridge);
+    await first.bridge.call(`${GITHUB}.@next:*/pages`, [id]);
+    await first.end("paused");
+    memory.restart();
+    const second = tracking(memory.journal);
+    await startPages(second.bridge);
+    await second.bridge.call(`${GITHUB}.@next:*/pages`, [id]);
+    await second.end("completed");
+    expect(second.events).toEqual(["close list_issues 1"]);
+  });
+
+  it("doesn't close an iterator again that ended or was closed", async () => {
+    const { bridge, events, tracked, end } = tracking();
+    const done = await startPages(bridge, "done");
+    for (let i = 0; i < 4; i++) await bridge.call(`${GITHUB}.@next:*/pages`, [done]);
+    const closed = await startPages(bridge, "closed");
+    await bridge.call(`${GITHUB}.@return:*/pages`, [closed]);
+    expect(tracked.size).toBe(0);
+    await end("completed");
+    expect(events.filter((event) => event.startsWith("close"))).toEqual(["close closed 0"]);
   });
 });

@@ -504,6 +504,7 @@ const TestServer = objectsModule.define("Server", ({ name }: { name: string }) =
           start: () => ({ cursor: 0 }),
           next: async ({ cursor }) => {
             if (cursor >= 3) return { done: true };
+            if (tool === "fails_at_1" && cursor === 1) throw new Error("page 1 is unavailable");
             countCall(`page ${name}.${tool} ${cursor}`);
             return { value: { cursor, tool }, state: { cursor: cursor + 1 } };
           },
