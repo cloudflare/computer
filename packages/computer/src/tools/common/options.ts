@@ -155,7 +155,7 @@ function execOptions(options: CreateToolsOptions, readonly: boolean): ExecToolOp
 
 function canDetach(backends: ExecBackends, runtime: ExecWorkspaceLike["runtime"]): boolean {
   return (runtime.backends?.() ?? []).some(
-    (info) => info.detachable === true && info.id in backends,
+    (info) => info.detachable === true && Object.hasOwn(backends, info.id),
   );
 }
 

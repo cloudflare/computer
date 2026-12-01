@@ -149,6 +149,20 @@ describe("createPiTools declarations", () => {
     expect(declaration(tools, "exec").description).not.toContain("comes back early");
   });
 
+  it("doesn't count a backend it left out because of its name", () => {
+    const workspace = makeWorkspace();
+    (workspace.runtime as unknown as Record<string, unknown>).pending = async () => [];
+    (workspace.runtime as unknown as Record<string, unknown>).detachExec = async () => true;
+    fakeBackends(workspace, [
+      { id: "codemode-readonly", protocol: "module", callable: true, access: "read" },
+      { id: "constructor", protocol: "module", callable: true, detachable: true },
+    ]);
+
+    expect(() =>
+      createPiTools({ workspace, readonly: true, exec: { detach: true } }),
+    ).not.toThrow();
+  });
+
   it("leaves exec out for `exec: { backends: {} }` and for a read-only set", () => {
     const workspace = makeWorkspace();
     fakeBackends(workspace, [{ id: "worker-shell", callable: false }]);
