@@ -289,8 +289,10 @@ export function codemodeMemberKind(value: unknown): CodemodeMemberKind | undefin
 }
 
 /**
- * The members of an object a codemode module defines: methods, called as `(args, ctx)`, and
- * fields, promises and streams made with `field()`, `promised()`, `readable()` and `writable()`.
+ * The members of an object a codemode module defines: methods, called as `(args, ctx)`; fields,
+ * promises and streams made with `field()`, `promised()`, `readable()` and `writable()`; methods
+ * with methods of their own, made with `callable()`; and methods that return async iterators,
+ * made with `iterator()`. Its `fallback` answers any other key.
  */
 export type CodemodeObjectMethods = Readonly<
   Record<string, WorkspaceModuleFunction | CodemodeMember>
@@ -364,9 +366,11 @@ export interface CodemodeModuleOptions {
 export interface CodemodeModuleBuilder {
   /**
    * Define a kind of object the module can return. The builder makes an
-   * object of methods from its state, and may add fields, promises and
-   * streams with `field()`, `promised()`, `readable()` and `writable()`.
-   * The state must be JSON, and must be enough to make the object again.
+   * object of methods from its state, and may add fields, promises,
+   * streams, callables and iterators with `field()`, `promised()`,
+   * `readable()`, `writable()`, `callable()` and `iterator()`, and a
+   * `fallback` for any other key. The state must be something a
+   * replayable run carries, and must be enough to make the object again.
    */
   define<State, Methods extends CodemodeObjectMethods>(
     kind: string,

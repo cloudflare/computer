@@ -682,6 +682,8 @@ The state must be something object state can be, no larger than `maxCapabilityBy
 
 To read every page in one call, give the callable a plain method that loops `start` and `next` on the host and returns the merged result, such as `all`. A replay answers that from the journal in one step, without reading any page again.
 
+##### Context and scopes
+
 `context(name, create)` adds `ctx[name]` to every function and method in the module. Without options it's made once, when the backend connects, from the services a factory gets. With `{ scoped: true }` it's made once for each scope of a run, from `({ id, metadata, signal }, host)`, the first time a method reads it, and `ctx[name]` is then a promise of the value:
 
 ```ts
@@ -716,6 +718,8 @@ When a scope ends, every scoped context that started, and every live object with
 - `"disposed"`: program code released the object early.
 
 A run killed while it waits has nothing open, so nothing is disposed. If the Durable Object restarts during a scope, what the scope held goes with it, undisposed. Everything closes at once, with a `signal` and a `deadline`, and the backend waits up to `maxHostCallMs`. A disposer that throws or runs late is reported with `console.error`, and the run goes on.
+
+##### Values a run can pass
 
 In a run that doesn't replay, a codemode module can also take callbacks, and return streams and live RPC stubs, which Workers RPC carries as they are. A callback lasts for the call it was passed to. A replayable run refuses them, since the journal can't keep them, with one exception: a `ReadableStream` passed as an argument, anywhere in plain data. The isolate sends its chunks in journaled calls of their own, each once the host has room, and the function gets an ordinary `ReadableStream`. If the function returns without starting to read it, the stream is cancelled, and the isolate stops sending. Return a stream from a replayable run with `readable()`.
 
