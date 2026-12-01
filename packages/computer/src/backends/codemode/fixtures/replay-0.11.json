@@ -1,0 +1,266 @@
+{
+  "writtenAt": 1796156838761,
+  "schema": [
+    "CREATE TABLE vfs_meta (\n    k TEXT PRIMARY KEY,\n    v INTEGER NOT NULL\n  )",
+    "CREATE TABLE vfs_nodes (\n    inode         INTEGER PRIMARY KEY AUTOINCREMENT,\n    type          TEXT    NOT NULL CHECK(type IN ('file','dir','symlink')),\n    mode          INTEGER NOT NULL DEFAULT 493,\n    mtime         INTEGER NOT NULL,\n    rev           INTEGER NOT NULL DEFAULT 0,\n    mount_root    TEXT,\n    stub_size     INTEGER,\n    manifest_hash BLOB,\n    link_target   TEXT,\n    size          INTEGER NOT NULL DEFAULT 0\n  )",
+    "CREATE TABLE vfs_dirents (\n    parent_inode INTEGER NOT NULL,\n    name         TEXT    NOT NULL,\n    child_inode  INTEGER NOT NULL,\n    PRIMARY KEY (parent_inode, name)\n  ) WITHOUT ROWID",
+    "CREATE TABLE vfs_blobs (\n    hash      BLOB    PRIMARY KEY,\n    size      INTEGER NOT NULL,\n    last_seen INTEGER NOT NULL\n  )",
+    "CREATE TABLE vfs_blob_bytes (\n    hash  BLOB PRIMARY KEY REFERENCES vfs_blobs(hash) ON DELETE CASCADE,\n    bytes BLOB NOT NULL\n  )",
+    "CREATE TABLE vfs_chunks (\n    inode INTEGER NOT NULL,\n    idx   INTEGER NOT NULL,\n    hash  BLOB    NOT NULL,\n    size  INTEGER NOT NULL,\n    PRIMARY KEY (inode, idx)\n  ) WITHOUT ROWID",
+    "CREATE TABLE vfs_manifests (\n    hash      BLOB    PRIMARY KEY,\n    size      INTEGER NOT NULL,\n    encoded   BLOB    NOT NULL,\n    last_seen INTEGER NOT NULL DEFAULT 0\n  )",
+    "CREATE TABLE vfs_changes (\n    id    INTEGER PRIMARY KEY AUTOINCREMENT,\n    rev   INTEGER NOT NULL,\n    path  TEXT    NOT NULL,\n    op    TEXT    NOT NULL CHECK(op IN ('delete')),\n    prior TEXT\n  )",
+    "CREATE TABLE _vfs_watermark (\n    k       TEXT    NOT NULL,\n    backend TEXT    NOT NULL DEFAULT 'default',\n    v       INTEGER NOT NULL,\n    PRIMARY KEY (k, backend)\n  )",
+    "CREATE TABLE _vfs_fetch_cursor (\n    k       TEXT    NOT NULL CHECK(k = 'fetch'),\n    backend TEXT    NOT NULL DEFAULT 'default',\n    path    TEXT,\n    PRIMARY KEY (k, backend)\n  )",
+    "CREATE TABLE _vfs_push_cursor (\n    k       TEXT    NOT NULL CHECK(k = 'push'),\n    backend TEXT    NOT NULL DEFAULT 'default',\n    rev     INTEGER NOT NULL DEFAULT 0,\n    path    TEXT,\n    PRIMARY KEY (k, backend)\n  )",
+    "CREATE TABLE _vfs_sync_operations (\n    backend             TEXT    NOT NULL,\n    direction           TEXT    NOT NULL CHECK (direction IN ('pull', 'push')),\n    generation          TEXT    NOT NULL,\n    status              TEXT    NOT NULL CHECK (\n                          status IN ('capturing', 'pending', 'failed', 'lost')\n                        ),\n    target_rev          INTEGER,\n    target_path         TEXT,\n    runtime_id          TEXT,\n    mode                TEXT    CHECK (mode IN ('entries', 'pack')),\n    block_after_rev     INTEGER,\n    block_after_path    TEXT,\n    block_started_at    INTEGER,\n    internal_max_entries INTEGER NOT NULL,\n    internal_max_bytes  INTEGER NOT NULL,\n    created_at          INTEGER NOT NULL,\n    updated_at          INTEGER NOT NULL,\n    last_error          TEXT,\n    PRIMARY KEY (backend, direction)\n  )",
+    "CREATE TABLE _vfs_sync_skips (\n    backend    TEXT    NOT NULL,\n    direction  TEXT    NOT NULL CHECK (direction IN ('pull', 'push')),\n    generation TEXT    NOT NULL,\n    path       TEXT    NOT NULL,\n    reason     TEXT    NOT NULL,\n    at         INTEGER NOT NULL,\n    PRIMARY KEY (backend, direction, generation, path)\n  )",
+    "CREATE TABLE _vfs_mounts (\n    root    TEXT PRIMARY KEY,\n    kind    TEXT NOT NULL,\n    indexed INTEGER NOT NULL DEFAULT 0,\n    mode    TEXT NOT NULL DEFAULT 'read-only'\n            CHECK(mode IN ('read-only', 'read-write')),\n    version TEXT\n  )",
+    "CREATE TABLE computer_execution_runtime (\n        execution_key TEXT PRIMARY KEY,\n        runtime_id TEXT NOT NULL\n      )",
+    "CREATE TABLE computer_pending_sync_fence (\n        backend TEXT NOT NULL,\n        runtime_id TEXT NOT NULL,\n        seq INTEGER NOT NULL,\n        PRIMARY KEY (backend, runtime_id)\n      )",
+    "CREATE TABLE computer_pending_sync_stamp (\n        backend TEXT PRIMARY KEY,\n        generation TEXT NOT NULL,\n        seq INTEGER NOT NULL\n      )",
+    "CREATE TABLE computer_pending_sync_seq (\n        id INTEGER PRIMARY KEY CHECK (id = 0),\n        seq INTEGER NOT NULL\n      )",
+    "CREATE TABLE workspace_runtime_executions (\n        backend TEXT NOT NULL,\n        id TEXT NOT NULL,\n        status TEXT NOT NULL,\n        created_at INTEGER NOT NULL DEFAULT 0,\n        finished_at INTEGER,\n        PRIMARY KEY (backend, id)\n      )",
+    "CREATE TABLE workspace_runtime_events (\n        backend TEXT NOT NULL,\n        execution_id TEXT NOT NULL,\n        seq INTEGER NOT NULL,\n        name TEXT NOT NULL,\n        payload BLOB NOT NULL,\n        PRIMARY KEY (backend, execution_id, seq)\n      )",
+    "CREATE TABLE workspace_runtime_resume (\n      backend TEXT NOT NULL,\n      execution_id TEXT NOT NULL,\n      on_interrupt TEXT NOT NULL,\n      attempt INTEGER NOT NULL,\n      waiting_since INTEGER,\n      waited_ms INTEGER NOT NULL DEFAULT 0,\n      calls_at_attempt INTEGER NOT NULL DEFAULT 0,\n      PRIMARY KEY (backend, execution_id)\n    )",
+    "CREATE TABLE workspace_runtime_resume_start (\n      backend TEXT NOT NULL,\n      execution_id TEXT NOT NULL,\n      idx INTEGER NOT NULL,\n      data TEXT NOT NULL,\n      PRIMARY KEY (backend, execution_id, idx)\n    )",
+    "CREATE TABLE workspace_runtime_journal (\n      backend TEXT NOT NULL,\n      execution_id TEXT NOT NULL,\n      seq INTEGER NOT NULL,\n      call_key TEXT NOT NULL,\n      label TEXT NOT NULL,\n      state TEXT NOT NULL,\n      response TEXT,\n      interrupt_payload TEXT,\n      waiting_since INTEGER,\n      answer TEXT,\n      journaled_at INTEGER,\n      journal_order INTEGER,\n      PRIMARY KEY (backend, execution_id, seq)\n    )",
+    "CREATE TABLE workspace_runtime_journal_chunks (\n      backend TEXT NOT NULL,\n      execution_id TEXT NOT NULL,\n      seq INTEGER NOT NULL,\n      idx INTEGER NOT NULL,\n      data TEXT NOT NULL,\n      PRIMARY KEY (backend, execution_id, seq, idx)\n    )",
+    "CREATE TABLE workspace_runtime_event_log (\n      backend TEXT NOT NULL,\n      execution_id TEXT NOT NULL,\n      position INTEGER NOT NULL,\n      events TEXT NOT NULL,\n      PRIMARY KEY (backend, execution_id, position)\n    )",
+    "CREATE INDEX vfs_dirents_by_child ON vfs_dirents(child_inode)",
+    "CREATE INDEX vfs_nodes_by_rev ON vfs_nodes(rev)",
+    "CREATE INDEX vfs_nodes_by_manifest_hash\n    ON vfs_nodes(manifest_hash) WHERE manifest_hash IS NOT NULL",
+    "CREATE INDEX vfs_chunks_by_hash ON vfs_chunks(hash)",
+    "CREATE INDEX vfs_changes_by_rev ON vfs_changes(rev)",
+    "CREATE INDEX vfs_changes_by_path ON vfs_changes(path, id DESC)",
+    "CREATE INDEX vfs_changes_by_op_rev ON vfs_changes(op, rev)"
+  ],
+  "tables": {
+    "vfs_meta": [
+      {
+        "k": "schema_version",
+        "v": 10
+      },
+      {
+        "k": "rev",
+        "v": 2
+      }
+    ],
+    "vfs_nodes": [
+      {
+        "inode": 1,
+        "type": "dir",
+        "mode": 493,
+        "mtime": 1796156838731,
+        "rev": 0,
+        "mount_root": null,
+        "stub_size": null,
+        "manifest_hash": null,
+        "link_target": null,
+        "size": 0
+      },
+      {
+        "inode": 2,
+        "type": "dir",
+        "mode": 493,
+        "mtime": 1796156838733,
+        "rev": 2,
+        "mount_root": null,
+        "stub_size": null,
+        "manifest_hash": null,
+        "link_target": null,
+        "size": 0
+      }
+    ],
+    "vfs_dirents": [
+      {
+        "parent_inode": 1,
+        "name": "workspace",
+        "child_inode": 2
+      }
+    ],
+    "vfs_blobs": [],
+    "vfs_blob_bytes": [],
+    "vfs_chunks": [],
+    "vfs_manifests": [],
+    "vfs_changes": [],
+    "_vfs_watermark": [
+      {
+        "k": "pushRev",
+        "backend": "default",
+        "v": 0
+      },
+      {
+        "k": "fetchRev",
+        "backend": "default",
+        "v": 0
+      }
+    ],
+    "_vfs_fetch_cursor": [
+      {
+        "k": "fetch",
+        "backend": "default",
+        "path": null
+      }
+    ],
+    "_vfs_push_cursor": [
+      {
+        "k": "push",
+        "backend": "default",
+        "rev": 0,
+        "path": null
+      }
+    ],
+    "_vfs_sync_operations": [],
+    "_vfs_sync_skips": [],
+    "_vfs_mounts": [],
+    "computer_execution_runtime": [],
+    "computer_pending_sync_fence": [],
+    "computer_pending_sync_stamp": [],
+    "computer_pending_sync_seq": [],
+    "workspace_runtime_executions": [
+      {
+        "backend": "codemode",
+        "id": "run",
+        "status": "running",
+        "created_at": 1796156838742,
+        "finished_at": null
+      }
+    ],
+    "workspace_runtime_events": [],
+    "workspace_runtime_resume": [
+      {
+        "backend": "codemode",
+        "execution_id": "run",
+        "on_interrupt": "replay",
+        "attempt": 1,
+        "waiting_since": 1796156838754,
+        "waited_ms": 0,
+        "calls_at_attempt": 0
+      }
+    ],
+    "workspace_runtime_resume_start": [
+      {
+        "backend": "codemode",
+        "execution_id": "run",
+        "idx": 0,
+        "data": "{\"version\":1,\"modules\":{\"workspace-capabilities.js\":\"\\n    import { deliver, durable, failed, request, takeLog } from \\\"workspace-durable.js\\\";\\n    let host;\\n    // The most bytes of a stream one call carries, inside the request limit.\\n    const STREAM_BYTES = Math.max(1, Math.floor(1048576 / 2));\\n    // Numbers a run's stream and signal arguments, the same on every replay.\\n    let streamCount = 0;\\n    let signalCount = 0;\\n    const callKey = Symbol.for(\\\"cloudflare.workspace.runtime.call\\\");\\n    const filesystemMethods = new Set([\\n      \\\"readFile\\\", \\\"readFileBytes\\\", \\\"writeFile\\\", \\\"mkdir\\\", \\\"rm\\\", \\\"chmod\\\",\\n      \\\"symlink\\\", \\\"readlink\\\", \\\"readdir\\\", \\\"readdirWithFileTypes\\\", \\\"stat\\\", \\\"lstat\\\", \\\"exists\\\"\\n    ]);\\n    // Calls the Workers runtime refused because they ran at module scope.\\n    // The runner fails the run if any are left, even when the module\\n    // caught the error, since the work it asked for never happened.\\n    export const moduleScopeRefusals = [];\\n    export function install(value) {\\n      host = value;\\n      streamCount = 0;\\n      signalCount = 0;\\n      moduleScopeRefusals.length = 0;\\n      globalThis[callKey] = filesystemCall;\\n    }\\n    async function filesystemCall(namespace, method, args) {\\n      if (namespace !== \\\"fs\\\" || !filesystemMethods.has(method)) {\\n        throw new Error(\\\"The internal Workspace filesystem dispatcher only accepts node:fs operations\\\");\\n      }\\n      return call(namespace, method, args);\\n    }\\n    // Arguments and results cross as real values through Workers RPC.\\n    // The host bridge measures and limits them; this early check only\\n    // spares an obviously oversized request the round trip.\\n    export async function call(namespace, method, args) {\\n      if (!host) throw new Error(\\\"Workspace capabilities are not installed\\\");\\n      // A replayable run's calls can't carry a stream, so a stream passed to a codemode module\\n      // goes as a marker, and its chunks follow in calls of their own. No run's calls can carry\\n      // an AbortSignal, so one goes as a marker too, and its abort follows as a call.\\n      let streams;\\n      let signals;\\n      if (namespace.startsWith(\\\"host/\\\")) {\\n        streams = durable() ? [] : undefined;\\n        signals = [];\\n        args = swapArguments(args, streams, signals);\\n      }\\n      if (approximateBytes(args) > 1048576) {\\n        throw new Error(\\\"Workspace capability request exceeds 1048576 bytes.\\\");\\n      }\\n      let payload;\\n      request();\\n      try {\\n        const sent = host.call(namespace + \\\".\\\" + method, args, takeLog());\\n        // After the call they belong to, so the host has made their streams.\\n        for (const [id, stream] of streams ?? []) void pump(id, stream);\\n        for (const [id, signal] of signals ?? []) forwardAbort(id, signal);\\n        payload = await sent;\\n      } catch (error) {\\n        failed();\\n        // A module is evaluated outside any request, and the runtime\\n        // refuses I/O there with an error about request handlers, which\\n        // this code doesn't have. Name the call and the fix instead.\\n        if (error instanceof Error && error.message.startsWith(\\\"Disallowed operation called within global scope\\\")) {\\n          const name = namespace === \\\"fs\\\" ? \\\"node:fs\\\" : namespace.slice(\\\"host/\\\".length);\\n          const refused = new Error(\\n            name + \\\" \\\" + method + \\\" can't run at module scope, where the Workers runtime refuses I/O. \\\" +\\n            \\\"Call it from inside the default-exported function.\\\"\\n          );\\n          moduleScopeRefusals.push(refused);\\n          throw refused;\\n        }\\n        throw error;\\n      }\\n      // A replayable run sees responses in the order it first saw them.\\n      payload = await deliver(payload);\\n      if (payload.error !== undefined) {\\n        // A codemode error keeps its standard name and its own properties.\\n        const name = payload.error.name;\\n        const ErrorType = typeof name === \\\"string\\\" && Object.hasOwn(errorTypes, name) ? errorTypes[name] : Error;\\n        const error = new ErrorType(payload.error.message);\\n        if (payload.error.props !== undefined && payload.error.props !== null) {\\n          for (const [key, value] of Object.entries(payload.error.props)) {\\n            if (key !== \\\"message\\\" && key !== \\\"stack\\\") error[key] = value;\\n          }\\n        }\\n        if (payload.error.code !== undefined) error.code = payload.error.code;\\n        if (payload.error.path !== undefined) error.path = payload.error.path;\\n        throw error;\\n      }\\n      return payload.objects === undefined ? payload.result : reviveObjects(payload.result, payload.objects);\\n    }\\n    // A codemode module's objects arrive as markers, objects with one NUL-prefixed key,\\n    // with their refs listed beside the result. Each becomes a proxy whose\\n    // methods are host calls on that ref.\\n    const objectMarker = \\\"\\\\u0000codemode\\\";\\n    const errorTypes = { TypeError, RangeError, SyntaxError, ReferenceError, EvalError, URIError };\\n    function reviveObjects(value, objects) {\\n      const proxies = objects.map((object) => objectProxy(String(object.ref), object.members, object.fields));\\n      const visit = (item) => {\\n        if (Array.isArray(item)) return item.map(visit);\\n        if (item === null || typeof item !== \\\"object\\\") return item;\\n        const prototype = Object.getPrototypeOf(item);\\n        if (prototype !== Object.prototype && prototype !== null) return item;\\n        const keys = Object.keys(item);\\n        if (keys.length === 1 && keys[0] === objectMarker && typeof item[objectMarker] === \\\"number\\\") {\\n          return proxies[item[objectMarker]];\\n        }\\n        const copy = {};\\n        for (const key of keys) {\\n          Object.defineProperty(copy, key, { value: visit(item[key]), enumerable: true, writable: true, configurable: true });\\n        }\\n        return copy;\\n      };\\n      return visit(value);\\n    }\\n    // An object's fields are its values; its promises and streams are made the first time code\\n    // reads them, and work through host calls on `@<op>:<member>`. A call that would have waited\\n    // past its deadline answers to say so, and is made again.\\n    function objectProxy(ref, members, fields) {\\n      let released;\\n      const release = () => {\\n        released ??= Promise.resolve(host?.release(ref)).catch(() => undefined);\\n        return released;\\n      };\\n      const namespace = \\\"host/\\\" + ref;\\n      const disposedError = () => new Error(\\\"This object was disposed, so its methods can't be called.\\\");\\n      const memberCall = async (op, key, args, waiting) => {\\n        for (;;) {\\n          if (released !== undefined) throw disposedError();\\n          const answer = await call(namespace, \\\"@\\\" + op + \\\":\\\" + key, args);\\n          if (!waiting(answer)) return answer;\\n        }\\n      };\\n      const made = new Map();\\n      const member = (key, kind) => {\\n        if (made.has(key)) return made.get(key);\\n        let value;\\n        if (kind === \\\"promise\\\") {\\n          value = memberCall(\\\"await\\\", key, [], (answer) => answer?.done === false).then((answer) => answer.value);\\n          // Rejects for code that awaits it, and isn't unhandled for code that doesn't.\\n          value.catch(() => {});\\n        } else if (kind === \\\"readable\\\") {\\n          value = new ReadableStream({\\n            async pull(controller) {\\n              const answer = await memberCall(\\\"read\\\", key, [], (answer) => answer?.again === true);\\n              if (answer?.done === true) controller.close();\\n              else controller.enqueue(answer.chunk);\\n            },\\n            cancel: (reason) =>\\n              released !== undefined\\n                ? undefined\\n                : call(namespace, \\\"@cancel:\\\" + key, [reason === undefined ? null : String(reason)]).then(() => undefined, () => undefined),\\n          }, { highWaterMark: 0 }); // Read from the host only as code reads.\\n        } else if (kind === \\\"writable\\\") {\\n          const again = (answer) => answer?.again === true;\\n          value = new WritableStream({\\n            async write(chunk) {\\n              const bytes = toBytes(chunk);\\n              for (let at = 0; at < bytes.byteLength || at === 0; at += STREAM_BYTES) {\\n                await memberCall(\\\"write\\\", key, [bytes.subarray(at, at + STREAM_BYTES)], again);\\n                if (bytes.byteLength === 0) break;\\n              }\\n            },\\n            close: () => memberCall(\\\"close\\\", key, [], again).then(() => undefined),\\n            abort: (reason) => memberCall(\\\"abort\\\", key, [reason === undefined ? null : String(reason)], again).then(() => undefined),\\n          });\\n        }\\n        made.set(key, value);\\n        return value;\\n      };\\n      const methods = new Map();\\n      return new Proxy(Object.create(null), {\\n        get(_target, key) {\\n          if (key === Symbol.dispose) return () => void release();\\n          if (key === Symbol.asyncDispose) return release;\\n          // Left alone so awaiting, logging or serializing a proxy doesn't call the host.\\n          if (typeof key !== \\\"string\\\" || key === \\\"then\\\" || key === \\\"toJSON\\\" || key === \\\"constructor\\\") {\\n            return undefined;\\n          }\\n          if (fields != null && Object.hasOwn(fields, key)) return fields[key];\\n          if (members != null && Object.hasOwn(members, key)) return member(key, members[key]);\\n          let method = methods.get(key);\\n          if (method === undefined) {\\n            method = (...args) =>\\n              released !== undefined\\n                ? Promise.reject(new Error(\\\"This object was disposed, so its methods can't be called.\\\"))\\n                : call(\\\"host/\\\" + ref, key, args);\\n            methods.set(key, method);\\n          }\\n          return method;\\n        },\\n      });\\n    }\\n    function toBytes(chunk) {\\n      if (chunk instanceof Uint8Array) return chunk;\\n      if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk);\\n      if (ArrayBuffer.isView(chunk)) return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);\\n      if (typeof chunk === \\\"string\\\") return new TextEncoder().encode(chunk);\\n      throw new TypeError(\\\"A stream to a host module takes bytes or strings.\\\");\\n    }\\n    // Replaces each AbortSignal in a call's arguments with a marker, and with `streams` each\\n    // ReadableStream, collecting them to forward.\\n    function swapArguments(value, streams, signals, seen = new Set()) {\\n      if (value instanceof AbortSignal) {\\n        const id = \\\"a\\\" + ++signalCount;\\n        signals.push([id, value]);\\n        return { [signalMarker]: id };\\n      }\\n      if (streams !== undefined && value instanceof ReadableStream) {\\n        const id = \\\"s\\\" + ++streamCount;\\n        streams.push([id, value]);\\n        return { [streamMarker]: id };\\n      }\\n      if (value === null || typeof value !== \\\"object\\\" || value instanceof Uint8Array) return value;\\n      // A cycle is left as it is, for the size check to refuse with its own message.\\n      if (seen.has(value)) return value;\\n      if (Array.isArray(value)) {\\n        seen.add(value);\\n        const items = value.map((item) => swapArguments(item, streams, signals, seen));\\n        seen.delete(value);\\n        return items;\\n      }\\n      const prototype = Object.getPrototypeOf(value);\\n      if (prototype !== Object.prototype && prototype !== null) return value;\\n      seen.add(value);\\n      const copy = {};\\n      for (const key of Object.keys(value)) {\\n        Object.defineProperty(copy, key, { value: swapArguments(value[key], streams, signals, seen), enumerable: true, writable: true, configurable: true });\\n      }\\n      seen.delete(value);\\n      return copy;\\n    }\\n    const streamMarker = \\\"\\\\u0000stream\\\";\\n    const signalMarker = \\\"\\\\u0000signal\\\";\\n    // Sends a signal argument's abort, now if it has already happened.\\n    function forwardAbort(id, signal) {\\n      const send = () => {\\n        const reason = signal.reason;\\n        const message = reason instanceof Error ? reason.message : reason === undefined ? undefined : String(reason);\\n        call(\\\"signal\\\", \\\"abort\\\", message === undefined ? [id] : [id, message]).catch(() => {});\\n      };\\n      if (signal.aborted) send();\\n      else signal.addEventListener(\\\"abort\\\", send, { once: true });\\n    }\\n    // Sends a stream argument's chunks as `stream.push` calls, each once the host has room.\\n    async function pump(id, stream) {\\n      const push = async (chunk, failure) => {\\n        for (;;) {\\n          const answer = await call(\\\"stream\\\", \\\"push\\\", failure === undefined ? [id, chunk] : [id, chunk, failure]);\\n          if (answer?.again !== true) return answer;\\n        }\\n      };\\n      let reader;\\n      try {\\n        reader = stream.getReader();\\n        for (;;) {\\n          const { value, done } = await reader.read();\\n          if (done) {\\n            await push(null);\\n            return;\\n          }\\n          const bytes = toBytes(value);\\n          for (let at = 0; at < bytes.byteLength; at += STREAM_BYTES) {\\n            if ((await push(bytes.subarray(at, at + STREAM_BYTES)))?.closed === true) {\\n              await reader.cancel().catch(() => {});\\n              return;\\n            }\\n          }\\n        }\\n      } catch (error) {\\n        await push(null, String(error?.message ?? error)).catch(() => {});\\n        await reader?.cancel(error).catch(() => {});\\n      }\\n    }\\n    function approximateBytes(value, seen = new Set()) {\\n      if (typeof value === \\\"string\\\") return value.length;\\n      if (value instanceof Uint8Array) return value.byteLength;\\n      if (!value || typeof value !== \\\"object\\\") return 8;\\n      if (seen.has(value)) throw new Error(\\\"Workspace capability request values must be acyclic.\\\");\\n      seen.add(value);\\n      const entries = Array.isArray(value) ? value.map((item) => [\\\"\\\", item]) : Object.entries(value);\\n      const total = entries.reduce((sum, [key, item]) => sum + key.length + approximateBytes(item, seen), 8);\\n      seen.delete(value);\\n      return total;\\n    }\\n  \",\"workspace-durable.js\":\"\\n    let active = false;\\n    let host;\\n    let virtualNow = 0;\\n    let startedAt = 0;\\n    // The order the run saw its events in before it was interrupted, and\\n    // how far the replay has followed it.\\n    let schedule = [];\\n    let cursor = 0;\\n    // Ordinals of the responses the rest of the schedule still places.\\n    const expected = new Set();\\n    // Events since the log was last sent, and the position of the first.\\n    let pending = [];\\n    let logged = 0;\\n    // A run that sets many timers between calls and output sends its log\\n    // on its own once this many events are waiting.\\n    const LOG_FLUSH = 4096;\\n    const received = new Map();\\n    // Responses the schedule doesn't place, released once it's done.\\n    const held = [];\\n    let inFlight = 0;\\n    const timers = new Map();\\n    let nextTimerId = 1;\\n    // Node's global timers hand back Timeout objects rather than numbers.\\n    // When the real ones do, these do too, mapped back to their timer.\\n    let nodeHandles = false;\\n    const handleIds = new WeakMap();\\n    let realSetTimeout;\\n    let realClearTimeout;\\n    let pumpScheduled = false;\\n    let stallCheck;\\n    let stalledSince;\\n    let stallReported = false;\\n    // How long the replay may wait for an event it saw before, with\\n    // nothing else left to do, before it counts as a different path.\\n    const STALL_MS = 1000;\\n\\n    const replaying = () => cursor < schedule.length;\\n    const advance = (time) => {\\n      if (typeof time === \\\"number\\\" && time > virtualNow) virtualNow = time;\\n    };\\n\\n    export function install(durable, bridge, call) {\\n      active = true;\\n      host = bridge;\\n      startedAt = durable.startedAt;\\n      virtualNow = startedAt;\\n      schedule = durable.schedule || [];\\n      logged = schedule.length;\\n      for (const event of schedule) if (event > 0) expected.add(event);\\n      realSetTimeout = globalThis.setTimeout;\\n      realClearTimeout = globalThis.clearTimeout;\\n      installRandom(durable.seed);\\n      installClock();\\n      installTimers();\\n      installFetch(call);\\n      if (replaying()) schedulePump();\\n    }\\n\\n    function logEvent(event) {\\n      pending.push(event);\\n      if (pending.length >= LOG_FLUSH) {\\n        Promise.resolve(host.recordLog(takeLog())).catch(() => {});\\n      }\\n    }\\n\\n    // Whether this is a replayable run, whose calls can't carry live values such as streams.\\n    export function durable() {\\n      return active;\\n    }\\n\\n    // The events logged since the last call, for the host to save.\\n    export function takeLog() {\\n      if (!active || pending.length === 0) return undefined;\\n      const chunk = { from: logged, events: pending };\\n      logged += pending.length;\\n      pending = [];\\n      return chunk;\\n    }\\n\\n    // Called as a capability call leaves for the host.\\n    export function request() {\\n      if (active) inFlight += 1;\\n    }\\n\\n    // Called when a capability call failed without a response.\\n    export function failed() {\\n      if (active) inFlight -= 1;\\n    }\\n\\n    // Resolves with the response once the code may see it.\\n    export function deliver(payload) {\\n      if (!active) return payload;\\n      inFlight -= 1;\\n      return new Promise((resolve) => {\\n        const ordinal = payload.ordinal;\\n        const release = (replayed) => {\\n          advance(payload.at);\\n          if (!replayed && typeof ordinal === \\\"number\\\") logEvent(ordinal);\\n          resolve(payload);\\n        };\\n        // Not journaled, such as a limit the bridge refused, so it goes\\n        // straight back as it did the first time.\\n        if (typeof ordinal !== \\\"number\\\" || !replaying()) return release(false);\\n        if (expected.has(ordinal)) {\\n          received.set(ordinal, release);\\n          schedulePump();\\n        } else {\\n          held.push({ ordinal, release });\\n        }\\n      });\\n    }\\n\\n    // One event per turn, so the code reacts to each before the next.\\n    function schedulePump() {\\n      if (pumpScheduled) return;\\n      pumpScheduled = true;\\n      realSetTimeout(pump, 0);\\n    }\\n\\n    function pump() {\\n      pumpScheduled = false;\\n      if (!replaying()) return;\\n      const event = schedule[cursor];\\n      if (event > 0 ? received.has(event) : timers.has(-event)) {\\n        stalledSince = undefined;\\n        cursor += 1;\\n        if (event > 0) {\\n          const release = received.get(event);\\n          received.delete(event);\\n          expected.delete(event);\\n          release(true);\\n        } else {\\n          fire(-event, true);\\n        }\\n        if (replaying()) schedulePump();\\n        else finishReplay();\\n        return;\\n      }\\n      if (inFlight > 0) {\\n        // The code asked for something; wait for it to come back.\\n        stalledSince = undefined;\\n        return;\\n      }\\n      // The code isn't waiting on the host, and the next event hasn't\\n      // come. Async work the host doesn't see, such as hashing, can still\\n      // be running, so wait a little first.\\n      const now = realNow();\\n      stalledSince ??= now;\\n      if (now - stalledSince < STALL_MS) {\\n        // Check again soon. Anything that arrives first pumps at once.\\n        stallCheck ??= realSetTimeout(() => {\\n          stallCheck = undefined;\\n          schedulePump();\\n        }, 50);\\n        return;\\n      }\\n      if (!stallReported) {\\n        stallReported = true;\\n        Promise.resolve(host.reportStall()).catch(() => {});\\n      }\\n    }\\n\\n    // The log has run out, so the run goes live.\\n    function finishReplay() {\\n      held.sort((a, b) => a.ordinal - b.ordinal);\\n      for (const { release } of held.splice(0)) release(false);\\n      for (const [id, timer] of timers) {\\n        if (timer.handle === undefined) {\\n          timer.handle = realSetTimeout(() => fire(id, false), Math.max(0, timer.due - virtualNow));\\n        }\\n      }\\n    }\\n\\n    function arm(id, timer) {\\n      timer.handle = undefined;\\n      timers.set(id, timer);\\n      // While replaying, a timer fires when the log says it did.\\n      if (replaying()) return schedulePump();\\n      timer.handle = realSetTimeout(() => fire(id, false), Math.max(0, timer.due - virtualNow));\\n    }\\n\\n    function addTimer(callback, delay, args, repeat) {\\n      const id = nextTimerId++;\\n      const step = Math.max(0, Number(delay) || 0);\\n      arm(id, { callback, args, repeat, step, due: virtualNow + step });\\n      if (!nodeHandles) return id;\\n      const handle = {\\n        ref() { return this; },\\n        unref() { return this; },\\n        hasRef() { return true; },\\n        refresh() {\\n          const timer = timers.get(id);\\n          if (timer !== undefined) {\\n            if (timer.handle !== undefined) realClearTimeout(timer.handle);\\n            arm(id, { ...timer, due: virtualNow + timer.step });\\n          }\\n          return this;\\n        },\\n        close() {\\n          cancelTimer(id);\\n          return this;\\n        },\\n        [Symbol.toPrimitive]: () => id,\\n      };\\n      handleIds.set(handle, id);\\n      return handle;\\n    }\\n\\n    function fire(id, replayed) {\\n      const timer = timers.get(id);\\n      if (timer === undefined) return;\\n      timers.delete(id);\\n      advance(timer.due);\\n      if (!replayed) logEvent(-id);\\n      if (timer.repeat) arm(id, { ...timer, due: timer.due + Math.max(timer.step, 1) });\\n      if (typeof timer.callback !== \\\"function\\\") return;\\n      try {\\n        timer.callback(...timer.args);\\n      } catch (error) {\\n        // Report it as a throwing timer would, without stopping the pump.\\n        realSetTimeout(() => {\\n          throw error;\\n        }, 0);\\n      }\\n    }\\n\\n    function cancelTimer(handle) {\\n      const id = typeof handle === \\\"object\\\" && handle !== null ? handleIds.get(handle) : handle;\\n      const timer = timers.get(id);\\n      if (timer === undefined) {\\n        if (handle !== undefined) realClearTimeout(handle);\\n        return;\\n      }\\n      timers.delete(id);\\n      if (timer.handle !== undefined) realClearTimeout(timer.handle);\\n    }\\n\\n    function installTimers() {\\n      const probe = realSetTimeout(() => {}, 0);\\n      realClearTimeout(probe);\\n      nodeHandles = typeof probe === \\\"object\\\";\\n      globalThis.setTimeout = (callback, delay, ...args) => addTimer(callback, delay, args, false);\\n      globalThis.setInterval = (callback, delay, ...args) => addTimer(callback, delay, args, true);\\n      globalThis.clearTimeout = cancelTimer;\\n      globalThis.clearInterval = cancelTimer;\\n      if (typeof globalThis.setImmediate === \\\"function\\\") {\\n        globalThis.setImmediate = (callback, ...args) => addTimer(callback, 0, args, false);\\n        globalThis.clearImmediate = cancelTimer;\\n      }\\n      if (globalThis.scheduler && typeof globalThis.scheduler.wait === \\\"function\\\") {\\n        globalThis.scheduler.wait = (delay, options) =>\\n          new Promise((resolve, reject) => {\\n            const signal = options && options.signal;\\n            if (!signal) return void addTimer(resolve, delay, [], false);\\n            if (signal.aborted) return reject(signal.reason);\\n            const abort = () => {\\n              cancelTimer(timer);\\n              reject(signal.reason);\\n            };\\n            const timer = addTimer(() => {\\n              signal.removeEventListener(\\\"abort\\\", abort);\\n              resolve();\\n            }, delay, [], false);\\n            signal.addEventListener(\\\"abort\\\", abort, { once: true });\\n          });\\n      }\\n      Object.defineProperty(AbortSignal, \\\"timeout\\\", {\\n        configurable: true,\\n        writable: true,\\n        value(delay) {\\n          const controller = new AbortController();\\n          addTimer(() => controller.abort(new DOMException(\\\"The operation timed out.\\\", \\\"TimeoutError\\\")), delay, [], false);\\n          return controller.signal;\\n        },\\n      });\\n    }\\n\\n    // The real clock, for the stall grace period only.\\n    let RealDate = Date;\\n    const realNow = () => RealDate.now();\\n\\n    function installClock() {\\n      RealDate = Date;\\n      function DurableDate(...args) {\\n        if (!new.target) return new RealDate(virtualNow).toString();\\n        return Reflect.construct(RealDate, args.length === 0 ? [virtualNow] : args, new.target);\\n      }\\n      DurableDate.prototype = RealDate.prototype;\\n      DurableDate.now = () => virtualNow;\\n      DurableDate.parse = RealDate.parse;\\n      DurableDate.UTC = RealDate.UTC;\\n      globalThis.Date = DurableDate;\\n      if (globalThis.performance) {\\n        Object.defineProperty(globalThis.performance, \\\"now\\\", {\\n          configurable: true,\\n          writable: true,\\n          value: () => virtualNow - startedAt,\\n        });\\n      }\\n    }\\n\\n    function installRandom(seed) {\\n      const stream = chacha20(seed);\\n      Math.random = () => {\\n        const b = stream(7);\\n        return ((b[0] & 0x1f) * 2 ** 48 + b[1] * 2 ** 40 + b[2] * 2 ** 32 +\\n          b[3] * 2 ** 24 + b[4] * 2 ** 16 + b[5] * 2 ** 8 + b[6]) / 2 ** 53;\\n      };\\n      Object.defineProperty(crypto, \\\"getRandomValues\\\", {\\n        configurable: true,\\n        writable: true,\\n        value(array) {\\n          if (!ArrayBuffer.isView(array) || array instanceof Float32Array ||\\n              array instanceof Float64Array || array instanceof DataView) {\\n            throw new TypeError(\\\"getRandomValues takes an integer typed array.\\\");\\n          }\\n          if (array.byteLength > 65536) {\\n            throw new DOMException(\\\"getRandomValues takes at most 65536 bytes.\\\", \\\"QuotaExceededError\\\");\\n          }\\n          new Uint8Array(array.buffer, array.byteOffset, array.byteLength).set(stream(array.byteLength));\\n          return array;\\n        },\\n      });\\n      Object.defineProperty(crypto, \\\"randomUUID\\\", {\\n        configurable: true,\\n        writable: true,\\n        value() {\\n          const b = stream(16);\\n          b[6] = (b[6] & 0x0f) | 0x40;\\n          b[8] = (b[8] & 0x3f) | 0x80;\\n          const hex = [...b].map((byte) => byte.toString(16).padStart(2, \\\"0\\\")).join(\\\"\\\");\\n          return hex.slice(0, 8) + \\\"-\\\" + hex.slice(8, 12) + \\\"-\\\" + hex.slice(12, 16) + \\\"-\\\" +\\n            hex.slice(16, 20) + \\\"-\\\" + hex.slice(20);\\n        },\\n      });\\n    }\\n\\n    // ChaCha20 keystream over a 256-bit key: returns n bytes at a time.\\n    function chacha20(seed) {\\n      const state = new Uint32Array(16);\\n      state.set([0x61707865, 0x3320646e, 0x79622d32, 0x6b206574]);\\n      for (let i = 0; i < 8; i++) state[4 + i] = parseInt(seed.slice(i * 8, i * 8 + 8), 16);\\n      const block = new Uint32Array(16);\\n      const bytes = new Uint8Array(block.buffer);\\n      const x = new Uint32Array(16);\\n      let offset = 64;\\n      const rotl = (v, n) => (v << n) | (v >>> (32 - n));\\n      const quarter = (a, b, c, d) => {\\n        x[a] += x[b]; x[d] = rotl(x[d] ^ x[a], 16);\\n        x[c] += x[d]; x[b] = rotl(x[b] ^ x[c], 12);\\n        x[a] += x[b]; x[d] = rotl(x[d] ^ x[a], 8);\\n        x[c] += x[d]; x[b] = rotl(x[b] ^ x[c], 7);\\n      };\\n      const refill = () => {\\n        x.set(state);\\n        for (let round = 0; round < 10; round++) {\\n          quarter(0, 4, 8, 12); quarter(1, 5, 9, 13); quarter(2, 6, 10, 14); quarter(3, 7, 11, 15);\\n          quarter(0, 5, 10, 15); quarter(1, 6, 11, 12); quarter(2, 7, 8, 13); quarter(3, 4, 9, 14);\\n        }\\n        for (let i = 0; i < 16; i++) block[i] = x[i] + state[i];\\n        state[12] += 1;\\n        if (state[12] === 0) state[13] += 1;\\n        offset = 0;\\n      };\\n      return (n) => {\\n        const out = new Uint8Array(n);\\n        for (let i = 0; i < n; i++) {\\n          if (offset === 64) refill();\\n          out[i] = bytes[offset++];\\n        }\\n        return out;\\n      };\\n    }\\n\\n    // fetch goes through the host as a capability call, so it's journaled\\n    // and its response replays like any other.\\n    function installFetch(call) {\\n      const nullBody = new Set([101, 103, 204, 205, 304]);\\n      globalThis.fetch = async (input, init) => {\\n        const request = new Request(input, init);\\n        const signal = init && init.signal ? init.signal : input instanceof Request ? input.signal : undefined;\\n        if (signal && signal.aborted) throw signal.reason;\\n        const body = request.method === \\\"GET\\\" || request.method === \\\"HEAD\\\"\\n          ? null\\n          : new Uint8Array(await request.arrayBuffer());\\n        const pending = call(\\\"net\\\", \\\"fetch\\\", [{\\n          url: request.url,\\n          method: request.method,\\n          redirect: request.redirect,\\n          headers: [...request.headers],\\n          body,\\n        }]);\\n        let abort;\\n        const result = await (signal\\n          ? Promise.race([pending, new Promise((_, reject) => {\\n              abort = () => reject(signal.reason);\\n              signal.addEventListener(\\\"abort\\\", abort, { once: true });\\n            })]).finally(() => signal.removeEventListener(\\\"abort\\\", abort))\\n          : pending);\\n        const response = new Response(nullBody.has(result.status) ? null : result.body, {\\n          status: result.status,\\n          statusText: result.statusText,\\n          headers: result.headers,\\n        });\\n        Object.defineProperty(response, \\\"url\\\", { value: result.url });\\n        Object.defineProperty(response, \\\"redirected\\\", { value: result.redirected });\\n        return response;\\n      };\\n    }\\n  \",\"workspace/__workspace_entry__.js\":\"export default 1\",\"node:fs/promises\":{\"js\":\"\\n    const callKey = Symbol.for(\\\"cloudflare.workspace.runtime.call\\\");\\n    const invoke = (method, args) => {\\n      const call = globalThis[callKey];\\n      if (!call) throw new Error(\\\"Workspace filesystem capability is not installed\\\");\\n      return call(\\\"fs\\\", method, args);\\n    };\\n    const encoding = (options) => typeof options === \\\"string\\\" ? options : options?.encoding;\\n    export const readFile = (path, options) => {\\n      const requested = encoding(options);\\n      if (requested === undefined || requested === null) return invoke(\\\"readFileBytes\\\", [path]);\\n      if (requested === \\\"utf8\\\" || requested === \\\"utf-8\\\") return invoke(\\\"readFile\\\", [path]);\\n      return Promise.reject(new TypeError(\\\"Workspace node:fs readFile supports only utf8 encoding\\\"));\\n    };\\n    export const writeFile = (path, data, options) => invoke(\\\"writeFile\\\", [path, data, options]);\\n    export const mkdir = (path, options) => invoke(\\\"mkdir\\\", [path, options]);\\n    export const rm = (path, options) => invoke(\\\"rm\\\", [path, options]);\\n    export const chmod = (path, mode) => invoke(\\\"chmod\\\", [path, mode]);\\n    export const symlink = (target, path) => invoke(\\\"symlink\\\", [target, path]);\\n    export const readlink = (path) => invoke(\\\"readlink\\\", [path]);\\n    export const readdir = async (path = \\\".\\\", options) => {\\n      if (!options?.withFileTypes) return invoke(\\\"readdir\\\", [path]);\\n      const entries = await invoke(\\\"readdirWithFileTypes\\\", [path]);\\n      return entries.map((entry) => dirent(entry.name, entry));\\n    };\\n    export const stat = async (path) => stats(await invoke(\\\"stat\\\", [path]));\\n    export const lstat = async (path) => stats(await invoke(\\\"lstat\\\", [path]));\\n    export const access = async (path) => {\\n      if (!await invoke(\\\"exists\\\", [path])) {\\n        const error = new Error(\\\"ENOENT: no such file or directory, access '\\\" + path + \\\"'\\\");\\n        error.code = \\\"ENOENT\\\";\\n        error.path = path;\\n        throw error;\\n      }\\n    };\\n    function stats(value) {\\n      return Object.assign({}, value, {\\n        isFile: () => value.isFile,\\n        isDirectory: () => value.isDirectory,\\n        isSymbolicLink: () => value.isSymbolicLink,\\n      });\\n    }\\n    function dirent(name, value) {\\n      return {\\n        name,\\n        isFile: () => value.isFile,\\n        isDirectory: () => value.isDirectory,\\n        isSymbolicLink: () => value.isSymbolicLink,\\n      };\\n    }\\n    const promises = { readFile, writeFile, mkdir, rm, chmod, symlink, readlink, readdir, stat, lstat, access };\\n    export default promises;\\n  \"},\"node:fs\":{\"js\":\"\\n    const callKey = Symbol.for(\\\"cloudflare.workspace.runtime.call\\\");\\n    const invoke = (method, args) => {\\n      const call = globalThis[callKey];\\n      if (!call) throw new Error(\\\"Workspace filesystem capability is not installed\\\");\\n      return call(\\\"fs\\\", method, args);\\n    };\\n    const encoding = (options) => typeof options === \\\"string\\\" ? options : options?.encoding;\\n    export const readFile = (path, options) => {\\n      const requested = encoding(options);\\n      if (requested === undefined || requested === null) return invoke(\\\"readFileBytes\\\", [path]);\\n      if (requested === \\\"utf8\\\" || requested === \\\"utf-8\\\") return invoke(\\\"readFile\\\", [path]);\\n      return Promise.reject(new TypeError(\\\"Workspace node:fs readFile supports only utf8 encoding\\\"));\\n    };\\n    export const writeFile = (path, data, options) => invoke(\\\"writeFile\\\", [path, data, options]);\\n    export const mkdir = (path, options) => invoke(\\\"mkdir\\\", [path, options]);\\n    export const rm = (path, options) => invoke(\\\"rm\\\", [path, options]);\\n    export const chmod = (path, mode) => invoke(\\\"chmod\\\", [path, mode]);\\n    export const symlink = (target, path) => invoke(\\\"symlink\\\", [target, path]);\\n    export const readlink = (path) => invoke(\\\"readlink\\\", [path]);\\n    export const readdir = async (path = \\\".\\\", options) => {\\n      if (!options?.withFileTypes) return invoke(\\\"readdir\\\", [path]);\\n      const entries = await invoke(\\\"readdirWithFileTypes\\\", [path]);\\n      return entries.map((entry) => dirent(entry.name, entry));\\n    };\\n    export const stat = async (path) => stats(await invoke(\\\"stat\\\", [path]));\\n    export const lstat = async (path) => stats(await invoke(\\\"lstat\\\", [path]));\\n    export const access = async (path) => {\\n      if (!await invoke(\\\"exists\\\", [path])) {\\n        const error = new Error(\\\"ENOENT: no such file or directory, access '\\\" + path + \\\"'\\\");\\n        error.code = \\\"ENOENT\\\";\\n        error.path = path;\\n        throw error;\\n      }\\n    };\\n    function stats(value) {\\n      return Object.assign({}, value, {\\n        isFile: () => value.isFile,\\n        isDirectory: () => value.isDirectory,\\n        isSymbolicLink: () => value.isSymbolicLink,\\n      });\\n    }\\n    function dirent(name, value) {\\n      return {\\n        name,\\n        isFile: () => value.isFile,\\n        isDirectory: () => value.isDirectory,\\n        isSymbolicLink: () => value.isSymbolicLink,\\n      };\\n    }\\n    const promises = { readFile, writeFile, mkdir, rm, chmod, symlink, readlink, readdir, stat, lstat, access };\\n    export default promises;\\n  \\nexport { default as promises } from \\\"node:fs/promises\\\";\"},\"__modules__/codemode:test\":{\"js\":\"\\n    import { call } from \\\"../workspace-capabilities.js\\\";\\n    const fn0 = (...args) => call(\\\"host/codemode:test\\\", \\\"approve\\\", args);\\n    export { fn0 as approve };\\n  \"},\"__modules__/codemode:jobs\":{\"js\":\"\\n    import { call } from \\\"../workspace-capabilities.js\\\";\\n    const fn0 = (...args) => call(\\\"host/codemode:jobs\\\", \\\"start\\\", args);\\nconst fn1 = (...args) => call(\\\"host/codemode:jobs\\\", \\\"fail\\\", args);\\n    export { fn0 as start, fn1 as fail };\\n  \"}},\"entryName\":\"workspace/__workspace_entry__.js\",\"input\":null,\"env\":{},\"cwd\":\"/workspace\",\"stdin\":\"\",\"timeoutMs\":60000,\"cpuMs\":60000,\"startedAt\":1796156838742,\"seed\":\"a2f12eeff993164c4152b78e290b0e80c76063ccac359b6613988cf6296a937f\",\"fingerprint\":\"v1:29leuy7nila11ch3h2e5c9:42\",\"metadata\":{}}"
+      }
+    ],
+    "workspace_runtime_journal": [
+      {
+        "backend": "codemode",
+        "execution_id": "run",
+        "seq": 1,
+        "call_key": "0fw9i8mb5v80hxoe1kfi0h:34",
+        "label": "host/codemode:jobs.start(\"build\")",
+        "state": "applied",
+        "response": "{\"result\":{\"\\u0000codemode\":0},\"objects\":[{\"ref\":\"codemode:jobs#1:0\",\"kind\":\"Proc\",\"state\":{\"id\":\"build\"},\"fields\":{\"pid\":7},\"members\":{\"exitCode\":\"promise\",\"stdout\":\"readable\"}}]}",
+        "interrupt_payload": null,
+        "waiting_since": null,
+        "answer": null,
+        "journaled_at": 1796156838750,
+        "journal_order": 1
+      },
+      {
+        "backend": "codemode",
+        "execution_id": "run",
+        "seq": 2,
+        "call_key": "1mdq355bnbd028fmdcvlk7:30",
+        "label": "host/codemode:jobs#1:0.wait()",
+        "state": "applied",
+        "response": "{\"result\":{\"id\":\"build\",\"status\":\"done\"}}",
+        "interrupt_payload": null,
+        "waiting_since": null,
+        "answer": null,
+        "journaled_at": 1796156838751,
+        "journal_order": 2
+      },
+      {
+        "backend": "codemode",
+        "execution_id": "run",
+        "seq": 3,
+        "call_key": "2a4dies7ucu0wb5v1ozh37:41",
+        "label": "host/codemode:jobs#1:0.@await:exitCode()",
+        "state": "applied",
+        "response": "{\"result\":{\"done\":true,\"value\":0}}",
+        "interrupt_payload": null,
+        "waiting_since": null,
+        "answer": null,
+        "journaled_at": 1796156838752,
+        "journal_order": 3
+      },
+      {
+        "backend": "codemode",
+        "execution_id": "run",
+        "seq": 4,
+        "call_key": "02vzwbo1ztt0myz9cjuq70:38",
+        "label": "host/codemode:jobs#1:0.@read:stdout()",
+        "state": "applied",
+        "response": "{\"result\":{\"chunk\":{\"\\u0000bytes\":\"bGluZSAxCg==\"}}}",
+        "interrupt_payload": null,
+        "waiting_since": null,
+        "answer": null,
+        "journaled_at": 1796156838753,
+        "journal_order": 4
+      },
+      {
+        "backend": "codemode",
+        "execution_id": "run",
+        "seq": 5,
+        "call_key": "02vzwbo1ztt0myz9cjuq70:38",
+        "label": "host/codemode:jobs#1:0.@read:stdout()",
+        "state": "applied",
+        "response": "{\"result\":{\"chunk\":{\"\\u0000bytes\":\"bGluZSAyCg==\"}}}",
+        "interrupt_payload": null,
+        "waiting_since": null,
+        "answer": null,
+        "journaled_at": 1796156838753,
+        "journal_order": 5
+      },
+      {
+        "backend": "codemode",
+        "execution_id": "run",
+        "seq": 6,
+        "call_key": "02vzwbo1ztt0myz9cjuq70:38",
+        "label": "host/codemode:jobs#1:0.@read:stdout()",
+        "state": "applied",
+        "response": "{\"result\":{\"done\":true}}",
+        "interrupt_payload": null,
+        "waiting_since": null,
+        "answer": null,
+        "journaled_at": 1796156838754,
+        "journal_order": 6
+      },
+      {
+        "backend": "codemode",
+        "execution_id": "run",
+        "seq": 7,
+        "call_key": "0kh4rcxncpe2fyla9gjcq2:26",
+        "label": "host/codemode:jobs.fail()",
+        "state": "applied",
+        "response": "{\"error\":{\"message\":\"too far\",\"name\":\"RangeError\",\"props\":{\"code\":\"EFAR\",\"limit\":3},\"code\":\"EFAR\"}}",
+        "interrupt_payload": null,
+        "waiting_since": null,
+        "answer": null,
+        "journaled_at": 1796156838754,
+        "journal_order": 7
+      },
+      {
+        "backend": "codemode",
+        "execution_id": "run",
+        "seq": 8,
+        "call_key": "1hlzwmvu21300ztyz6er6k:37",
+        "label": "host/codemode:test.approve(\"deploy\")",
+        "state": "waiting",
+        "response": null,
+        "interrupt_payload": "{\"kind\":\"approval\"}",
+        "waiting_since": 1796156838754,
+        "answer": null,
+        "journaled_at": null,
+        "journal_order": null
+      }
+    ],
+    "workspace_runtime_journal_chunks": [],
+    "workspace_runtime_event_log": []
+  }
+}
