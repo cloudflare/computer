@@ -2534,6 +2534,34 @@ describe("interrupts", () => {
     expect(await result("pause-stream")).toMatchObject({ status: "completed" });
   });
 
+  it("closes a paused run's scope while a stream it left open is still cancelling", async () => {
+    await start(
+      "pause-tapped",
+      `
+        import { approve } from "codemode:test-host";
+        import { tappedStream } from "codemode:test-streams";
+        export default async () => {
+          const proc = await tappedStream("out");
+          await proc.stdout.getReader().read();
+          return approve("x");
+        };
+      `,
+    );
+    const call = await waitingCall("pause-tapped");
+    await vi.waitFor(async () => expect(await pauses("pause-tapped")).toHaveLength(1), {
+      timeout: 2000,
+    });
+    const [pause] = await pauses("pause-tapped");
+    expect(pause?.events).toEqual([
+      "approve",
+      "start cancel out",
+      "close tap paused",
+      "end cancel out",
+    ]);
+    await respond("pause-tapped", call.callId, { ok: true });
+    expect(await result("pause-tapped")).toMatchObject({ status: "completed" });
+  });
+
   it("tells onPaused only once an object the run let go of early has been disposed", async () => {
     await start(
       "pause-disposed",

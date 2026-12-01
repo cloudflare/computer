@@ -318,6 +318,44 @@ const SlowDispose = streamsModule.define(
       lettingGo(run, `dispose ${id} ${end.reason}`),
   }),
 );
+// A scoped context, and a stream whose cancel waits for it to close, as a
+// stream served by a scoped connection would. Each tap close, and each
+// start and end of the stream's cancel, goes in sessionEvents under the run.
+const tapsClosed = new Map<string, { closed: Promise<void>; close: () => void }>();
+streamsModule.context(
+  "tap",
+  async ({ id }) => {
+    let close!: () => void;
+    const closed = new Promise<void>((resolve) => (close = resolve));
+    tapsClosed.set(id, { closed, close });
+    return { id };
+  },
+  {
+    scoped: true,
+    async dispose({ id }, end) {
+      sessionEvents.push({ id, event: `close tap ${end.reason}` });
+      tapsClosed.get(id)?.close();
+    },
+  },
+);
+const TappedStream = streamsModule.define(
+  "TappedStream",
+  ({ id, run }: { id: string; run: string }) => ({
+    stdout: readable(
+      () =>
+        new ReadableStream<Uint8Array>({
+          pull(controller) {
+            controller.enqueue(new TextEncoder().encode("line\n"));
+          },
+          async cancel() {
+            sessionEvents.push({ id: run, event: `start cancel ${id}` });
+            await tapsClosed.get(run)?.closed;
+            sessionEvents.push({ id: run, event: `end cancel ${id}` });
+          },
+        }),
+    ),
+  }),
+);
 const testStreams = streamsModule.module({
   spawn: async ([name], ctx) => {
     countCall(`spawn ${String(name)}`);
@@ -325,6 +363,10 @@ const testStreams = streamsModule.module({
   },
   slowStream: async ([name], ctx) => SlowStream({ id: String(name), run: ctx.execution.id }),
   slowDispose: async ([name], ctx) => SlowDispose({ id: String(name), run: ctx.execution.id }),
+  tappedStream: async ([name], ctx) => {
+    await (ctx as unknown as { tap: Promise<unknown> }).tap;
+    return TappedStream({ id: String(name), run: ctx.execution.id });
+  },
   // Reads a stream argument to its end, as text.
   upload: async ([stream]) => {
     countCall("upload");
