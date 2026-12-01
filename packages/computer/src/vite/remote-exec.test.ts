@@ -283,6 +283,29 @@ describe("remoteExec vite plugin", () => {
     }
   });
 
+  it("keeps using a pinned build it checked, whatever the release serves since", async () => {
+    const cache = mkdtempSync(join(tmpdir(), "computer-remote-exec-cache-"));
+    tempDirs.push(cache);
+    const original = builds.x86_64;
+    const pin = { sha256: { x86_64: sha256(original) } };
+    await build(project(), pin, cache);
+    const saved = sums;
+    const replaced = randomBytes(1000);
+    builds.x86_64 = replaced;
+    sums = sums.replace(sha256(original), sha256(replaced));
+    try {
+      // A build pinned to the replacement downloads it over the version's cache.
+      await build(project(), { sha256: { x86_64: sha256(replaced) } }, cache);
+      requests.length = 0;
+      const out = await build(project(), pin, cache);
+      expect(readFileSync(join(out, "remote-exec-linux-x86_64.bin"))).toEqual(original);
+      expect(requests).toEqual([]);
+    } finally {
+      builds.x86_64 = original;
+      sums = saved;
+    }
+  });
+
   it("takes a pin in upper case", async () => {
     const out = await build(project(), { sha256: { x86_64: sha256(builds.x86_64).toUpperCase() } });
     expect(readFileSync(join(out, "remote-exec-linux-x86_64.bin"))).toEqual(builds.x86_64);

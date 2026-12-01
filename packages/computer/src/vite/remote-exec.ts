@@ -86,13 +86,18 @@ export function remoteExec(options: RemoteExecPluginOptions = {}): Plugin {
       if (options.builds !== undefined) {
         files = await local(resolve(root, options.builds), cacheDir, arches);
       } else {
-        const version = options.version ?? (await installedVersion());
-        files = await download(
-          options.releases ?? RELEASES,
-          version,
-          join(cacheDir, version),
-          arches,
-          pinned,
+        // A pinned build checked before is used as it is, so a release
+        // replaced since can't take its place.
+        const kept = pinned === undefined ? [] : await keptBuilds(cacheDir, pinned, arches);
+        const rest = arches.filter((arch) => !kept.some((build) => build.arch === arch));
+        let fetched: Build[] = [];
+        if (rest.length > 0) {
+          const version = options.version ?? (await installedVersion());
+          const releases = options.releases ?? RELEASES;
+          fetched = await download(releases, version, join(cacheDir, version), rest, pinned);
+        }
+        files = arches.flatMap((arch) =>
+          [...kept, ...fetched].filter((build) => build.arch === arch),
         );
       }
       return pinned === undefined ? files : await checkPinned(files, pinned, cacheDir);
@@ -202,6 +207,25 @@ async function local(dir: string, cacheDir: string, arches: RemoteExecArch[]): P
   return files;
 }
 
+// Where a build that matched its pin is kept: under its hash, so
+// nothing else is ever written there.
+const keptPath = (cacheDir: string, sha256: string, arch: RemoteExecArch) =>
+  join(cacheDir, "sha256", sha256, carried(arch));
+
+// The pinned builds already kept, still matching their pins.
+async function keptBuilds(
+  cacheDir: string,
+  pinned: Partial<Record<RemoteExecArch, string>>,
+  arches: RemoteExecArch[],
+): Promise<Build[]> {
+  const kept: Build[] = [];
+  for (const arch of arches) {
+    const path = keptPath(cacheDir, pinned[arch] ?? "", arch);
+    if ((await exists(path)) && (await sha256Of(path)) === pinned[arch]) kept.push({ arch, path });
+  }
+  return kept;
+}
+
 // The pins, lowercased, with one for every architecture carried.
 function pins(
   given: Partial<Record<RemoteExecArch, string>> | undefined,
@@ -242,7 +266,7 @@ async function checkPinned(
         `remoteExec: ${released(arch)} has SHA-256 ${sha256}, but \`sha256\` pins ${pinned[arch]}. ` +
           "Pin the hashes in the SHA256SUMS of the @cloudflare/computer release you use.",
       );
-    const kept = join(cacheDir, "sha256", sha256, carried(arch));
+    const kept = keptPath(cacheDir, sha256, arch);
     if (!(await exists(kept))) await writeAtomically(kept, bytes);
     checked.push({ arch, path: kept });
   }
