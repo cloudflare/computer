@@ -2227,12 +2227,13 @@ function fallbackMember(
   if (typeof key !== "string") {
     throw new TypeError("A call to a codemode object's fallback takes a key first.");
   }
+  // What every key gets, learned once per object.
+  if (!fallbackShapes.has(receiver)) {
+    fallbackShapes.set(receiver, memberShape(answer.call(receiver, FALLBACK_PROBE)));
+  }
   const member: unknown = answer.call(receiver, key);
   const shape = memberShape(member);
-  if (
-    shape === undefined ||
-    !sameShape(shape, memberShape(answer.call(receiver, FALLBACK_PROBE)))
-  ) {
+  if (shape === undefined || !sameShape(shape, fallbackShapes.get(receiver))) {
     throw new Error(
       `Codemode object ${JSON.stringify(ref)}'s fallback answered ${JSON.stringify(key)} with a different shape than it promised.`,
     );
@@ -2243,6 +2244,9 @@ function fallbackMember(
 // The key a fallback is asked for when its object is described, to learn the shape of what it
 // answers. A fallback must answer any key.
 const FALLBACK_PROBE = "fallback";
+
+// What each object's fallback answers with, by object, from its answer to FALLBACK_PROBE.
+const fallbackShapes = new WeakMap<object, CodemodeMemberShape | undefined>();
 
 // The shape of a member that's called, or undefined for one that isn't.
 function memberShape(member: unknown): CodemodeMemberShape | undefined {

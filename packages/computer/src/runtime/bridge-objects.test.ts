@@ -230,6 +230,38 @@ describe("WorkspaceRuntimeBridge fallback members", () => {
     expect(events).toEqual(["github.list_issues"]);
   });
 
+  it("asks the fallback for its shape once per object, not on every call", async () => {
+    const asked: string[] = [];
+    const tools = createCodemodeModule();
+    const Server = tools.define("Server", () => ({
+      [fallback]: (tool: string) => {
+        asked.push(tool);
+        return async () => tool;
+      },
+    }));
+    const { bridge } = setup(tools.module({ server: Server({}) }));
+    const describing = asked.length;
+    for (const tool of ["a", "b", "c"]) {
+      expect(result(await bridge.call("host/codemode:tools#export-server:0.@any:", [tool]))).toBe(
+        tool,
+      );
+    }
+    // The object the bridge rebuilt is asked once for its shape, then once a call for its key.
+    expect(asked.slice(describing)).toEqual(["fallback", "a", "b", "c"]);
+  });
+
+  it("hands the fallback any key code writes, as a plain string", async () => {
+    const { events, module } = toolsModule();
+    const { bridge } = setup(module);
+    const keys = ["__proto__", "hasOwnProperty", "toString", "@iter:pages", "constructor", ""];
+    for (const tool of keys) {
+      expect(
+        result(await bridge.call("host/codemode:tools#export-github:0.@any:", [tool])),
+      ).toEqual({ tool, args: [] });
+    }
+    expect(events).toEqual(keys.map((tool) => `github.${tool}`));
+  });
+
   it("refuses a fallback call without a key", async () => {
     const { bridge } = setup(toolsModule().module);
     expect(errorOf(await bridge.call("host/codemode:tools#export-github:0.@any:", []))).toMatch(
