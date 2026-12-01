@@ -173,11 +173,13 @@ export interface CodemodeBackendOptions {
    * come back for them. The run doesn't wait for it, so its next host
    * call can arrive before a promise this returns settles: what serves
    * that call has to wait for its own setup. A run that can't start
-   * again fails instead, without a call. It's called once each time
-   * the run starts again for its answers: a restart before the run gets
-   * back to the answered call starts it, and calls this, again, and a
-   * crash just before the call loses it. What it throws is logged and
-   * otherwise ignored. Experimental: it may change in any release.
+   * again fails instead, without a call. It's called at least once for
+   * a run that starts again, and may be called more than once for the
+   * same answers: a restart before the run gets back to the answered
+   * call, including one just before this is called, starts the run
+   * again and calls this again. Treat it as a wake-up, not a count of
+   * resumes. What it throws is logged and otherwise ignored.
+   * Experimental: it may change in any release.
    */
   onResumed?: (exec: WorkspaceRuntimeResumedExec) => void | Promise<void>;
   /**
