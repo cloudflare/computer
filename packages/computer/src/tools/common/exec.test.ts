@@ -595,4 +595,62 @@ describe("defineExec early termination", () => {
     expect(cancelled).toBe(true);
     expect(stream.locked).toBe(false);
   });
+
+  // A Workspace's handle is the run's event stream itself.
+  function streamWorkspace(stream: ReadableStream<ExecStreamEvent>): ExecWorkspaceLike {
+    return {
+      runtime: {
+        async exec() {
+          return Object.assign(stream, {
+            id: "run-1",
+            result: () => new Promise<never>(() => undefined),
+          });
+        },
+        backends: () => [{ id: "codemode", protocol: "module", callable: true, detachable: false }],
+      },
+    };
+  }
+
+  it("unlocks a stream handle when the caller stops reading", async () => {
+    let cancelled = false;
+    const stream = new ReadableStream<ExecStreamEvent>({
+      start(controller) {
+        controller.enqueue({ name: "stdout", value: "working\n" });
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const exec = defineExec({ workspace: streamWorkspace(stream) });
+    const snapshots = exec.execute({ command: "work()" });
+
+    expect((await snapshots.next()).value).toMatchObject({ stdout: "working\n", exitCode: null });
+    await snapshots.return(undefined);
+
+    expect(cancelled).toBe(true);
+    expect(stream.locked).toBe(false);
+  });
+
+  it("unlocks a stream handle once it has read the run to its end, or failed to", async () => {
+    const ended = new ReadableStream<ExecStreamEvent>({
+      start(controller) {
+        controller.enqueue({ name: "exit", code: 0 });
+        controller.close();
+      },
+    });
+    expect(
+      await last(defineExec({ workspace: streamWorkspace(ended) }).execute({ command: "x" })),
+    ).toMatchObject({ exitCode: 0 });
+    expect(ended.locked).toBe(false);
+
+    const failed = new ReadableStream<ExecStreamEvent>({
+      start(controller) {
+        controller.error(new Error("lost the run"));
+      },
+    });
+    expect(
+      await last(defineExec({ workspace: streamWorkspace(failed) }).execute({ command: "x" })),
+    ).toMatchObject({ error: expect.stringContaining("lost the run") });
+    expect(failed.locked).toBe(false);
+  });
 });

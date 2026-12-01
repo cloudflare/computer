@@ -721,12 +721,35 @@ function readEvents(source: AsyncIterable<ExecStreamEvent>): {
   const stream = source as Partial<ReadableStream<ExecStreamEvent>>;
   if (typeof stream.getReader === "function") {
     const reader = stream.getReader();
+    // Let go of the stream once the tool is done with it, as a `for await`
+    // would, so whoever holds it can read or cancel it again.
+    let unlocked = false;
+    const unlock = () => {
+      if (unlocked) return;
+      unlocked = true;
+      reader.releaseLock();
+    };
     return {
       next: async () => {
-        const read = await reader.read();
-        return read.done ? { done: true, value: undefined } : { done: false, value: read.value };
+        let read: ReadableStreamReadResult<ExecStreamEvent>;
+        try {
+          read = await reader.read();
+        } catch (error) {
+          unlock();
+          throw error;
+        }
+        if (!read.done) return { done: false, value: read.value };
+        unlock();
+        return { done: true, value: undefined };
       },
-      stop: () => reader.cancel(),
+      stop: async () => {
+        if (unlocked) return;
+        try {
+          await reader.cancel();
+        } finally {
+          unlock();
+        }
+      },
     };
   }
   const iterator = source[Symbol.asyncIterator]();
