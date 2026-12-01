@@ -194,7 +194,10 @@ if (!(await workspace.runtime.detachExec(exec.id))) {
 
 `detachExec()` returns `false`, and changes nothing, if the exec has already exited. It checks and marks the exec in one step, so every exec ends up either attached, with its result going to whoever reads it, or detached, with its exit going to `onDetachedExit`, never both and never neither. The [`exec` tool](./09_tool_interface.md#detaching) detaches this way when it's built with `detach`. `detachExec()` throws for an exec on a backend that can't detach, and `runtime.backends()` lists which backends can, as `detachable`.
 
-`attachExec()` undoes a detach, for whoever comes back to read an exec it left, such as an agent's tool call made again for a run that waited for an approval. It checks and clears the mark in one step too. It returns `true` when the exec's exit goes to whoever reads it, which is also what it returns for an exec that was never detached, and `false`, changing nothing, when the exec already exited detached: its exit goes to `onDetachedExit`, so don't act on its result as well. Call it before `getExec()`.
+`attachExec()` undoes a `detachExec()` call when you come back to read a run you left behind (for example, retrying a tool call after an approval arrives). Like `detachExec()`, it checks and clears the detached mark in one atomic step. Call it before `getExec()`:
+
+- Returns `true` if the run is still active or was never detached. Its exit now goes to your reader instead of `onDetachedExit`.
+- Returns `false` (without changing anything) if the run already exited while detached. Its exit goes to `onDetachedExit`, so do not handle its result twice.
 
 ```ts
 if (await workspace.runtime.attachExec(id)) {
