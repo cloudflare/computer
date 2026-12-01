@@ -139,6 +139,7 @@ export {
   writable,
   type CodemodeContextScopeEnd,
   type CodemodeMember,
+  type CodemodeMemberInfo,
   type CodemodeMemberKind,
   type CodemodeModule,
   type CodemodeModuleBuilder,

@@ -73,6 +73,20 @@ export interface WorkspaceModuleScope extends WorkspaceModuleExecution {
 const MEMBER = Symbol.for("@cloudflare/computer/codemode-member");
 
 /**
+ * What a promise or a readable stream is told when it's settled or opened: how many bytes code
+ * has already read from each of the object's `readable()` members, by member name. A member code
+ * hasn't read from is missing. It's 0s for an object code just got. For one rebuilt after a
+ * restart, in a replayed run, it counts what the journal gave code back, so a stream opened now
+ * should start after those bytes: a host whose source can resume from an offset, such as a
+ * command's output kept on disk, carries on exactly where code is. The counts come from the
+ * isolate, so they're only what code says: use them to pick an offset in data the run may read
+ * anyway, never to decide what it may read.
+ */
+export interface CodemodeMemberInfo {
+  readonly delivered: Readonly<Record<string, number>>;
+}
+
+/**
  * An object member that isn't a method: a value, a promise or a stream. Make one with `field()`,
  * `promised()`, `readable()` or `writable()`.
  */
@@ -80,12 +94,13 @@ export type CodemodeMember =
   | { readonly [MEMBER]: "field"; readonly value: unknown }
   | {
       readonly [MEMBER]: "promise";
-      readonly settle: (ctx: WorkspaceModuleCallContext) => unknown;
+      readonly settle: (ctx: WorkspaceModuleCallContext, info: CodemodeMemberInfo) => unknown;
     }
   | {
       readonly [MEMBER]: "readable";
       readonly open: (
         ctx: WorkspaceModuleCallContext,
+        info: CodemodeMemberInfo,
       ) => ReadableStream<Uint8Array> | Promise<ReadableStream<Uint8Array>>;
     }
   | {
@@ -114,7 +129,9 @@ export function field<T>(value: T): CodemodeMember {
  * of those calls is journaled, and a replay answers them again; a run resumed live after a
  * restart calls `settle` again, on the object rebuilt from its state.
  */
-export function promised(settle: (ctx: WorkspaceModuleCallContext) => unknown): CodemodeMember {
+export function promised(
+  settle: (ctx: WorkspaceModuleCallContext, info: CodemodeMemberInfo) => unknown,
+): CodemodeMember {
   if (typeof settle !== "function") throw new TypeError("promised() takes a function.");
   return Object.freeze({ [MEMBER]: "promise" as const, settle });
 }
@@ -124,11 +141,13 @@ export function promised(settle: (ctx: WorkspaceModuleCallContext) => unknown): 
  * code reads from it, once per object, and the stream's chunks travel as host calls made only as
  * code reads, so backpressure reaches the host stream. In a replayable run each chunk is
  * journaled, and counts against the backend's `maxStreamBytes` rather than its call and byte
- * budgets.
+ * budgets. `info` says how much of each of the object's streams code already has: see
+ * `CodemodeMemberInfo`.
  */
 export function readable(
   open: (
     ctx: WorkspaceModuleCallContext,
+    info: CodemodeMemberInfo,
   ) => ReadableStream<Uint8Array> | Promise<ReadableStream<Uint8Array>>,
 ): CodemodeMember {
   if (typeof open !== "function") throw new TypeError("readable() takes a function.");

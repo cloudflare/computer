@@ -5,6 +5,7 @@ import { utf8ByteLength, utf8Prefix } from "../text-truncation";
 import { assertRuntimeValue, type WorkspaceRuntimeCapability } from "./capability";
 import {
   type CodemodeMember,
+  type CodemodeMemberInfo,
   type CodemodeMemberKind,
   codemodeMember,
   codemodeMemberKind,
@@ -120,6 +121,20 @@ type MemberState =
       closing?: Promise<void>;
       failed?: unknown;
     };
+
+// What code said it has read from an object's streams, by member name. It comes from the
+// isolate, so only counts that are whole and not negative are kept, and only for names an object
+// can have.
+function memberInfo(value: unknown): CodemodeMemberInfo {
+  const delivered: Record<string, number> = Object.create(null) as Record<string, number>;
+  if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+    for (const [name, bytes] of Object.entries(value as Record<string, unknown>)) {
+      if (typeof bytes === "number" && Number.isSafeInteger(bytes) && bytes >= 0)
+        delivered[name] = bytes;
+    }
+  }
+  return Object.freeze({ delivered: Object.freeze(delivered) });
+}
 
 // What a member's promise or stream failed with, as an error to throw.
 function asError(error: unknown): Error {
@@ -929,22 +944,28 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
     const by = answerBy(context.deadline, this.#maxCallDurationMs);
     const open = () => this.#memberContext(specifier, runtime, context);
     const plain = (result: unknown) => new CodemodeResult(result, []);
+    // What code says it has already read from each of the object's streams; cancel's comes after
+    // its reason.
+    const info = memberInfo(op === "cancel" ? args[1] : args[0]);
     switch (op) {
       case "await":
         return this.#encodeObjects(
           specifier,
           runtime,
-          await this.#awaitMember(key, member, open, by, context.signal),
+          await this.#awaitMember(key, member, open, info, by, context.signal),
           refBase,
         );
       case "read":
-        return plain(await this.#readMember(key, member, open, by, context.signal));
+        return plain(await this.#readMember(key, member, open, info, by, context.signal));
       case "cancel": {
         // A stream code cancels before reading still has to reach the host: its source may be
         // holding something back until it's read or cancelled, as a process's pipe holds its exit.
         let state = this.#members.get(key);
         if (state === undefined) {
-          const stream = await (member as Extract<CodemodeMember, { open: unknown }>).open(open());
+          const stream = await (member as Extract<CodemodeMember, { open: unknown }>).open(
+            open(),
+            info,
+          );
           if (stream instanceof ReadableStream) {
             state = { kind: "readable", reader: stream.getReader(), done: false };
             this.#members.set(key, state);
@@ -967,6 +988,7 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
     key: string,
     member: CodemodeMember,
     open: () => WorkspaceModuleCallContext,
+    info: CodemodeMemberInfo,
     by: number,
     signal: AbortSignal,
   ): Promise<{ done: false } | { done: true; value: unknown }> {
@@ -974,7 +996,7 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
     if (state?.kind !== "promise") {
       const { settle } = member as Extract<CodemodeMember, { settle: unknown }>;
       const settled = Promise.resolve()
-        .then(() => settle(open()))
+        .then(() => settle(open(), info))
         .then(
           (value) => ({ value }),
           (error: unknown) => ({ error }),
@@ -997,12 +1019,16 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
     key: string,
     member: CodemodeMember,
     open: () => WorkspaceModuleCallContext,
+    info: CodemodeMemberInfo,
     by: number,
     signal: AbortSignal,
   ): Promise<{ chunk: Uint8Array } | { done: true } | { again: true }> {
     let state = this.#members.get(key);
     if (state?.kind !== "readable") {
-      const stream = await (member as Extract<CodemodeMember, { open: unknown }>).open(open());
+      const stream = await (member as Extract<CodemodeMember, { open: unknown }>).open(
+        open(),
+        info,
+      );
       if (!(stream instanceof ReadableStream)) {
         throw new Error("A readable() member must open a ReadableStream.");
       }
@@ -1053,7 +1079,12 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
   ): Promise<{ ok: true } | { again: true }> {
     let state = this.#members.get(key);
     if (state?.kind !== "writable") {
-      const stream = await (member as Extract<CodemodeMember, { open: unknown }>).open(open());
+      const writable = member as unknown as {
+        open: (
+          ctx: WorkspaceModuleCallContext,
+        ) => WritableStream<Uint8Array> | Promise<WritableStream<Uint8Array>>;
+      };
+      const stream = await writable.open(open());
       if (!(stream instanceof WritableStream)) {
         throw new Error("A writable() member must open a WritableStream.");
       }
