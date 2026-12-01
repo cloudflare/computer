@@ -2536,16 +2536,31 @@ describe("interrupts", () => {
   it("tells onResumed nothing when the answered run can't start again", async () => {
     await start("resume-refused", approval);
     const call = await waitingCall("resume-refused");
-    await SELF.fetch("https://example.test/refuse-loads?refuse=1");
+    await SELF.fetch("https://example.test/refuse-loads?refuse=load");
     try {
       await respond("resume-refused", call.callId, { ok: true });
       const settled = await result("resume-refused");
       expect(settled.status).toBe("failed");
       expect(settled.stderr).toContain("The loader refused the run.");
     } finally {
-      await SELF.fetch("https://example.test/refuse-loads?refuse=0");
+      await SELF.fetch("https://example.test/refuse-loads?refuse=");
     }
     expect(await resumes("resume-refused")).toEqual([]);
+  });
+
+  it("tells onResumed nothing when the answered run's isolate fails before it runs", async () => {
+    await start("resume-refused-evaluate", approval);
+    const call = await waitingCall("resume-refused-evaluate");
+    await SELF.fetch("https://example.test/refuse-loads?refuse=evaluate");
+    try {
+      await respond("resume-refused-evaluate", call.callId, { ok: true });
+      const settled = await result("resume-refused-evaluate");
+      expect(settled.status).toBe("failed");
+      expect(settled.stderr).toContain("The isolate refused the run.");
+    } finally {
+      await SELF.fetch("https://example.test/refuse-loads?refuse=");
+    }
+    expect(await resumes("resume-refused-evaluate")).toEqual([]);
   });
 
   it("tells onResumed when a restart cut short the release its answer arrived during", async () => {

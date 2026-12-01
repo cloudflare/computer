@@ -317,15 +317,23 @@ const REPLAY_BACKEND = "codemode-replay";
 // A backend whose runs may stream only 8 KiB.
 const SMALL_STREAMS_BACKEND = "codemode-small-streams";
 
-// Set while a test needs the Worker Loader to refuse to start a run's isolate.
-let refuseLoads = false;
+// Set while a test needs a run's isolate not to start: the Worker Loader
+// refuses it ("load"), or its entrypoint fails before the runner gets to
+// run anything ("evaluate").
+let refuseLoads: "load" | "evaluate" | undefined;
 
 function refusableLoader(
   loader: CodemodeBackendOptions["loader"],
 ): CodemodeBackendOptions["loader"] {
   return {
     load(code) {
-      if (refuseLoads) throw new Error("The loader refused the run.");
+      if (refuseLoads === "load") throw new Error("The loader refused the run.");
+      if (refuseLoads === "evaluate") {
+        const refused = {
+          evaluate: () => Promise.reject(new Error("The isolate refused the run.")),
+        };
+        return { getEntrypoint: () => refused } as unknown as ReturnType<typeof loader.load>;
+      }
       return loader.load(code);
     },
   };
@@ -674,7 +682,7 @@ export class HostDO extends DurableObject<Env> {
   }
 
   // Restart the object, as a deploy or crash would.
-  refuseLoads(refuse: boolean) {
+  refuseLoads(refuse: "load" | "evaluate" | undefined) {
     refuseLoads = refuse;
   }
 
@@ -963,7 +971,8 @@ export default class extends WorkerEntrypoint<Env> {
       }
 
       if (url.pathname === "/refuse-loads") {
-        await stub.refuseLoads(url.searchParams.get("refuse") === "1");
+        const refuse = url.searchParams.get("refuse");
+        await stub.refuseLoads(refuse === "load" || refuse === "evaluate" ? refuse : undefined);
         return new Response(null, { status: 204 });
       }
 

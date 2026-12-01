@@ -164,21 +164,20 @@ export interface CodemodeBackendOptions {
    */
   onWait?: (call: WorkspaceRuntimePendingCall) => void | Promise<void>;
   /**
-   * Called when a run that was waiting in `ctx.interrupt()` starts again,
-   * because its last waiting call was answered: through `respond()`,
-   * while it was being released, or before or after a restart. It's
-   * called once the run's isolate has started, before the run makes its
-   * next host call, so whatever serves those calls, such as a session
-   * that let go when the run paused, can come back for them. The run
-   * doesn't wait for it, so its next host call can arrive before a
-   * promise this returns settles: what serves that call has to wait for
-   * its own setup. A run that can't start again fails instead, without
-   * a call. It's called once
-   * each time the run starts again for its answers: a restart before
-   * the run gets back to the answered call starts it, and calls this,
-   * again, and a crash just before the call loses it. What it throws is
-   * logged and otherwise ignored. Experimental: it may change in any
-   * release.
+   * Called when a run that was waiting in `ctx.interrupt()` starts
+   * again, because its last waiting call was answered: through
+   * `respond()`, while it was being released, or before or after a
+   * restart. It's called once the run's isolate has started, before the
+   * run loads its code or makes its next host call, so whatever serves
+   * those calls, such as a session that let go when the run paused, can
+   * come back for them. The run doesn't wait for it, so its next host
+   * call can arrive before a promise this returns settles: what serves
+   * that call has to wait for its own setup. A run that can't start
+   * again fails instead, without a call. It's called once each time
+   * the run starts again for its answers: a restart before the run gets
+   * back to the answered call starts it, and calls this, again, and a
+   * crash just before the call loses it. What it throws is logged and
+   * otherwise ignored. Experimental: it may change in any release.
    */
   onResumed?: (exec: WorkspaceRuntimeResumedExec) => void | Promise<void>;
   /**
@@ -1427,10 +1426,12 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
       cpuMs: number;
       journal: ExecutionJournal | undefined;
     },
-    // Called once the run's isolate has started.
+    // Called once the run's isolate has started: when its runner hands
+    // over its output, which it does before it imports the run's code.
     onStarted?: () => void,
   ): Promise<void> {
     this.#markRunning(record.id, spec.timeoutMs);
+    let started = onStarted;
     try {
       const execution = record.execution ?? this.#execution(record.id, undefined);
       const bridge = new WorkspaceRuntimeBridge(spec.capability, {
@@ -1445,7 +1446,12 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
         maxTotalResponseBytes: this.#options.maxCapabilityResponseBytes,
         maxStreamBytes: this.#options.maxStreamBytes,
         maxResultBytes: this.#options.maxResultBytes,
-        onAttachOutput: (readable) => this.#pumpFrames(record, readable),
+        onAttachOutput: (readable) => {
+          const once = started;
+          started = undefined;
+          once?.();
+          return this.#pumpFrames(record, readable);
+        },
         execution,
         onWait: (call) => {
           this.#notifyWait(record, call);
@@ -1483,9 +1489,7 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
       record.control?.cancel();
       await record.control?.completion.catch(() => undefined);
       await this.#finalize(record, error instanceof Error ? error.message : String(error));
-      return;
     }
-    onStarted?.();
   }
 
   async getExec(input: { id: string; after?: number | "tail" }): Promise<ModuleExecutionEnvelope> {
