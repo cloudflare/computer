@@ -185,18 +185,13 @@ describe("defineExec id", () => {
     expect(attached).toEqual([]);
   });
 
-  it("leaves a run it attached to going when aborted, if the tool detaches", async () => {
+  // A runtime whose only run, call-1, is already going: starting it
+  // again attaches. `detachable` says whether its backend can detach.
+  function attachedRun(detachable: boolean) {
     const kills: string[] = [];
+    const detached: string[] = [];
     let finish = () => {};
     const done = new Promise<void>((resolve) => (finish = resolve));
-    const running = (id: string) => ({
-      id,
-      result: async () => {
-        await done;
-        return { exitCode: 0, stdout: "", stderr: "" };
-      },
-      kill: async () => void kills.push(id),
-    });
     const workspace: ExecWorkspaceLike = {
       runtime: {
         async exec() {
@@ -204,13 +199,39 @@ describe("defineExec id", () => {
             code: "EEXEC_BUSY",
           });
         },
-        getExec: async (id) => running(id),
+        getExec: async (id) => ({
+          id,
+          result: async () => {
+            await done;
+            return { exitCode: 0, stdout: "", stderr: "" };
+          },
+          kill: async () => {
+            kills.push(id);
+            finish();
+          },
+        }),
         pending: async () => [],
-        detachExec: async () => false,
-        backends: () => [{ id: "js", protocol: "module", callable: true, detachable: true }],
+        detachExec: async (id) => {
+          detached.push(id);
+          return true;
+        },
+        backends: () => [
+          { id: "js", protocol: "module", callable: true, detachable },
+          { id: "other", protocol: "module", callable: true, detachable: true },
+        ],
       },
     };
-    const exec = defineExec({ workspace, id: ({ toolCallId }) => toolCallId, detach: true });
+    return { workspace, kills, detached, finish };
+  }
+
+  it("detaches a run it attached to when aborted, and returns at once", async () => {
+    const { workspace, kills, detached, finish } = attachedRun(true);
+    const exec = defineExec({
+      workspace,
+      backends: { js: {} },
+      id: ({ toolCallId }) => toolCallId,
+      detach: true,
+    });
     const abort = new AbortController();
 
     const call = last(
@@ -218,11 +239,36 @@ describe("defineExec id", () => {
     );
     await new Promise((resolve) => setTimeout(resolve, 10));
     abort.abort();
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    const output = await call;
     finish();
+
+    expect(output).toMatchObject({ executionId: "call-1", status: "running" });
+    expect(detached).toEqual(["call-1"]);
+    expect(kills).toEqual([]);
+  });
+
+  it("kills a run it attached to when aborted, if its backend can't detach", async () => {
+    const { workspace, kills, detached } = attachedRun(false);
+    const exec = defineExec({
+      workspace,
+      backends: { js: {}, other: {} },
+      id: ({ toolCallId }) => toolCallId,
+      detach: true,
+    });
+    const abort = new AbortController();
+
+    const call = last(
+      exec.execute(
+        { command: "a", backend: "js" },
+        { toolCallId: "call-1", abortSignal: abort.signal },
+      ),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    abort.abort();
     await call;
 
-    expect(kills).toEqual([]);
+    expect(kills).toEqual(["call-1"]);
+    expect(detached).toEqual([]);
   });
 
   it("needs a runtime that can find a run by id", () => {

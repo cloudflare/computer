@@ -364,11 +364,14 @@ export function defineExec(options: ExecToolOptions): ExecDefinition {
     // way went through. If it did, the run's exit goes to the Workspace,
     // so the tool must reply as detached rather than with the result.
     settle(): Promise<DetachReason | undefined>;
+    // Detach now, if the run can. Whether it did.
+    now(): Promise<boolean>;
     stop(): void;
   } {
     const timers: Array<ReturnType<typeof setTimeout>> = [];
     let stopped = false;
     let inFlight: Promise<DetachReason | undefined> | undefined;
+    let request: ((reason: DetachReason) => Promise<void>) | undefined;
     const promise = new Promise<DetachReason>((resolve) => {
       const id = handle.id;
       if (!detachable.has(backend) || id === undefined) return;
@@ -388,6 +391,7 @@ export function defineExec(options: ExecToolOptions): ExecDefinition {
         if (detached !== undefined) resolve(detached);
         else stop();
       };
+      request = tryDetach;
       if (afterMs !== undefined) {
         timers.push(setTimeout(() => void tryDetach({ status: "running" }), afterMs));
       }
@@ -416,6 +420,10 @@ export function defineExec(options: ExecToolOptions): ExecDefinition {
         const reason = await inFlight;
         stop();
         return reason;
+      },
+      async now() {
+        await request?.({ status: "running" });
+        return (await inFlight) !== undefined;
       },
       stop,
     };
@@ -500,17 +508,16 @@ export function defineExec(options: ExecToolOptions): ExecDefinition {
       // not run on unobserved after the tool stops iterating. The run
       // then emits its terminal event and the stream closes normally.
       // A run that detached is meant to run on, so it's left alone,
-      // including one whose detach went through as the turn aborted. So
-      // is a run this call attached to when the tool detaches: the call
-      // that started it may have detached it already.
-      const keepRunning = attached && detach !== undefined;
+      // including one whose detach went through as the turn aborted. A
+      // run this call attached to may have been detached by the call
+      // that started it, so it's detached rather than killed, where it
+      // can be: the call returns at once and the run carries on.
+      const attachedDetachable = attached && detachable.has(selectedBackend);
       const onAbort = () =>
-        void detaching
-          .settle()
-          .then((detached) =>
-            detached === undefined && !keepRunning ? handle.kill?.() : undefined,
-          )
-          .catch(() => undefined);
+        void (async () => {
+          if (attachedDetachable && (await detaching.now())) return;
+          if ((await detaching.settle()) === undefined) await handle.kill?.();
+        })().catch(() => undefined);
       if (abortSignal?.aborted) onAbort();
       else abortSignal?.addEventListener("abort", onAbort, { once: true });
       try {
