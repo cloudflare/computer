@@ -694,8 +694,16 @@ export function defineExec(options: ExecToolOptions): ExecDefinition {
 // How often a run that may detach on a wait checks for one.
 const WAIT_POLL_MS = 250;
 
-// Let go of a run's events without reading them, if they're a stream.
+// Let go of a run's events without reading them. A handle with a
+// disposer, as a Workspace's, a client's and a stub's have, lets go of
+// its reader and whatever else it holds that way; a stream without one
+// is cancelled.
 async function stopReading(handle: ExecRuntimeHandle): Promise<void> {
+  const dispose = (handle as Partial<Disposable>)[Symbol.dispose];
+  if (typeof dispose === "function") {
+    dispose.call(handle);
+    return;
+  }
   const stream = handle as Partial<ReadableStream<ExecStreamEvent>>;
   if (typeof stream.cancel === "function" && stream.locked !== true) {
     await stream.cancel().catch(() => undefined);

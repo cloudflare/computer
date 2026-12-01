@@ -356,6 +356,32 @@ describe("defineExec detach", () => {
     expect(state.killed).toBe(0);
   });
 
+  it("lets go of a handle it won't read for a run that ended detached, as a stub's is", async () => {
+    let disposed = 0;
+    const workspace: ExecWorkspaceLike = {
+      runtime: {
+        // An RPC stub's handle has a disposer, and no stream to cancel.
+        async exec() {
+          return {
+            id: "run-1",
+            result: () => new Promise<never>(() => undefined),
+            [Symbol.dispose]: () => {
+              disposed += 1;
+            },
+          };
+        },
+        pending: async () => [],
+        detachExec: async () => false,
+        attachExec: async () => false,
+        backends: () => [{ id: "codemode", protocol: "module", callable: true, detachable: true }],
+      },
+    };
+    const exec = defineExec({ workspace, detach: true });
+
+    expect(await last(exec.execute({ command: "refund()" }))).toMatchObject({ status: "ended" });
+    expect(disposed).toBe(1);
+  });
+
   it("only counts waits that belong to its own run", async () => {
     const { workspace, state } = runningWorkspace();
     state.waiting = [{ id: "someone-else", callId: "someone-else:1", payload: null }];
