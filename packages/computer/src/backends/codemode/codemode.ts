@@ -1835,19 +1835,20 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
       },
     };
     if (subscriber.index === -1) subscriber.index = record.events.length;
+    // Refused here rather than as a stream that fails on its first read,
+    // so a caller with a handle knows it can read the run. The exec tool
+    // takes a detached run back before it reads it, and a run taken back
+    // for a read that fails would end with nobody told.
+    const activeStreams = this.#activeStreams.get(record.id) ?? 0;
+    if (activeStreams >= this.#options.maxExecutionSubscribers) {
+      throw runtimeError(
+        "EEXEC_BUSY",
+        `execution ${record.id} has too many active event subscribers`,
+      );
+    }
     return new ReadableStream<WorkspaceRuntimeEvent>({
       start: (controller) => {
         subscriber.controller = controller;
-        const activeStreams = this.#activeStreams.get(record.id) ?? 0;
-        if (activeStreams >= this.#options.maxExecutionSubscribers) {
-          controller.error(
-            runtimeError(
-              "EEXEC_BUSY",
-              `execution ${record.id} has too many active event subscribers`,
-            ),
-          );
-          return;
-        }
         this.#activeStreams.set(record.id, activeStreams + 1);
         if (record.status === "running") record.subscribers.add(subscriber);
       },

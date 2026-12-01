@@ -9,6 +9,7 @@ import type {
   WorkspaceRuntimeExecExit,
   WorkspaceRuntimeLoader,
 } from "../../runtime/types";
+import { defineExec, type ExecWorkspaceLike } from "../../tools/common/exec";
 import { Workspace } from "../../workspace";
 import { runtimeCode, CodemodeBackend } from "./codemode";
 import { ExecutionJournal, fingerprint, loadResume, type ResumeStart, saveResume } from "./journal";
@@ -262,7 +263,11 @@ describe("CodemodeBackend", () => {
       return { load, release: () => release() };
     }
 
-    async function detachedWorkspace(value: unknown, detachable = true) {
+    async function detachedWorkspace(
+      value: unknown,
+      detachable = true,
+      maxExecutionSubscribers = 8,
+    ) {
       const storage = new SQLiteTestStorage();
       const exits: WorkspaceRuntimeExecExit[] = [];
       const { load, release } = gatedLoader(value);
@@ -271,6 +276,7 @@ describe("CodemodeBackend", () => {
         backends: [
           new CodemodeBackend({
             loader: { load },
+            maxExecutionSubscribers,
             ...(detachable ? { onDetachedExit: (exec) => void exits.push(exec) } : {}),
           }),
         ],
@@ -402,6 +408,36 @@ describe("CodemodeBackend", () => {
         await new Promise((resolve) => setTimeout(resolve, 5));
         expect(exits).toHaveLength(attached ? 0 : 1);
       }
+    });
+
+    it("leaves a detached exec's exit to onDetachedExit when the exec tool can't read it again", async () => {
+      const { workspace, exits, release } = await detachedWorkspace({ answer: 7 }, true, 1);
+      const { runtime } = workspace;
+      // The first reader, left open by whoever started the run, takes the only slot.
+      const handle = await runtime.exec("export default null");
+      expect(await runtime.detachExec(handle.id)).toBe(true);
+      // A host that makes the same call again reads the run it detached.
+      const reattaching: ExecWorkspaceLike = {
+        runtime: {
+          exec: (_command, options) =>
+            runtime.getExec(handle.id, { encoding: "utf8", backend: options.backend }),
+          pending: () => runtime.pending(),
+          detachExec: (id, options) => runtime.detachExec(id, options),
+          attachExec: (id, options) => runtime.attachExec(id, options),
+          backends: () => runtime.backends(),
+        },
+      };
+      const tool = defineExec({ workspace: reattaching, detach: { reattach: "same-call" } });
+      let reply: unknown;
+      for await (const output of tool.execute({ command: "export default null" })) reply = output;
+      expect(reply).toMatchObject({
+        error: expect.stringContaining("too many active event subscribers"),
+      });
+
+      release();
+      await vi.waitFor(() =>
+        expect(exits).toMatchObject([{ id: handle.id, result: { answer: 7 } }]),
+      );
     });
 
     it("takes back an exec nothing detached without changing anything", async () => {
@@ -1199,8 +1235,10 @@ describe("CodemodeBackend", () => {
     });
     await handle.exec({ id: "subscribers", source: "export default 1" });
     await handle.getExec({ id: "subscribers", after: "tail" });
-    const rejected = await handle.getExec({ id: "subscribers", after: "tail" });
-    await expect(rejected.events.getReader().read()).rejects.toMatchObject({ code: "EEXEC_BUSY" });
+    // Refused before it hands out a handle, so nobody takes a run back for a read that can't work.
+    await expect(handle.getExec({ id: "subscribers", after: "tail" })).rejects.toMatchObject({
+      code: "EEXEC_BUSY",
+    });
     await handle.close();
   });
 
