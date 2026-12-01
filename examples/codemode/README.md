@@ -99,6 +99,10 @@ GET  /c/<name>/file/workspace/<path>   octet-stream of /workspace/<path>
 POST /c/<name>/exec                    { source, input?, cwd?, env?, stdin? }
                                        cwd defaults to /workspace
                                        → JSON { status, exitCode, stdout, stderr, value }
+GET  /c/<name>/pending                 JSON list of calls waiting for an answer
+POST /c/<name>/respond                 { id, callId, answer } answers one
+POST /c/<name>/tool                    { callId, source } runs source as the exec tool
+                                       → the tool's last reply
 ```
 
 ## Run it locally
@@ -141,6 +145,40 @@ environment is never exposed), and `stdin` is readable through
 `process.stdin`. `console.log` / `console.error` and
 `process.stdout` / `process.stderr` writes come back as the result's
 `stdout` and `stderr`.
+
+## Waiting for an answer
+
+The backend gives code a `codemode:approval` module whose `ask(question)` waits in `ctx.interrupt()` until someone answers. Start a run that asks, in one terminal. Its request stays open until the run ends:
+
+```sh
+curl -X POST http://127.0.0.1:8787/c/demo/exec \
+  -H 'content-type: application/json' \
+  -d '{"source":"import { ask } from \"codemode:approval\";\nexport default async () => `answered: ${await ask(\"ship it?\")}`;"}'
+```
+
+While it waits, its isolate is released. In another terminal, find the waiting call and answer it:
+
+```sh
+curl http://127.0.0.1:8787/c/demo/pending
+
+curl -X POST http://127.0.0.1:8787/c/demo/respond \
+  -H 'content-type: application/json' \
+  -d '{"id":"<id>","callId":"<callId>","answer":"yes"}'
+```
+
+The run starts again from the top, `ask()` returns `"yes"` this time, and the first request's result has `"value": "answered: yes"`. See [Waiting for an answer](../../docs/17_isolate_javascript.md#waiting-for-an-answer).
+
+## Making the same tool call again
+
+An agent's host can't always keep a request open while a person decides. `/c/<name>/tool` runs the source as the `exec` tool does for an agent, with `detach: { reattach: "same-call" }`, as a host that keeps the agent's tool call open and makes it again would. A run that waits comes back at once:
+
+```sh
+curl -X POST http://127.0.0.1:8787/c/demo/tool \
+  -H 'content-type: application/json' \
+  -d '{"callId":"call-1","source":"import { ask } from \"codemode:approval\";\nexport default async () => {\n  const answer = await ask(\"ship it?\");\n  await new Promise((resolve) => setTimeout(resolve, 5000));\n  return `answered: ${answer}`;\n};"}'
+```
+
+The reply has `"status": "waiting"`, the call in `waiting`, and a `note` that says to make the call again. Answer it through `/c/demo/respond` as above, with `call-1` as the `id`, then make the same call again within five seconds, while the run is still going. The tool finds the run by its `callId`, takes it back with `attachExec()`, and replies with its `result`. A run that ends while no call is following it goes to the backend's `onDetachedExit` instead, and the call made again gets `"status": "ended"`. See [Detaching](../../docs/09_tool_interface.md#detaching).
 
 ## Layout
 
