@@ -473,6 +473,40 @@ describe("WorkspaceRuntimeBridge codemode modules", () => {
     expect(replayed).toMatchObject({ error: { class: "ToolError", props: { code: "failed" } } });
   });
 
+  it("carries only a declared class's declared props, from any host module", async () => {
+    const decorate = (error: Error) =>
+      Object.assign(error, { request: { headers: { authorization: "Bearer secret" } } });
+    const definition = codemodeModuleDefinition(
+      createCodemodeModule().module({
+        fail: async () => {
+          throw decorate(new ToolError("refused", { code: "denied" }));
+        },
+      }),
+    );
+    if (definition === undefined) throw new Error("not a codemode module");
+    const bridge = new WorkspaceRuntimeBridge(
+      { access: "read-write" } as WorkspaceRuntimeCapability,
+      {
+        codemodeModules: new Map([["codemode:agent", { definition, connection: new Map() }]]),
+        hostModules: new Map([
+          [
+            "codemode:plain",
+            {
+              fail: async () => {
+                throw decorate(new ToolError("refused", { code: "denied" }));
+              },
+            },
+          ],
+        ]),
+      },
+    );
+    const refused = {
+      error: { message: "refused", code: "denied", class: "ToolError", props: { code: "denied" } },
+    };
+    expect(await bridge.call("host/codemode:agent.fail", [])).toEqual(refused);
+    expect(await bridge.call("host/codemode:plain.fail", [])).toEqual(refused);
+  });
+
   it("carries an undeclared error as before, own name and all", async () => {
     const { bridge } = setup();
     expect(await bridge.call("host/codemode:jobs.failNamed", [])).toEqual({

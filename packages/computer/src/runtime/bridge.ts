@@ -2105,7 +2105,7 @@ const ERROR_OVERHEAD_BYTES = 64;
 // is long, and the message is cut to what is left.
 function boundedError(error: unknown, maxPayloadBytes: number, rich = false) {
   const value = error as { code?: unknown; path?: unknown };
-  // An error of a declared class is rich from any host module.
+  // An error of a declared class is carried as one from any host module.
   const declared = codemodeErrorClassOf(error);
   const message = error instanceof Error ? error.message : String(error);
   let room = Math.max(0, maxPayloadBytes - ERROR_OVERHEAD_BYTES);
@@ -2117,20 +2117,24 @@ function boundedError(error: unknown, maxPayloadBytes: number, rich = false) {
     class?: string;
     props?: Record<string, unknown>;
   } = {};
-  // A codemode error keeps its declared class or a standard error name,
-  // and the own properties the journal can keep, if they fit beside the
-  // message.
+  // An error of a declared class keeps the class and its declared props.
+  // Any other codemode error keeps a standard error name and its own
+  // properties. Either keeps only what the journal can keep, and only if
+  // it fits beside the message.
   if ((rich || declared !== undefined) && error instanceof Error) {
     if (declared !== undefined) {
-      details.class = declared;
-      room -= utf8ByteLength(declared);
+      details.class = declared.name;
+      room -= utf8ByteLength(declared.name);
     } else if (ERROR_NAMES.has(error.name)) {
       details.name = error.name;
       room -= utf8ByteLength(error.name);
     }
+    const keys =
+      declared === undefined
+        ? Object.keys(error).filter((key) => key !== "message" && key !== "stack")
+        : declared.props.filter((key) => Object.hasOwn(error, key));
     const props: Record<string, unknown> = {};
-    for (const key of Object.keys(error)) {
-      if (key === "message" || key === "stack") continue;
+    for (const key of keys) {
       const prop = (error as unknown as Record<string, unknown>)[key];
       if (typeof prop !== "function" && isSerializable(prop)) props[key] = prop;
     }

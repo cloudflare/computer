@@ -43,8 +43,8 @@ describe("codemodeError", () => {
   it("tells an error of a declared class, or a subclass, by its class's name", () => {
     const ToolError = codemodeError("ToolError");
     class LaterError extends ToolError {}
-    expect(codemodeErrorClassOf(new ToolError("x"))).toBe("ToolError");
-    expect(codemodeErrorClassOf(new LaterError("x"))).toBe("ToolError");
+    expect(codemodeErrorClassOf(new ToolError("x"))?.name).toBe("ToolError");
+    expect(codemodeErrorClassOf(new LaterError("x"))?.name).toBe("ToolError");
     expect(codemodeErrorClassOf(Object.assign(new Error("x"), { name: "ToolError" }))).toBe(
       undefined,
     );

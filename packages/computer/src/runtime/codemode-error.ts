@@ -49,7 +49,8 @@ export interface CodemodeErrorClass<Props extends string = string> {
 export interface CodemodeErrorOptions<Props extends string> {
   /**
    * The properties the error carries to code, such as `code`. The
-   * constructor sets each one it's given as an own property.
+   * constructor sets each one it's given as an own property, and only
+   * these cross to code: any other property stays on the host.
    */
   readonly props?: readonly Props[];
 }
@@ -58,7 +59,7 @@ export interface CodemodeErrorOptions<Props extends string> {
  * Declare an error class that code can import and test with `instanceof`.
  * A codemode module exports it, as `module({ ..., ToolError })`, and code
  * imports it from that module. An error of this class thrown by any host
- * module arrives in code as the same class, with its own properties, live
+ * module arrives in code as the same class, with its declared props, live
  * and on replay. Export one class from as many modules as you like: code
  * gets one class, whichever module it imports it from. Experimental: it
  * may change in any release.
@@ -121,10 +122,10 @@ export function codemodeError<const Props extends string = never>(
     writable: true,
     configurable: true,
   });
-  // The class carries its declaration, and its errors (through their
-  // prototype) carry its name.
+  // The class carries its declaration, and so do its errors, through
+  // their prototype.
   Object.defineProperty(CodemodeError, ERROR_CLASS, { value: declaration });
-  Object.defineProperty(CodemodeError.prototype, ERROR_CLASS, { value: name });
+  Object.defineProperty(CodemodeError.prototype, ERROR_CLASS, { value: declaration });
   return CodemodeError as unknown as CodemodeErrorClass<Props>;
 }
 
@@ -144,11 +145,13 @@ export function isErrorClass(value: unknown): boolean {
   return value === Error || prototype instanceof Error;
 }
 
-/** The name of the declared class an error is of, or undefined. */
-export function codemodeErrorClassOf(error: unknown): string | undefined {
+/** The declaration of the class an error is of, or undefined for an undeclared error. */
+export function codemodeErrorClassOf(error: unknown): CodemodeErrorDeclaration | undefined {
   if (typeof error !== "object" || error === null) return undefined;
-  const name = (error as { [ERROR_CLASS]?: unknown })[ERROR_CLASS];
-  return typeof name === "string" ? name : undefined;
+  const declaration = (error as { [ERROR_CLASS]?: unknown })[ERROR_CLASS];
+  return typeof declaration === "object" && declaration !== null
+    ? (declaration as CodemodeErrorDeclaration)
+    : undefined;
 }
 
 /**
