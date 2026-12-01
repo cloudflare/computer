@@ -7,7 +7,7 @@ import type {
   WorkspaceExecutionMetadata,
   WorkspaceRuntimePendingCall,
   WorkspaceRuntimeExecExit,
-  WorkspaceRuntimeReleasedExec,
+  WorkspaceRuntimePausedExec,
   WorkspaceRuntimeValue,
   WorkspaceStub,
 } from "../src/index";
@@ -78,10 +78,10 @@ function fakeContainerBackend(): WorkspaceBackend {
 const durableCalls = new Map<string, number>();
 // Each call onWait was told about.
 const waits: WorkspaceRuntimePendingCall[] = [];
-// Each run onReleased was told about, with the session events and host calls the run had
+// Each run onPaused was told about, with the session events and host calls the run had
 // made by then.
-const releases: Array<{
-  exec: WorkspaceRuntimeReleasedExec;
+const pauses: Array<{
+  exec: WorkspaceRuntimePausedExec;
   events: string[];
   calls: Record<string, number>;
 }> = [];
@@ -375,8 +375,8 @@ function codemodeBackend(
     maxStdioBytes: overrides.maxStdioBytes ?? 64,
     maxCapabilityBytes: 1024,
     onWait: (call) => void waits.push(call),
-    onReleased: (exec) =>
-      void releases.push({
+    onPaused: (exec) =>
+      void pauses.push({
         exec,
         events: sessionEvents.filter((item) => item.id === exec.id).map((item) => item.event),
         calls: Object.fromEntries(durableCalls),
@@ -654,8 +654,8 @@ export class HostDO extends DurableObject<Env> {
     return waits;
   }
 
-  releases(id: string) {
-    return releases.filter((release) => release.exec.id === id);
+  pauses(id: string) {
+    return pauses.filter((pause) => pause.exec.id === id);
   }
 
   // Runs source through the exec tool with `detach`, as an agent would,
@@ -1006,8 +1006,8 @@ export default class extends WorkerEntrypoint<Env> {
         });
       }
 
-      if (url.pathname === "/interrupt-releases") {
-        return Response.json(await stub.releases(url.searchParams.get("id") ?? ""));
+      if (url.pathname === "/interrupt-pauses") {
+        return Response.json(await stub.pauses(url.searchParams.get("id") ?? ""));
       }
 
       if (url.pathname === "/interrupt-waits") {
