@@ -317,6 +317,20 @@ const REPLAY_BACKEND = "codemode-replay";
 // A backend whose runs may stream only 8 KiB.
 const SMALL_STREAMS_BACKEND = "codemode-small-streams";
 
+// Set while a test needs the Worker Loader to refuse to start a run's isolate.
+let refuseLoads = false;
+
+function refusableLoader(
+  loader: CodemodeBackendOptions["loader"],
+): CodemodeBackendOptions["loader"] {
+  return {
+    load(code) {
+      if (refuseLoads) throw new Error("The loader refused the run.");
+      return loader.load(code);
+    },
+  };
+}
+
 function codemodeBackend(
   env: Env,
   overrides: Partial<
@@ -333,8 +347,8 @@ function codemodeBackend(
   > = {},
 ) {
   return new CodemodeBackend({
-    loader: env.LOADER,
     ...overrides,
+    loader: refusableLoader(overrides.loader ?? env.LOADER),
     maxStdioBytes: overrides.maxStdioBytes ?? 64,
     maxCapabilityBytes: 1024,
     onWait: (call) => void waits.push(call),
@@ -660,6 +674,10 @@ export class HostDO extends DurableObject<Env> {
   }
 
   // Restart the object, as a deploy or crash would.
+  refuseLoads(refuse: boolean) {
+    refuseLoads = refuse;
+  }
+
   restart(open?: string) {
     gateOpen = true;
     if (open !== undefined) opened.add(open);
@@ -942,6 +960,11 @@ export default class extends WorkerEntrypoint<Env> {
             },
           ),
         });
+      }
+
+      if (url.pathname === "/refuse-loads") {
+        await stub.refuseLoads(url.searchParams.get("refuse") === "1");
+        return new Response(null, { status: 204 });
       }
 
       if (url.pathname === "/durable-restart") {

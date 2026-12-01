@@ -37,6 +37,7 @@ import { WORKSPACE_ROOT } from "../../workspace-root";
 import { decodeRuntimeFrames, type RuntimeFrame } from "./frames";
 import {
   answerCall,
+  hasAnsweredCall,
   clearResume,
   createResumeTables,
   RESUME_TABLES,
@@ -165,11 +166,14 @@ export interface CodemodeBackendOptions {
   /**
    * Called when a run that was waiting in `ctx.interrupt()` starts again,
    * because its last waiting call was answered: through `respond()`,
-   * while it was being released, or after a restart. It's called as the
-   * run's isolate starts, before the run makes its next host call, so
-   * whatever serves those calls, such as a session that let go when the
-   * run paused, can come back for them. It's called at most once per
-   * resume, and a crash in between loses the call. What it throws is
+   * while it was being released, or before or after a restart. It's
+   * called once the run's isolate has started, before the run makes its
+   * next host call, so whatever serves those calls, such as a session
+   * that let go when the run paused, can come back for them. A run that
+   * can't start again fails instead, without a call. It's called once
+   * each time the run starts again for its answers: a restart before
+   * the run gets back to the answered call starts it, and calls this,
+   * again, and a crash just before the call loses it. What it throws is
    * logged and otherwise ignored. Experimental: it may change in any
    * release.
    */
@@ -785,7 +789,12 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
       );
       return;
     }
-    this.#queueRelaunch(record, { ...saved, attempt }, true);
+    // Its last answer may have come before the restart, while it was
+    // being released. It starts again for that answer, so it's resumed,
+    // but still counts as an attempt, so a run that keeps failing before
+    // it gets back to the answered call isn't started forever.
+    const answered = hasAnsweredCall(this.#host.db, this.#backendId, id);
+    this.#queueRelaunch(record, { ...saved, attempt }, true, answered);
   }
 
   #loadResume(record: ExecutionRecord) {
@@ -817,11 +826,13 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
   }
 
   // Queue a run to start again, on the runtime code it started on.
-  // Resuming after an answer isn't an attempt.
+  // Resuming after an answer isn't an attempt. A run that starts again
+  // for its answers is `resumed`, and `onResumed` hears about it.
   #queueRelaunch(
     record: ExecutionRecord,
     saved: NonNullable<ReturnType<typeof loadResume>>,
     counts: boolean,
+    resumed: boolean,
   ) {
     const { start } = saved;
     if (start.version !== JOURNAL_VERSION || start.fingerprint !== this.#fingerprint()) {
@@ -834,7 +845,7 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
     this.#recoveryQueue.push(() => {
       if (record.status !== "running" || record.finalization) return;
       this.#recovering.add(record.id);
-      this.#relaunch(record, saved, counts);
+      this.#relaunch(record, saved, counts, resumed);
     });
   }
 
@@ -993,7 +1004,7 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
     if (record.status !== "running" || record.waiting !== "released") return;
     const saved = this.#loadResume(record);
     if (saved === undefined || saved.waitingSince !== null) return;
-    this.#queueRelaunch(record, saved, false);
+    this.#queueRelaunch(record, saved, false, true);
     this.#drainRecoveries();
   }
 
@@ -1075,6 +1086,7 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
     record: ExecutionRecord,
     { policy, attempt, start, waitedMs }: NonNullable<ReturnType<typeof loadResume>>,
     counts: boolean,
+    resumed: boolean,
   ) {
     const id = record.id;
     const fail = (message: string) => this.#failInterrupted(record, message);
@@ -1115,23 +1127,28 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
           ),
         });
       }
-      void this.#launch(record, {
-        capability: this.#capability(),
-        modules: start.modules,
-        entryName: start.entryName,
-        input: start.input,
-        context: {
-          env: start.env,
-          cwd: start.cwd,
-          stdin: fromBase64(start.stdin),
-          ...(durable === undefined ? {} : { durable }),
+      // Told only once its isolate has started: a run that can't start
+      // again fails instead.
+      const onStarted = resumed ? () => this.#notifyResumed(record) : undefined;
+      void this.#launch(
+        record,
+        {
+          capability: this.#capability(),
+          modules: start.modules,
+          entryName: start.entryName,
+          input: start.input,
+          context: {
+            env: start.env,
+            cwd: start.cwd,
+            stdin: fromBase64(start.stdin),
+            ...(durable === undefined ? {} : { durable }),
+          },
+          timeoutMs: remainingMs,
+          cpuMs: start.cpuMs,
+          journal,
         },
-        timeoutMs: remainingMs,
-        cpuMs: start.cpuMs,
-        journal,
-      });
-      // Only an answer starts a run again without counting an attempt.
-      if (!counts) this.#notifyResumed(record);
+        onStarted,
+      );
     } catch (error) {
       fail(error instanceof Error ? error.message : String(error));
     }
@@ -1407,6 +1424,8 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
       cpuMs: number;
       journal: ExecutionJournal | undefined;
     },
+    // Called once the run's isolate has started.
+    onStarted?: () => void,
   ): Promise<void> {
     this.#markRunning(record.id, spec.timeoutMs);
     try {
@@ -1461,7 +1480,9 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
       record.control?.cancel();
       await record.control?.completion.catch(() => undefined);
       await this.#finalize(record, error instanceof Error ? error.message : String(error));
+      return;
     }
+    onStarted?.();
   }
 
   async getExec(input: { id: string; after?: number | "tail" }): Promise<ModuleExecutionEnvelope> {

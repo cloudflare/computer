@@ -2533,6 +2533,34 @@ describe("interrupts", () => {
     expect(await resumes("resume-restart")).toHaveLength(1);
   });
 
+  it("tells onResumed nothing when the answered run can't start again", async () => {
+    await start("resume-refused", approval);
+    const call = await waitingCall("resume-refused");
+    await SELF.fetch("https://example.test/refuse-loads?refuse=1");
+    try {
+      await respond("resume-refused", call.callId, { ok: true });
+      const settled = await result("resume-refused");
+      expect(settled.status).toBe("failed");
+      expect(settled.stderr).toContain("The loader refused the run.");
+    } finally {
+      await SELF.fetch("https://example.test/refuse-loads?refuse=0");
+    }
+    expect(await resumes("resume-refused")).toEqual([]);
+  });
+
+  it("tells onResumed when a restart cut short the release its answer arrived during", async () => {
+    await start("resume-restart-releasing", session, { metadata: { holdClose: "1" } });
+    const call = await waitingCall("resume-restart-releasing");
+    // Its scope's close is held, so it's still being released when the answer comes.
+    await vi.waitFor(async () =>
+      expect(await sessionEvents("resume-restart-releasing")).toContain("close paused 1"),
+    );
+    await respond("resume-restart-releasing", call.callId, { ok: true });
+    await SELF.fetch("https://example.test/durable-restart", { method: "POST" });
+    expect(await result("resume-restart-releasing")).toMatchObject({ status: "completed" });
+    expect(await resumes("resume-restart-releasing")).toHaveLength(1);
+  });
+
   it("tells onResumed nothing about a run killed while it waits", async () => {
     await start("resume-kill", approval);
     await waitingCall("resume-kill");
