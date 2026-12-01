@@ -169,8 +169,11 @@ export interface CodemodeBackendOptions {
    * while it was being released, or before or after a restart. It's
    * called once the run's isolate has started, before the run makes its
    * next host call, so whatever serves those calls, such as a session
-   * that let go when the run paused, can come back for them. A run that
-   * can't start again fails instead, without a call. It's called once
+   * that let go when the run paused, can come back for them. The run
+   * doesn't wait for it, so its next host call can arrive before a
+   * promise this returns settles: what serves that call has to wait for
+   * its own setup. A run that can't start again fails instead, without
+   * a call. It's called once
    * each time the run starts again for its answers: a restart before
    * the run gets back to the answered call starts it, and calls this,
    * again, and a crash just before the call loses it. What it throws is

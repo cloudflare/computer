@@ -223,7 +223,7 @@ To hear about a wait when it starts, for example to message whoever answers, giv
 
 Once none of its calls are waiting, the run replays to the call and the function runs again with the same `callId`. This time `interrupt()` returns the answer straight away, and the function carries on. Anything it does before `interrupt()` runs twice, so keep that part safe to repeat. A waiting run survives a deploy like any interrupted run, and `killExec()` ends one.
 
-To hear when a run starts again, for example to bring back whatever serves its host calls, give the backend an `onResumed` function. It gets the run's `id`, `backend` and `metadata` once the last of its waiting calls is answered, whichever way the answer came, and before the run makes its next host call.
+To hear when a run starts again, for example to bring back whatever serves its host calls, give the backend an `onResumed` function. It gets the run's `id`, `backend` and `metadata` once the last of its waiting calls is answered, whichever way the answer came, and the run's isolate has started again, before the run makes its next host call. The run doesn't wait for it, so that call can arrive before a promise `onResumed` returns settles: whatever serves it has to wait for its own setup, for example in a scoped context's start.
 
 - A call can interrupt once. A second `interrupt()` in the same call throws.
 - Only a run with `onInterrupt: "replay"` can wait. Anywhere else, `interrupt()` throws, so a Workspace with modules that interrupt should make `"replay"` its backend's default.
