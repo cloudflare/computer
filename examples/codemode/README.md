@@ -180,7 +180,7 @@ curl -X POST http://127.0.0.1:8787/c/demo/tool \
 
 The reply has `"status": "waiting"`, the call in `waiting`, and a `note` that says to make the call again. Answer it through `/c/demo/respond` as above, with `call-1` as the `id`, then make the same call again within five seconds, while the run is still going. The tool finds the run by its `callId`, takes it back with `attachExec()`, and replies with its `result`. A run that ends while no call is following it goes to the backend's `onDetachedExit` instead, and the call made again gets `"status": "ended"`.
 
-A call ID stands for the source it first ran. The same ID with other source gets a 409, and a call made again after its run is no longer kept (the backend keeps the last 100) gets an `error` saying so, rather than running the code again. See [Detaching](../../docs/09_tool_interface.md#detaching).
+A call ID stands for the source it first ran. The same ID with other source gets a 409, and a call made again after its run is no longer kept (the backend keeps the last 100) gets an `error` saying so, rather than running the code again. A result too long to show is saved to a file, and the reply's `path` names it. See [Detaching](../../docs/09_tool_interface.md#detaching).
 
 ## Layout
 

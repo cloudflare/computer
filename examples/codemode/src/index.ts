@@ -253,13 +253,17 @@ async function handleTool(request: Request, env: Env, name: string): Promise<Res
         pending: () => runtime.pending(),
         detachExec: (id, options) => runtime.detachExec(id, options),
         attachExec: (id, options) => runtime.attachExec(id, options),
+        // A result too long to show is saved to a file the reply names.
+        saveResult: (name, content) => runtime.saveResult(name, content),
         backends: () => runtime.backends(),
       },
     },
     detach: { reattach: "same-call" },
   });
   let reply: ExecToolOutput | undefined;
-  for await (const snapshot of exec.execute({ command: source })) reply = snapshot;
+  for await (const snapshot of exec.execute({ command: source }, { toolCallId: callId })) {
+    reply = snapshot;
+  }
   return Response.json(reply ?? null);
 }
 
