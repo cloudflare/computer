@@ -1003,7 +1003,7 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
     if (onReleased === undefined) return;
     let waiting: WorkspaceRuntimePendingCall[];
     try {
-      waiting = this.#pendingCalls().filter((call) => call.id === record.id);
+      waiting = this.#pendingCalls(record.id);
     } catch (error) {
       console.error({ message: "onReleased failed", id: record.id, error: String(error) });
       return;
@@ -1035,8 +1035,9 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
     return this.#pendingCalls().map(({ backend: _, ...call }) => call);
   }
 
-  #pendingCalls(): WorkspaceRuntimePendingCall[] {
-    return waitingCalls(this.#host.db, this.#backendId).map((call) => {
+  // Every run's waiting calls, or one run's.
+  #pendingCalls(id?: string): WorkspaceRuntimePendingCall[] {
+    return waitingCalls(this.#host.db, this.#backendId, id).map((call) => {
       // A run waiting across a restart was marked released when the
       // backend connected, and one with no record has nothing running.
       const waiting = this.#records.get(call.id)?.waiting;

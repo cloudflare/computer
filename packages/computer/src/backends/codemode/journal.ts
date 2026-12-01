@@ -334,14 +334,16 @@ export function answerCall(
 }
 
 /** Every call of this backend's runs that's waiting for an answer. */
-export function waitingCalls(db: Database, backend: string): WaitingCall[] {
+export function waitingCalls(db: Database, backend: string, id?: string): WaitingCall[] {
+  // One run's calls, when it's given, without reading every other run's.
+  const run = id === undefined ? "" : "AND execution_id = ?";
   return db
     .all<{ execution_id: string; seq: number; interrupt_payload: string; waiting_since: number }>(
       `SELECT execution_id, seq, interrupt_payload, waiting_since
        FROM workspace_runtime_journal
-       WHERE backend = ? AND state = 'waiting'
+       WHERE backend = ? AND state = 'waiting' ${run}
        ORDER BY waiting_since, execution_id, seq`,
-      backend,
+      ...(id === undefined ? [backend] : [backend, id]),
     )
     .map((row) => ({
       id: row.execution_id,
