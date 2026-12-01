@@ -133,9 +133,18 @@ export type ExecMetadata =
  * `ctx.interrupt()`, such as for an approval, and has released its
  * isolate, after its other calls finished. `{ afterMs }` also
  * detaches a run that is still going after that many milliseconds.
+ *
+ * `{ reattach: "same-call" }` is for a host that doesn't give the
+ * detached reply to the model, but keeps the model's tool call open and
+ * makes the call again for the same run until it has the run's result,
+ * as a host whose tool calls can wait for a person does. The model's
+ * call then never comes back early, so the tool's description doesn't
+ * say it does, and the reply's `note` is for the host.
  * Experimental: it may change in any release.
  */
-export type ExecDetachOptions = true | { readonly afterMs?: number };
+export type ExecDetachOptions =
+  | true
+  | { readonly afterMs?: number; readonly reattach?: "same-call" };
 
 export interface ExecToolOptions {
   workspace: ExecWorkspaceLike;
@@ -167,7 +176,8 @@ export interface ExecToolOptions {
    * model turn doesn't kill a run once it has detached. The run's exit
    * goes to its backend's `onDetachedExit`, which tells the agent. Needs
    * a backend that can detach, such as a `CodemodeBackend` with
-   * `onDetachedExit`.
+   * `onDetachedExit`. With `reattach: "same-call"`, the host makes the
+   * same call again instead, and the model isn't told about detaching.
    */
   detach?: ExecDetachOptions;
   // Clock backing the running-snapshot coalescing floor. Defaults to
@@ -260,6 +270,13 @@ export function defineExec(options: ExecToolOptions): ExecDefinition {
   if (afterMs !== undefined && (!Number.isFinite(afterMs) || afterMs < 0)) {
     throw new Error("createExecTool: detach.afterMs must be a finite number of milliseconds");
   }
+  const reattach = typeof detach === "object" ? detach.reattach : undefined;
+  if (reattach !== undefined && reattach !== "same-call") {
+    throw new Error('createExecTool: detach.reattach must be "same-call"');
+  }
+  // The host comes back to the run in the same tool call, so the model
+  // never sees a detached reply.
+  const sameCall = reattach === "same-call";
   // Read the backends once, so selection and descriptions agree.
   const known = runtime.backends?.();
   const selected = selectBackends(options.backends, known);
@@ -297,7 +314,7 @@ export function defineExec(options: ExecToolOptions): ExecDefinition {
   }
   const description = [
     describeTool(backends, limits),
-    detach === undefined
+    detach === undefined || sameCall
       ? ""
       : detachHint(afterMs, detachable.size === backends.length ? undefined : [...detachable]),
   ]
@@ -469,7 +486,9 @@ export function defineExec(options: ExecToolOptions): ExecDefinition {
             status: "ended",
             stdout: "",
             stderr: "",
-            note: "The run already ended while nothing was waiting on it. Don't run it again: you'll get a message with its outcome.",
+            note: sameCall
+              ? "The run already ended while nothing was waiting on it, so its outcome went to the backend's onDetachedExit."
+              : "The run already ended while nothing was waiting on it. Don't run it again: you'll get a message with its outcome.",
           };
           return;
         }
@@ -538,8 +557,11 @@ export function defineExec(options: ExecToolOptions): ExecDefinition {
           stdout,
           stderr,
           ...(reason.status === "waiting" ? { waiting: reason.waiting } : {}),
-          note:
-            reason.status === "waiting"
+          note: sameCall
+            ? reason.status === "waiting"
+              ? "The run is still going. It is waiting for an answer to the calls in `waiting`, and carries on by itself once they are answered. Make this call again to follow it."
+              : "The run is still going. Make this call again to follow it."
+            : reason.status === "waiting"
               ? "The run is still going. It is waiting for an answer to the calls in `waiting`, and carries on by itself once they are answered. Don't run it again: you'll get a message with its outcome when it ends."
               : "The run is still going in the background. Don't run it again: you'll get a message with its outcome when it ends.",
         };

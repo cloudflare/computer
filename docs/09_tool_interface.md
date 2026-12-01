@@ -420,6 +420,8 @@ The tool doesn't deliver the outcome itself. The backend's `onDetachedExit` hear
 
 A host can also bring the tool back to a run it detached, by having the runtime's `exec` read that run again, with `getExec()`, when the same call is made again. With a runtime that has `attachExec()`, as those three do, the tool takes back every run it reads before reading it, so the exit of a run it comes back to goes to the tool and not to `onDetachedExit` as well. A run that ended while detached gets a reply with a `status` of `"ended"`, since its outcome went to `onDetachedExit`.
 
+A host that does this for every detached reply, keeping the model's tool call open until it has the run's result, as one whose tool calls can wait for a person does, passes `detach: { reattach: "same-call" }`. The tool then detaches as `detach: true` does, `afterMs` included, but the model's call never comes back early, so the tool's description says nothing about detaching, and the reply's `note` tells the host to make the call again rather than telling the model its outcome arrives later. The host hears how a run that ended while detached went from `onDetachedExit`, as before.
+
 Wire this tool carefully: it executes arbitrary shell commands inside the configured backend. Treat its output as untrusted text when including it in later model input. Pass `exec: { backends: {} }` or `readonly: true` when command execution is not part of the agent's job, and list backends explicitly when the Workspace has one the model should not use directly.
 
 ## `publish`

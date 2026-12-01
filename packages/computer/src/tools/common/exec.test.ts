@@ -477,6 +477,53 @@ describe("defineExec detach", () => {
     expect(exec.description).toContain('A run on "codemode" that waits for an answer');
   });
 
+  it("tells the model about detaching, unless the host makes the same call again", () => {
+    const { workspace } = runningWorkspace();
+    const told = defineExec({ workspace, detach: true });
+    const sameCall = defineExec({ workspace, detach: { reattach: "same-call" } });
+    const plain = defineExec({ workspace });
+
+    expect(told.description).toContain("comes back early with its `executionId`");
+    // The model's call never comes back early, so nothing says it does.
+    expect(sameCall.description).toBe(plain.description);
+    for (const promise of ["executionId", "comes back early", "later message", '"waiting"']) {
+      expect(sameCall.description).not.toContain(promise);
+    }
+  });
+
+  it("detaches as usual when the host makes the same call again, with a note for the host", async () => {
+    const { workspace, state } = runningWorkspace();
+    const exec = defineExec({ workspace, detach: { reattach: "same-call" } });
+    const output = last(exec.execute({ command: "refund()" }));
+    state.waiting = [{ id: "run-1", callId: "run-1:2", payload: null, released: true }];
+
+    const reply = await output;
+    expect(reply).toMatchObject({ executionId: "run-1", status: "waiting" });
+    expect(reply).toHaveProperty("note", expect.stringContaining("Make this call again"));
+    expect(reply).not.toHaveProperty("note", expect.stringContaining("message with its outcome"));
+    expect(state.detached).toEqual(["run-1"]);
+  });
+
+  it("replies that a run which ended detached sent its outcome to onDetachedExit, for a same-call host", async () => {
+    const { workspace, state } = runningWorkspace();
+    state.attachable = false;
+    const exec = defineExec({ workspace, detach: { reattach: "same-call" } });
+
+    const reply = await last(exec.execute({ command: "refund()" }));
+    expect(reply).toMatchObject({
+      status: "ended",
+      note: expect.stringContaining("onDetachedExit"),
+    });
+    expect(reply).not.toHaveProperty("note", expect.stringContaining("Don't run it again"));
+  });
+
+  it("refuses a reattach mode it doesn't know", () => {
+    const { workspace } = runningWorkspace();
+    expect(() =>
+      defineExec({ workspace, detach: { reattach: "elsewhere" as "same-call" } }),
+    ).toThrow(/reattach/);
+  });
+
   it("refuses to detach when no backend can", () => {
     const { workspace } = runningWorkspace([
       { id: "codemode", protocol: "module", callable: true, detachable: false },
