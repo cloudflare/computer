@@ -7,6 +7,12 @@
  *   GET  /s/:session/files/<path>   read a workspace file
  *   POST /s/:session/run            run a codemode module (body = source); returns the result
  *   POST /s/:session/run-read       the same, as a read-only agent: on a backend that only reads
+ *   POST /s/:session/start?id=<id>  start a durable run (body = source) whose commands reattach,
+ *                                   and return at once
+ *   GET  /s/:session/result?id=<id> wait for that run's result
+ *   POST /s/:session/reset-sandbox  reset the container's Durable Object, as a deploy of its Worker
+ *                                   does to a busy one
+ *   POST /s/:session/reset-workspace  reset the workspace's, which runs the code
  *   DELETE /s/:session              destroy the session's container
  */
 import { DurableObject } from "cloudflare:workers";
@@ -33,11 +39,21 @@ export class Sandbox extends DurableObject<Env> {
   destroy() {
     return this.#executor.destroy();
   }
+
+  /** What a code update does to a busy object: its calls and streams break at once. */
+  reset() {
+    this.ctx.abort("Durable Object reset because its code was updated.");
+  }
 }
 
 const RUN_TIMEOUT_MS = 120_000;
 
 const BACKENDS = { "read-write": "codemode", read: "codemode-read" } as const;
+/**
+ * Runs that survive a restart of this object (`onInterrupt: "replay"`), whose commands survive a
+ * reset of either Durable Object (`reattach`).
+ */
+const DURABLE = "codemode-durable";
 
 export class WorkspaceObject extends DurableObject<Env> {
   readonly #workspace: Workspace;
@@ -47,28 +63,78 @@ export class WorkspaceObject extends DurableObject<Env> {
     this.#workspace = new Workspace({
       storage: ctx.storage,
       sessionId: ctx.id.toString(),
-      backends: (["read-write", "read"] as const).map(
-        (access) =>
-          new CodemodeBackend({
-            id: BACKENDS[access],
-            loader: env.LOADER as never,
-            root: "/",
-            access,
-            modules: {
-              "codemode:exec": createExecModule({
-                // One container for each workspace.
-                target: () => env.SANDBOX.getByName(ctx.id.toString()),
-                fs: () => this.#workspace.fs,
-                // Copied into the container on first use.
-                binaries,
-                readOnly: access === "read",
-              }),
-            },
-            defaultTimeoutMs: RUN_TIMEOUT_MS,
-            maxTimeoutMs: RUN_TIMEOUT_MS,
-          }),
-      ),
+      backends: [
+        ...(["read-write", "read"] as const).map(
+          (access) =>
+            new CodemodeBackend({
+              id: BACKENDS[access],
+              loader: env.LOADER as never,
+              root: "/",
+              access,
+              modules: {
+                "codemode:exec": createExecModule({
+                  // One container for each workspace.
+                  target: () => env.SANDBOX.getByName(ctx.id.toString()),
+                  fs: () => this.#workspace.fs,
+                  // Copied into the container on first use.
+                  binaries,
+                  readOnly: access === "read",
+                }),
+              },
+              defaultTimeoutMs: RUN_TIMEOUT_MS,
+              maxTimeoutMs: RUN_TIMEOUT_MS,
+            }),
+        ),
+        new CodemodeBackend({
+          id: DURABLE,
+          loader: env.LOADER as never,
+          root: "/",
+          access: "read-write",
+          onInterrupt: "replay",
+          modules: {
+            "codemode:exec": createExecModule({
+              target: () => env.SANDBOX.getByName(ctx.id.toString()),
+              fs: () => this.#workspace.fs,
+              binaries,
+              reattach: true,
+            }),
+          },
+          defaultTimeoutMs: RUN_TIMEOUT_MS,
+          maxTimeoutMs: RUN_TIMEOUT_MS,
+        }),
+      ],
     });
+  }
+
+  /** Starts a durable run and returns without waiting for it. */
+  async start(source: string, id: string): Promise<void> {
+    await this.#workspace.ready();
+    await this.#workspace.runtime.exec(source, { backend: DURABLE, id, encoding: "utf8" });
+  }
+
+  /** Waits for a durable run, resumed from its journal if this object restarted under it. */
+  async result(id: string) {
+    await this.#workspace.ready();
+    const handle = await this.#workspace.runtime.getExec(id, {
+      backend: DURABLE,
+      encoding: "utf8",
+    });
+    const result = await handle.result();
+    return {
+      status: result.status,
+      exitCode: result.exitCode,
+      value: result.value ?? null,
+      stdout: result.stdout,
+      stderr: result.stderr,
+    };
+  }
+
+  resetSandbox(): Promise<void> {
+    return this.env.SANDBOX.getByName(this.ctx.id.toString()).reset();
+  }
+
+  resetWorkspace(): void {
+    this.ctx.abort("Durable Object reset because its code was updated.");
   }
 
   async writeFile(path: string, data: Uint8Array): Promise<void> {
@@ -111,13 +177,20 @@ export class WorkspaceObject extends DurableObject<Env> {
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
-    const m = /^\/s\/([A-Za-z0-9_-]+)(?:\/(files\/(.+)|run|run-read))?$/.exec(url.pathname);
+    const m =
+      /^\/s\/([A-Za-z0-9_-]+)(?:\/(files\/(.+)|run|run-read|start|result|reset-sandbox|reset-workspace))?$/.exec(
+        url.pathname,
+      );
     if (!m) return new Response("not found", { status: 404 });
     // RPC's inferred types can't follow `run`'s any-JSON result; the stub's API, plainly:
     const stub = env.WORKSPACE.getByName(m[1] ?? "") as unknown as {
       writeFile(path: string, data: Uint8Array): Promise<void>;
       readFile(path: string): Promise<string | null>;
       run(source: string, access: "read-write" | "read"): Promise<unknown>;
+      start(source: string, id: string): Promise<void>;
+      result(id: string): Promise<unknown>;
+      resetSandbox(): Promise<void>;
+      resetWorkspace(): Promise<void>;
       destroy(): Promise<void>;
     };
     try {
@@ -134,6 +207,21 @@ export default {
         }
         const text = await stub.readFile(path);
         return text === null ? new Response("not found", { status: 404 }) : new Response(text);
+      }
+      const id = url.searchParams.get("id") ?? "";
+      switch (m[2]) {
+        case "start":
+          await stub.start(await request.text(), id);
+          return new Response(null, { status: 204 });
+        case "result":
+          return Response.json(await stub.result(id));
+        case "reset-sandbox":
+        case "reset-workspace":
+          // The reset fails the call that asked for it.
+          await (m[2] === "reset-sandbox" ? stub.resetSandbox() : stub.resetWorkspace()).catch(
+            () => undefined,
+          );
+          return new Response(null, { status: 204 });
       }
       const access = m[2] === "run" ? "read-write" : "read";
       return Response.json(await stub.run(await request.text(), access));
