@@ -262,6 +262,14 @@ describe("createCodemodeModule", () => {
       );
     });
 
+    it("refuses a method named then, which would make the function awaitable", () => {
+      // The test makes a thenable on purpose, to check that callable() refuses it.
+      // oxlint-disable-next-line unicorn/no-thenable
+      expect(() => callable(async () => null, { then: async () => null })).toThrow(
+        /member "then" would make the function awaitable/,
+      );
+    });
+
     it("refuses a sub-member that isn't named like an identifier", () => {
       expect(() => callable(async () => null, { "not-ok": async () => null })).toThrow(
         /member "not-ok" must be named like a JavaScript identifier/,

@@ -119,12 +119,21 @@ export type CodemodeMember =
         ctx: WorkspaceModuleCallContext,
       ) => WritableStream<Uint8Array> | Promise<WritableStream<Uint8Array>>;
     }
-  | {
-      readonly [MEMBER]: "callable";
-      readonly call: WorkspaceModuleFunction;
-      readonly members: Readonly<Record<string, WorkspaceModuleFunction | CodemodeMember>>;
-    }
-  | ({ readonly [MEMBER]: "iterator" } & CodemodeIterator<unknown, unknown>);
+  | CodemodeCallableMember
+  | CodemodeIteratorMember;
+
+/** A member made by `callable()`. */
+export interface CodemodeCallableMember {
+  readonly [MEMBER]: "callable";
+  readonly call: WorkspaceModuleFunction;
+  readonly members: Readonly<Record<string, WorkspaceModuleFunction | CodemodeIteratorMember>>;
+}
+
+/** A member made by `iterator()`. */
+export type CodemodeIteratorMember = { readonly [MEMBER]: "iterator" } & CodemodeIterator<
+  unknown,
+  unknown
+>;
 
 /**
  * An iterator's host side. `start` turns the call's arguments into the iterator's first state,
@@ -209,8 +218,8 @@ export function writable(
  */
 export function callable(
   call: WorkspaceModuleFunction,
-  members: Readonly<Record<string, WorkspaceModuleFunction | CodemodeMember>> = {},
-): CodemodeMember {
+  members: Readonly<Record<string, WorkspaceModuleFunction | CodemodeIteratorMember>> = {},
+): CodemodeCallableMember {
   if (typeof call !== "function") throw new TypeError("callable() takes a function.");
   for (const [name, member] of Object.entries(members)) {
     // A member's name travels in the host calls that use it, which split on ".", ":" and "/".
@@ -218,6 +227,10 @@ export function callable(
       throw new Error(
         `callable()'s member ${JSON.stringify(name)} must be named like a JavaScript identifier.`,
       );
+    }
+    // The isolate's function would then be awaitable, and awaiting it would call the host.
+    if (name === "then") {
+      throw new Error(`callable()'s member "then" would make the function awaitable.`);
     }
     if (typeof member !== "function" && codemodeMemberKind(member) !== "iterator") {
       throw new TypeError(
@@ -238,7 +251,9 @@ export function callable(
  * a host call of its own for each value, and `close` if the loop stops early. A call that would
  * wait for its value past its deadline answers to say so, and the isolate asks again.
  */
-export function iterator<State, Value>(definition: CodemodeIterator<State, Value>): CodemodeMember {
+export function iterator<State, Value>(
+  definition: CodemodeIterator<State, Value>,
+): CodemodeIteratorMember {
   if (typeof definition?.start !== "function" || typeof definition.next !== "function") {
     throw new TypeError("iterator() takes start and next functions.");
   }
@@ -256,7 +271,7 @@ export function iterator<State, Value>(definition: CodemodeIterator<State, Value
     start: bind(definition.start),
     next: bind(definition.next),
     ...(definition.close === undefined ? {} : { close: bind(definition.close) }),
-  }) as CodemodeMember;
+  }) as unknown as CodemodeIteratorMember;
 }
 
 /** The member a value is, or undefined for a method or anything else. */
@@ -288,7 +303,9 @@ export type CodemodeObjectMethods = Readonly<
  * An object's fallback: the member for a key the object doesn't otherwise have, a method or a
  * `callable()`, or a method that returns an async iterator, made with `iterator()`.
  */
-export type CodemodeFallback = (key: string) => WorkspaceModuleFunction | CodemodeMember;
+export type CodemodeFallback = (
+  key: string,
+) => WorkspaceModuleFunction | CodemodeCallableMember | CodemodeIteratorMember;
 
 /**
  * What a codemode module exports: functions, called as `(args, ctx)`, objects made by the same
