@@ -1018,6 +1018,7 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
           receiver,
           op as { op: IteratorOp; member: string },
           args,
+          rerun,
           refBase,
           context,
         );
@@ -1152,12 +1153,21 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
     receiver: Readonly<Record<string, unknown>>,
     { op, member: path }: { op: IteratorOp; member: string },
     args: unknown[],
+    rerun: boolean,
     refBase: string,
     context: WorkspaceModuleCallContext,
   ): Promise<CodemodeResult> {
     const plain = (value: unknown) => new CodemodeResult(value, []);
+    // A step that was running when the run was interrupted runs again, unless it's marked.
+    const refuseRerun = (step: unknown) => {
+      if (!rerun || !isUnsafeToRepeat(step)) return;
+      const message = `The execution was interrupted while ${ref}.@${op}:${path} was running, which isn't safe to repeat.`;
+      this.#journal?.diverged(message);
+      throw new Error(message);
+    };
     if (op === "iter") {
       const target = iteratorTarget(ref, receiver, path, args);
+      refuseRerun(target.iterator.start);
       const started = await target.iterator.start(
         this.#withArguments(target.args, undefined) as WorkspaceRuntimeValue[],
         this.#codemodeContext(specifier, runtime, context),
@@ -1175,8 +1185,10 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
       iteratorTarget(ref, receiver, path, entry.key === undefined ? [] : [entry.key]).iterator;
     if (op === "return") {
       if (!entry.done) {
+        const { close } = iterator();
+        refuseRerun(close);
         entry.done = true;
-        await iterator().close?.(entry.state, this.#codemodeContext(specifier, runtime, context));
+        await close?.(entry.state, this.#codemodeContext(specifier, runtime, context));
       }
       return plain(null);
     }
@@ -1184,6 +1196,7 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
     if (entry.pending === undefined) {
       // Read with the state the last answer gave, journaled or live.
       const { next: read } = iterator();
+      refuseRerun(read);
       const { state } = entry;
       const ctx = this.#memberContext(specifier, runtime, context);
       entry.pending = Promise.resolve()

@@ -10,6 +10,7 @@ import {
   isCodemodeModule,
   iterator,
 } from "./codemode-module";
+import { isUnsafeToRepeat, unsafeToRepeat } from "./replay-safety";
 
 describe("createCodemodeModule", () => {
   describe("define", () => {
@@ -273,6 +274,19 @@ describe("createCodemodeModule", () => {
       const pages = iterator({ start: () => 0, next: async () => ({ done: true }) });
       expect(codemodeMemberKind(pages)).toBe("iterator");
       expect(codemodeMemberKind(callable(async () => null, { pages }))).toBe("callable");
+    });
+
+    it("keeps an unsafeToRepeat() mark on its steps", () => {
+      const pages = iterator({
+        start: unsafeToRepeat(async () => 0) as never,
+        next: unsafeToRepeat(async () => ({ done: true as const })) as never,
+        close: async () => undefined,
+      }) as unknown as { start: unknown; next: unknown; close: unknown };
+      expect([pages.start, pages.next, pages.close].map(isUnsafeToRepeat)).toEqual([
+        true,
+        true,
+        false,
+      ]);
     });
 
     it("refuses a definition without start and next functions", () => {

@@ -24,6 +24,7 @@ import {
   field,
   iterator,
 } from "./codemode-module";
+import { unsafeToRepeat } from "./replay-safety";
 
 const OBJECT_MARKER = "\u0000codemode";
 
@@ -806,5 +807,58 @@ describe("WorkspaceRuntimeBridge value iterators", () => {
     expect(errorOf(await bridge.call(`${ref}.@next:items`, [id]))).toMatch(
       /next\(\) must answer \{ value, state \} or \{ done: true \}/,
     );
+  });
+});
+
+describe("WorkspaceRuntimeBridge iterators that aren't safe to repeat", () => {
+  // A queue whose next() pops a message: running one step twice would lose a message.
+  function queueModule(reads: number[], hang: { now: boolean }) {
+    const tools = createCodemodeModule();
+    const Queue = tools.define("Queue", () => ({
+      messages: iterator<{ n: number }, number>({
+        start: () => ({ n: 0 }),
+        next: unsafeToRepeat(async ({ n }: { n: number }) => {
+          reads.push(n);
+          if (hang.now) await new Promise(() => undefined);
+          return { value: n, state: { n: n + 1 } };
+        }) as never,
+      }),
+    }));
+    return tools.module({ queue: Queue({}) });
+  }
+
+  const QUEUE = "host/codemode:tools#export-queue:0";
+
+  it("refuses to run an unsafe next() again that was running when the run was interrupted", async () => {
+    const reads: number[] = [];
+    const hang = { now: true };
+    const module = queueModule(reads, hang);
+    const memory = memoryJournal();
+    const first = setup(module, { journal: memory.journal }).bridge;
+    const { iterator: id } = result(await first.call(`${QUEUE}.@iter:messages`, [])) as {
+      iterator: string;
+    };
+    // In flight when the isolate goes away.
+    void first.call(`${QUEUE}.@next:messages`, [id]);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    hang.now = false;
+    memory.restart();
+    const second = setup(module, { journal: memory.journal }).bridge;
+    result(await second.call(`${QUEUE}.@iter:messages`, []));
+    expect(errorOf(await second.call(`${QUEUE}.@next:messages`, [id]))).toBe(
+      "The execution was interrupted while codemode:tools#export-queue:0.@next:messages was running, which isn't safe to repeat.",
+    );
+    expect(reads).toEqual([0]);
+  });
+
+  it("runs an unsafe next() as usual when it wasn't interrupted", async () => {
+    const reads: number[] = [];
+    const memory = memoryJournal();
+    const { bridge } = setup(queueModule(reads, { now: false }), { journal: memory.journal });
+    const { iterator: id } = result(await bridge.call(`${QUEUE}.@iter:messages`, [])) as {
+      iterator: string;
+    };
+    expect(result(await bridge.call(`${QUEUE}.@next:messages`, [id]))).toEqual({ value: 0 });
+    expect(reads).toEqual([0]);
   });
 });

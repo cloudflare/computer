@@ -2,6 +2,7 @@ import { deserialize, serialize } from "capnweb";
 
 import { type CodemodeErrorDeclaration, codemodeErrorDeclaration } from "./codemode-error";
 import { assertExportNames } from "./export-names";
+import { isUnsafeToRepeat, unsafeToRepeat } from "./replay-safety";
 import type {
   WorkspaceRuntimeValue,
   WorkspaceModuleCallContext,
@@ -242,11 +243,17 @@ export function iterator<State, Value>(definition: CodemodeIterator<State, Value
   if (definition.close !== undefined && typeof definition.close !== "function") {
     throw new TypeError("An iterator()'s close must be a function.");
   }
+  // Bound to the definition, keeping an unsafeToRepeat() mark, which the bridge checks before
+  // it runs a step again.
+  const bind = <F extends (...args: never[]) => unknown>(fn: F): F => {
+    const bound = fn.bind(definition) as F;
+    return isUnsafeToRepeat(fn) ? (unsafeToRepeat(bound as never) as F) : bound;
+  };
   return Object.freeze({
     [MEMBER]: "iterator" as const,
-    start: definition.start.bind(definition),
-    next: definition.next.bind(definition),
-    ...(definition.close === undefined ? {} : { close: definition.close.bind(definition) }),
+    start: bind(definition.start),
+    next: bind(definition.next),
+    ...(definition.close === undefined ? {} : { close: bind(definition.close) }),
   }) as CodemodeMember;
 }
 
