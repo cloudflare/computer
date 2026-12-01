@@ -342,6 +342,68 @@ export async function remoteExec(
   }
 }
 
+export interface AttachOptions {
+  stdout?: "pipe" | "ignore";
+  /** `"combined"` can't be reattached, so it isn't offered. */
+  stderr?: "pipe" | "ignore";
+  /** The command's `pull` and `cwd`, so its changes are pulled back as they would have been. */
+  pull?: string[];
+  cwd?: string;
+  signal?: AbortSignal;
+  /** How much of each stream the caller already has: the streams carry on after those bytes. */
+  from?: { stdout?: number; stderr?: number };
+}
+
+/**
+ * Pick up a command that `remoteExec()` started with `reattach`, by its id (`RemoteProcess.id`),
+ * when whoever started it is gone: the host's Durable Object restarted, say, and a replayed run
+ * wants the command it started before. The process carries on as `remoteExec()`'s does, from the
+ * bytes `from` says the caller has, to the command's real exit code, and pulls back as the
+ * command would have. What push did isn't known here, so `pushed` reports it as skipped.
+ * Fails with `RemoteExecError("gone")` when the command is no more: the container was replaced,
+ * or nobody reattached within `detachMs`, or it was never detachable.
+ */
+export async function attachRemoteExec(
+  config: RemoteExecConfig,
+  id: string,
+  options: AttachOptions = {},
+): Promise<RemoteProcess> {
+  if (options.signal?.aborted) throw abortError();
+  const workspaceRoot = config.workspaceRoot ?? "/workspace";
+  const agentPath = config.agentPath ?? DEFAULT_AGENT_PATH;
+  const limits = { ...DEFAULT_LIMITS, ...config.limits };
+  const pullGlobs = normalizeGlobs(options.pull, workspaceRoot, options.cwd);
+  const reattach: ReattachOptions = config.reattach === true ? {} : config.reattach || {};
+  const streams = {
+    stdout: options.stdout ?? "pipe",
+    stderr: options.stderr === "ignore" ? "ignore" : "pipe",
+  } as const;
+  const from = { stdout: options.from?.stdout ?? 0, stderr: options.from?.stderr ?? 0 };
+  const first = await reattachJob(
+    id,
+    agentPath,
+    config.target,
+    reattach,
+    streams,
+    () => ({ stdoutFrom: from.stdout, stderrFrom: from.stderr }),
+    new Error("the host restarted"),
+  );
+  return detached({
+    config,
+    id,
+    agentPath,
+    options: { ...options, stdout: streams.stdout, stderr: streams.stderr },
+    reattach,
+    first,
+    pushed: { report: skippedReport(0), hashes: new Map<string, Uint8Array>() },
+    pullGlobs,
+    limits,
+    lockWaitMs: 0,
+    aborted: false,
+    from,
+  });
+}
+
 interface DetachedArgs {
   config: RemoteExecConfig;
   id: string;
@@ -354,6 +416,8 @@ interface DetachedArgs {
   limits: SyncLimits;
   lockWaitMs: number;
   aborted: boolean;
+  /** Where the streams start: what whoever reads them already has. */
+  from?: { stdout: number; stderr: number };
 }
 
 /**
@@ -366,8 +430,8 @@ function detached(args: DetachedArgs): RemoteProcess {
     stdout: options.stdout ?? "pipe",
     stderr: options.stderr === "ignore" ? "ignore" : "pipe",
   } as const;
-  const stdout = streams.stdout === "pipe" ? new Stitch() : undefined;
-  const stderr = streams.stderr === "pipe" ? new Stitch() : undefined;
+  const stdout = streams.stdout === "pipe" ? new Stitch(args.from?.stdout) : undefined;
+  const stderr = streams.stderr === "pipe" ? new Stitch(args.from?.stderr) : undefined;
   const signal = options.signal;
   let current = args.first;
   let aborted = args.aborted;

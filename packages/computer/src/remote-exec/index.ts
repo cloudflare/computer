@@ -8,8 +8,10 @@ export { bundledRemoteExec, fileRemoteExec } from "./bundle";
 export { CA_BUNDLE, CA_ENV, CONTAINERS_CA, TRUST_CA_SCRIPT } from "./egress";
 export {
   remoteExec,
+  attachRemoteExec,
   ExecSyncError,
   DEFAULT_AGENT_PATH,
+  type AttachOptions,
   type RemoteExecConfig,
   type RemoteExecOptions,
   type RemoteProcess,

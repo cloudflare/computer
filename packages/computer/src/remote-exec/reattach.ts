@@ -57,7 +57,7 @@ export function isDisconnect(error: unknown): boolean {
  * the bytes handed to the caller, which is where a reattach resumes.
  */
 export class Stitch {
-  delivered = 0;
+  delivered: number;
   readonly stream: ReadableStream<Uint8Array>;
   #controller!: ReadableStreamDefaultController<Uint8Array>;
   #waiters: (() => void)[] = [];
@@ -66,7 +66,9 @@ export class Stitch {
   #cancelled = false;
   #done = false;
 
-  constructor() {
+  /** `delivered`: where the stream starts, for one that someone has read part of already. */
+  constructor(delivered = 0) {
+    this.delivered = delivered;
     this.stream = new ReadableStream<Uint8Array>({
       start: (c) => {
         this.#controller = c;
