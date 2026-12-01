@@ -659,7 +659,6 @@ const GITHUB = "host/codemode:tools#export-github:0";
 async function startPages(bridge: WorkspaceRuntimeBridge, tool = "list_issues") {
   const started = result(await bridge.call(`${GITHUB}.@iter:*/pages`, [tool, { size: 1 }])) as {
     iterator: string;
-    state: unknown;
   };
   return started.iterator;
 }
@@ -673,25 +672,37 @@ describe("WorkspaceRuntimeBridge value iterators", () => {
     expect(exports.get("feed")?.[0]).toMatchObject({ members: { items: "iterator" } });
   });
 
-  it("starts an iterator, then answers each next with a value and its state", async () => {
+  it("starts an iterator, then answers each next with a value, keeping its state", async () => {
     const { events, module } = pagesModule();
-    const { bridge } = setup(module);
-    const started = result(
-      await bridge.call(`${GITHUB}.@iter:*/pages`, ["list_issues", { size: 1 }]),
-    );
+    const memory = memoryJournal();
+    const { bridge } = setup(module, { journal: memory.journal });
+    const started = await bridge.call(`${GITHUB}.@iter:*/pages`, ["list_issues", { size: 1 }]);
+    // The isolate gets the id, and only the journal the state, as it does an object's.
     expect(started).toEqual({
-      iterator: "codemode:tools#export-github:0~c1",
-      state: { cursor: 0, size: 1 },
+      result: { iterator: "codemode:tools#export-github:0~1" },
+      at: 0,
+      ordinal: 1,
     });
-    const id = (started as { iterator: string }).iterator;
+    const id = (result(started) as { iterator: string }).iterator;
     const answers = [];
-    for (let i = 0; i < 4; i++)
-      answers.push(result(await bridge.call(`${GITHUB}.@next:*/pages`, [id])));
-    expect(answers).toEqual([
-      { value: { cursor: 0, items: ["list_issues-0-0"] }, state: { cursor: 1, size: 1 } },
-      { value: { cursor: 1, items: ["list_issues-1-0"] }, state: { cursor: 2, size: 1 } },
-      { value: { cursor: 2, items: ["list_issues-2-0"] }, state: { cursor: 3, size: 1 } },
+    for (let i = 0; i < 4; i++) answers.push(await bridge.call(`${GITHUB}.@next:*/pages`, [id]));
+    expect(answers.map(result)).toEqual([
+      { value: { cursor: 0, items: ["list_issues-0-0"] } },
+      { value: { cursor: 1, items: ["list_issues-1-0"] } },
+      { value: { cursor: 2, items: ["list_issues-2-0"] } },
       { done: true },
+    ]);
+    expect(answers.some((answer) => "state" in answer)).toBe(false);
+    expect(
+      memory.entries.map(
+        (entry) => (decodeValue(String(entry.response)) as { state?: unknown }).state,
+      ),
+    ).toEqual([
+      { cursor: 0, size: 1 },
+      { cursor: 1, size: 1 },
+      { cursor: 2, size: 1 },
+      { cursor: 3, size: 1 },
+      undefined,
     ]);
     expect(events).toEqual(["read list_issues 0", "read list_issues 1", "read list_issues 2"]);
   });
@@ -749,7 +760,6 @@ describe("WorkspaceRuntimeBridge value iterators", () => {
     await second.call(`${GITHUB}.@next:*/pages`, [id]);
     expect(result(await second.call(`${GITHUB}.@next:*/pages`, [id]))).toEqual({
       value: { cursor: 2, items: ["list_issues-2-0"] },
-      state: { cursor: 3, size: 1 },
     });
     expect(result(await second.call(`${GITHUB}.@next:*/pages`, [id]))).toEqual({ done: true });
     expect(events).toEqual(["read list_issues 0", "read list_issues 1", "read list_issues 2"]);

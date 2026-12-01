@@ -3806,6 +3806,25 @@ describe("exported codemode objects", () => {
     expect(calls["close main.iterate_all 3"]).toBeUndefined();
   });
 
+  it("keeps an iterator's state from code, and its member operations too", async () => {
+    expect(
+      await run(
+        "exports-iterator-state",
+        `
+          import { pager } from "codemode:test-objects";
+          export default async function () {
+            const items = [];
+            for await (const item of pager.items()) items.push(item);
+            return { items, raw: [typeof pager["@iter:items"], typeof pager["@next:items"]] };
+          }
+        `,
+      ),
+    ).toMatchObject({
+      status: "completed",
+      value: { items: [0, 1], raw: ["undefined", "undefined"] },
+    });
+  });
+
   it("keeps an exported object working after code disposes it", async () => {
     expect(
       await run(

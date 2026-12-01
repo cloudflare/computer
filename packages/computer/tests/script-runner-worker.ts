@@ -520,11 +520,20 @@ const TestCatalog = objectsModule.define("Catalog", () => ({
     all: async () => ["a", "b"],
   }),
 }));
+// An iterator whose state holds what only the host should see.
+const TestPager = objectsModule.define("Pager", () => ({
+  items: iterator<{ cursor: number; token: string }, number>({
+    start: () => ({ cursor: 0, token: "host-only" }),
+    next: async ({ cursor, token }) =>
+      cursor >= 2 ? { done: true } : { value: cursor, state: { cursor: cursor + 1, token } },
+  }),
+}));
 const testObjects = objectsModule.module({
   main: TestServer({ name: "main" }),
   other: TestServer({ name: "other" }),
   plain: async () => "plain",
   catalog: TestCatalog({}),
+  pager: TestPager({}),
   connect: async ([name]) => TestServer({ name: String(name) }),
 });
 

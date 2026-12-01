@@ -303,11 +303,13 @@ const REPLAYABLE_LIVE_VALUE =
 const REPLAYABLE_RESULT =
   "Host module values in a replayable run must be serializable. Streams, callbacks and live stubs only work in runs that don't replay.";
 
-// A codemode call's result, with the objects found in it.
+// A codemode call's result, with the objects found in it, and for an iterator's answer the
+// state it leaves the iterator in, which the journal keeps and the isolate never sees.
 class CodemodeResult {
   constructor(
     readonly value: unknown,
     readonly objects: readonly CodemodeObjectDescriptor[],
+    readonly state?: { readonly value: unknown },
   ) {}
 }
 
@@ -733,6 +735,7 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
             ? {
                 result: response.result,
                 ...(response.objects === undefined ? {} : { objects: response.objects }),
+                ...("state" in response ? { state: response.state } : {}),
               }
             : response;
         const bytes = "result" in response ? response.bytes : errorBytes(response);
@@ -1159,9 +1162,8 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
         this.#withArguments(target.args, undefined) as WorkspaceRuntimeValue[],
         this.#codemodeContext(specifier, runtime, context),
       );
-      return plain({
-        iterator: `${ref}~${refBase}`,
-        state: snapshotState(path, started ?? null, iteratorState(path)),
+      return new CodemodeResult({ iterator: `${ref}~${refBase}` }, [], {
+        value: snapshotState(path, started ?? null, iteratorState(path)),
       });
     }
     const id = args[0];
@@ -1201,7 +1203,8 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
     }
     if (outcome === undefined) return plain({ again: true });
     if ("done" in outcome.value) return plain({ done: true });
-    return this.#encodeObjects(specifier, runtime, outcome.value, refBase);
+    const answer = this.#encodeObjects(specifier, runtime, { value: outcome.value.value }, refBase);
+    return new CodemodeResult(answer.value, answer.objects, { value: outcome.value.state });
   }
 
   // Keep what an answer to an iterator call says, as it's delivered or replayed: a new
@@ -1209,7 +1212,7 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
   #noteIterator(name: string, args: readonly unknown[], response: BridgeResponse) {
     const op = memberOp(name);
     if (op === undefined || !ITERATOR_OPS.has(op.op) || !("result" in response)) return;
-    const result = response.result as { iterator?: unknown; state?: unknown; done?: unknown };
+    const result = response.result as { iterator?: unknown; done?: unknown };
     if (op.op === "iter") {
       const ref = moduleSpecifier(name);
       if (ref === undefined || typeof result?.iterator !== "string") return;
@@ -1217,7 +1220,7 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
         ref,
         path: op.member,
         ...(op.member.startsWith("*") ? { key: String(args[0]) } : {}),
-        state: result.state,
+        state: response.state,
         done: false,
       });
       return;
@@ -1227,8 +1230,8 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
     if (op.op === "return" || result?.done === true) {
       entry.done = true;
       entry.pending = undefined;
-    } else if (typeof result === "object" && result !== null && "state" in result) {
-      entry.state = result.state;
+    } else if ("state" in response) {
+      entry.state = response.state;
       entry.pending = undefined;
     }
   }
@@ -1574,13 +1577,16 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
   // What the isolate sees of a response: objects without their state.
   // A replayed response's objects are remembered, so they can be called.
   #forIsolate(response: BridgeResponse): BridgeResponse {
-    if (!("result" in response) || response.objects === undefined) return response;
-    for (const object of response.objects) {
+    if (!("result" in response)) return response;
+    // An iterator's state stays with the host, as an object's does.
+    const { state: _state, ...delivered } = response;
+    if (delivered.objects === undefined) return delivered;
+    for (const object of delivered.objects) {
       if (!this.#known.has(object.ref) && !this.#live.has(object.ref)) {
         this.#known.set(object.ref, { kind: object.kind, state: object.state });
       }
     }
-    return { ...response, objects: response.objects.map(isolateDescriptor) };
+    return { ...delivered, objects: delivered.objects.map(isolateDescriptor) };
   }
 
   #hostModuleOf(name: string) {
@@ -1778,6 +1784,11 @@ export type BridgeResponse = (
       readonly result: unknown;
       /** Defined objects in the result, by marker index. */
       readonly objects?: readonly CodemodeObjectDescriptor[];
+      /**
+       * The state an iterator's answer leaves it in. The journal keeps it, so a resumed run can
+       * carry on from it; the isolate never sees it.
+       */
+      readonly state?: unknown;
     }
   | {
       readonly error: {
@@ -1843,7 +1854,12 @@ export interface BridgeJournal {
 
 // A response before the per-execution budget check, carrying its size.
 type MeasuredResponse =
-  | { result: unknown; objects?: readonly CodemodeObjectDescriptor[]; bytes: number }
+  | {
+      result: unknown;
+      objects?: readonly CodemodeObjectDescriptor[];
+      state?: unknown;
+      bytes: number;
+    }
   | Extract<BridgeResponse, { error: unknown }>;
 
 // Measure plain data the way it costs the Durable Object: UTF-8 bytes
@@ -1969,9 +1985,20 @@ async function respond(
         maxPayloadBytes,
         live ?? "serializable",
       );
-      return result.objects.length === 0
-        ? { result: result.value, bytes }
-        : { result: result.value, objects: result.objects, bytes };
+      // An iterator's state isn't delivered, so it doesn't count against the response budget,
+      // but the journal keeps it with the answer, so it must fit in one.
+      if (result.state !== undefined) {
+        const stateBytes = utf8ByteLength(serialize(result.state.value));
+        if (stateBytes > maxPayloadBytes) {
+          throw new Error(`An iterator's state exceeds ${maxPayloadBytes} bytes.`);
+        }
+      }
+      return {
+        result: result.value,
+        ...(result.objects.length === 0 ? {} : { objects: result.objects }),
+        ...(result.state === undefined ? {} : { state: result.state.value }),
+        bytes,
+      };
     }
     return { result, bytes: measureValue(result, maxPayloadBytes, "response", live) };
   } catch (error) {

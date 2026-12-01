@@ -935,6 +935,9 @@ function capabilitiesModule(maxCapabilityBytes: number) {
           const fields = fieldsOf();
           if (fields != null && Object.hasOwn(fields, key)) return fields[key];
           if (members != null && Object.hasOwn(members, key)) return member(key, members[key]);
+          // A method's name is an identifier, and one starting with "@" would name a member
+          // operation, so it's no method. A fallback gets it as a key like any other.
+          if (key.startsWith("@") && fallback == null) return undefined;
           let method = methods.get(key);
           if (method === undefined) {
             const viaFallback = fallback != null && !(methodNames ?? []).includes(key);
