@@ -2752,7 +2752,7 @@ describe("interrupts", () => {
     ]);
   });
 
-  it("lets the exec tool detach from a run only once it's released", async () => {
+  it("lets the exec tool detach from a run only once it has paused", async () => {
     const response = await SELF.fetch("https://example.test/exec-detached", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -2769,7 +2769,7 @@ describe("interrupts", () => {
     // The call in flight when the run started waiting had finished.
     expect(await calls()).toMatchObject({ "slow-detach": 1 });
     const call = await waitingCall(reply.executionId);
-    expect(call.released).toBe(true);
+    expect(call.paused).toBe(true);
     await respond(reply.executionId, call.callId, { ok: true });
     expect(await exited(reply.executionId)).toMatchObject([{ status: "completed" }]);
   });
@@ -2794,7 +2794,7 @@ describe("interrupts", () => {
     }
   `;
 
-  it("lets the exec tool come back to a released run again and again", async () => {
+  it("lets the exec tool come back to a paused run again and again", async () => {
     // More times than a run has readers: each one lets go as it detaches.
     for (let attempt = 0; attempt < 10; attempt += 1) {
       expect(await execReattaching(approvalThenWork, "reattach")).toMatchObject({

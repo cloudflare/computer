@@ -73,15 +73,15 @@ export interface ExecWorkspaceLike {
       },
     ): Promise<ExecRuntimeHandle>;
     // Calls waiting in ctx.interrupt(), by execution id, with whether
-    // their run has released its isolate, and noting that nothing waits
-    // on a run any more. Needed to detach. A call that doesn't say
-    // whether its run is released counts as released.
+    // their run has paused, and noting that nothing waits on a run any
+    // more. Needed to detach. A call that doesn't say whether its run
+    // has paused counts as paused.
     pending?(): Promise<
       ReadonlyArray<{
         readonly id: string;
         readonly callId: string;
         readonly payload: unknown;
-        readonly released?: boolean;
+        readonly paused?: boolean;
       }>
     >;
     detachExec?(id: string, options?: { backend?: string }): Promise<boolean>;
@@ -130,8 +130,8 @@ export type ExecMetadata =
 /**
  * Whether the exec tool may return before a run ends, leaving it
  * running. `true` detaches a run once it waits for an answer in
- * `ctx.interrupt()`, such as for an approval, and has released its
- * isolate, after its other calls finished. `{ afterMs }` also
+ * `ctx.interrupt()`, such as for an approval, and has paused,
+ * releasing its isolate once its other calls finished. `{ afterMs }` also
  * detaches a run that is still going after that many milliseconds.
  *
  * `{ reattach: "same-call" }` is for a host that doesn't give the
@@ -397,9 +397,9 @@ export function defineExec(options: ExecToolOptions): ExecDefinition {
         if (stopped || inFlight !== undefined) return;
         const waiting = await pending.call(runtime).catch(() => []);
         const own = waiting.filter((call) => call.id === id);
-        // Not before the run is released: its other calls in flight may
+        // Not before the run has paused: its other calls in flight may
         // still need whoever started it.
-        if (own.length > 0 && own.every((call) => call.released !== false)) {
+        if (own.length > 0 && own.every((call) => call.paused !== false)) {
           await tryDetach({
             status: "waiting",
             waiting: own.map((call) => ({ callId: call.callId, payload: call.payload })),

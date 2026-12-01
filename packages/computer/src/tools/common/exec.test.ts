@@ -223,7 +223,7 @@ function runningWorkspace(
     ended: false,
     detached: [] as string[],
     detachDelay: undefined as Promise<void> | undefined,
-    waiting: [] as Array<{ id: string; callId: string; payload: unknown; released?: boolean }>,
+    waiting: [] as Array<{ id: string; callId: string; payload: unknown; paused?: boolean }>,
     finish: (_code: number) => {},
     // Whether the tool stopped reading the run's events.
     cancelled: false,
@@ -303,16 +303,16 @@ describe("defineExec detach", () => {
     expect(state.killed).toBe(0);
   });
 
-  it("waits for the run to be released before it returns", async () => {
+  it("waits for the run to pause before it returns", async () => {
     const { workspace, state } = runningWorkspace();
     const exec = defineExec({ workspace, detach: true });
     const output = last(exec.execute({ command: "refund()" }));
     const call = { id: "run-1", callId: "run-1:2", payload: { kind: "approval" } };
     // Its other calls are still running, and may need whoever started it.
-    state.waiting = [{ ...call, released: false }];
+    state.waiting = [{ ...call, paused: false }];
     await new Promise((resolve) => setTimeout(resolve, 400));
     expect(state.detached).toEqual([]);
-    state.waiting = [{ ...call, released: true }];
+    state.waiting = [{ ...call, paused: true }];
 
     expect(await output).toMatchObject({ status: "waiting", waiting: [{ callId: "run-1:2" }] });
     expect(state.detached).toEqual(["run-1"]);
@@ -322,7 +322,7 @@ describe("defineExec detach", () => {
     const { workspace, state } = runningWorkspace();
     const exec = defineExec({ workspace, detach: true });
     const output = last(exec.execute({ command: "refund()" }));
-    state.waiting = [{ id: "run-1", callId: "run-1:2", payload: null, released: true }];
+    state.waiting = [{ id: "run-1", callId: "run-1:2", payload: null, paused: true }];
 
     expect(await output).toMatchObject({ status: "waiting" });
     // Not once the run next prints or ends, which may take hours.
@@ -495,7 +495,7 @@ describe("defineExec detach", () => {
     const { workspace, state } = runningWorkspace();
     const exec = defineExec({ workspace, detach: { reattach: "same-call" } });
     const output = last(exec.execute({ command: "refund()" }));
-    state.waiting = [{ id: "run-1", callId: "run-1:2", payload: null, released: true }];
+    state.waiting = [{ id: "run-1", callId: "run-1:2", payload: null, paused: true }];
 
     const reply = await output;
     expect(reply).toMatchObject({ executionId: "run-1", status: "waiting" });
