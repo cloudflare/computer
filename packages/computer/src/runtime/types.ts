@@ -372,21 +372,20 @@ export interface WorkspaceRuntimePendingCall {
   /** The `metadata` the run was started with, or an empty object. */
   readonly metadata: WorkspaceExecutionMetadata;
   /**
-   * Whether the run has released its isolate to wait: its other calls
-   * have finished, its isolate has stopped, and its scope has closed, so
-   * nothing of the run is left running. False while it's still being
-   * released. A run waiting across a restart is released.
+   * Whether the run has paused to wait: its other calls have finished,
+   * its isolate has stopped, and its scope has closed, so nothing of the
+   * run is left running. False while it's still pausing. A run waiting
+   * across a restart is paused.
    */
-  readonly released: boolean;
+  readonly paused: boolean;
 }
 
 /**
- * A run that has released its isolate to wait in `ctx.interrupt()`, as
- * a backend's `onReleased` hears it. Experimental: it may change in any
- * release.
+ * A run that has paused to wait in `ctx.interrupt()`, as a backend's
+ * `onPaused` hears it. Experimental: it may change in any release.
  */
-export interface WorkspaceRuntimeReleasedExec {
-  /** The exec that was released. */
+export interface WorkspaceRuntimePausedExec {
+  /** The exec that paused. */
   readonly id: string;
   readonly backend: string;
   /** The `metadata` the run was started with, or an empty object. */

@@ -236,6 +236,9 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
   #fetchesRunning = 0;
   readonly #fetchQueue: Array<() => void> = [];
   readonly #abortControllers = new Set<AbortController>();
+  // Stream cancellations and early disposals still running. The scope
+  // ends only once they finish, or run out of time.
+  readonly #lettingGo = new Set<Promise<void>>();
   // Responses on their way to the isolate, by their call's controller.
   readonly #responses = new Map<Promise<BridgeResponse>, AbortController>();
   // Calls that interrupted, by their controller.
@@ -707,6 +710,7 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
         entry.controller.error(new Error("Workspace execution is being cancelled."));
       }
     }
+    await this.#finishLettingGo();
     if (this.#callTimedOut) {
       throw new Error("A Workspace capability call did not settle before its deadline.");
     }
@@ -760,10 +764,42 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
     this.#untrackDisposable?.(`object:${ref}`);
     const deadline = Date.now() + this.#maxCallDurationMs;
     const signal = AbortSignal.timeout(this.#maxCallDurationMs);
-    try {
-      await disposeObject(object, Object.freeze({ reason: "disposed", signal, deadline }));
-    } catch (error) {
-      console.error({ message: "Codemode object dispose failed", ref, error: String(error) });
+    // Tracked, since code that lets go with `using` doesn't wait for it,
+    // and the scope no longer disposes the object when it ends.
+    await this.#letGo(
+      disposeObject(object, Object.freeze({ reason: "disposed", signal, deadline })).catch(
+        (error: unknown) => {
+          console.error({ message: "Codemode object dispose failed", ref, error: String(error) });
+        },
+      ),
+    );
+  }
+
+  // Note something the scope lets go of in the background, so its end
+  // can wait for it.
+  #letGo(work: Promise<unknown>): Promise<void> {
+    const settled = work.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.#lettingGo.add(settled);
+    void settled.finally(() => this.#lettingGo.delete(settled));
+    return settled;
+  }
+
+  // Wait for what the scope is letting go of, up to the call limit, so
+  // whoever ends the scope knows the host has nothing of it running. One
+  // that runs late is reported and left to finish.
+  async #finishLettingGo(): Promise<void> {
+    const by = Date.now() + this.#maxCallDurationMs;
+    while (this.#lettingGo.size > 0) {
+      if ((await until(Promise.all([...this.#lettingGo]), by)) === undefined) {
+        console.error({
+          message: "Codemode cleanup did not finish before its deadline",
+          execution: this.#execution.id,
+        });
+        return;
+      }
     }
   }
 
@@ -1153,9 +1189,9 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
       if (ref !== undefined && !key.startsWith(`${ref}\u0000`)) continue;
       this.#members.delete(key);
       if (state.kind === "readable" && !state.done) {
-        void state.reader.cancel().catch(() => undefined);
+        void this.#letGo(state.reader.cancel());
       } else if (state.kind === "writable") {
-        void state.writer.abort().catch(() => undefined);
+        void this.#letGo(state.writer.abort());
       }
     }
   }

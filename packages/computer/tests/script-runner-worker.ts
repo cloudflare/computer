@@ -7,7 +7,7 @@ import type {
   WorkspaceExecutionMetadata,
   WorkspaceRuntimePendingCall,
   WorkspaceRuntimeExecExit,
-  WorkspaceRuntimeReleasedExec,
+  WorkspaceRuntimePausedExec,
   WorkspaceRuntimeValue,
   WorkspaceStub,
 } from "../src/index";
@@ -78,10 +78,10 @@ function fakeContainerBackend(): WorkspaceBackend {
 const durableCalls = new Map<string, number>();
 // Each call onWait was told about.
 const waits: WorkspaceRuntimePendingCall[] = [];
-// Each run onReleased was told about, with the session events and host calls the run had
+// Each run onPaused was told about, with the session events and host calls the run had
 // made by then.
-const releases: Array<{
-  exec: WorkspaceRuntimeReleasedExec;
+const pauses: Array<{
+  exec: WorkspaceRuntimePausedExec;
   events: string[];
   calls: Record<string, number>;
 }> = [];
@@ -288,11 +288,43 @@ const StreamProc = streamsModule.define("Proc", ({ id, run }: { id: string; run:
     sessionEvents.push({ id: run, event: `dispose ${id} ${end.reason}` });
   },
 }));
+// Objects that take a moment to let go, as closing a real resource would: a stream whose
+// cancel waits, and an object whose disposal waits. Each start and end of either goes in
+// sessionEvents under the run.
+const lettingGo = async (run: string, what: string) => {
+  sessionEvents.push({ id: run, event: `start ${what}` });
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  sessionEvents.push({ id: run, event: `end ${what}` });
+};
+const SlowStream = streamsModule.define(
+  "SlowStream",
+  ({ id, run }: { id: string; run: string }) => ({
+    stdout: readable(
+      () =>
+        new ReadableStream<Uint8Array>({
+          pull(controller) {
+            controller.enqueue(new TextEncoder().encode("line\n"));
+          },
+          cancel: () => lettingGo(run, `cancel ${id}`),
+        }),
+    ),
+  }),
+);
+const SlowDispose = streamsModule.define(
+  "SlowDispose",
+  ({ id, run }: { id: string; run: string }) => ({
+    name: field(id),
+    [Symbol.asyncDispose]: (end: WorkspaceModuleScopeEnd) =>
+      lettingGo(run, `dispose ${id} ${end.reason}`),
+  }),
+);
 const testStreams = streamsModule.module({
   spawn: async ([name], ctx) => {
     countCall(`spawn ${String(name)}`);
     return StreamProc({ id: String(name), run: ctx.execution.id });
   },
+  slowStream: async ([name], ctx) => SlowStream({ id: String(name), run: ctx.execution.id }),
+  slowDispose: async ([name], ctx) => SlowDispose({ id: String(name), run: ctx.execution.id }),
   // Reads a stream argument to its end, as text.
   upload: async ([stream]) => {
     countCall("upload");
@@ -343,8 +375,8 @@ function codemodeBackend(
     maxStdioBytes: overrides.maxStdioBytes ?? 64,
     maxCapabilityBytes: 1024,
     onWait: (call) => void waits.push(call),
-    onReleased: (exec) =>
-      void releases.push({
+    onPaused: (exec) =>
+      void pauses.push({
         exec,
         events: sessionEvents.filter((item) => item.id === exec.id).map((item) => item.event),
         calls: Object.fromEntries(durableCalls),
@@ -622,8 +654,8 @@ export class HostDO extends DurableObject<Env> {
     return waits;
   }
 
-  releases(id: string) {
-    return releases.filter((release) => release.exec.id === id);
+  pauses(id: string) {
+    return pauses.filter((pause) => pause.exec.id === id);
   }
 
   // Runs source through the exec tool with `detach`, as an agent would,
@@ -1004,8 +1036,8 @@ export default class extends WorkerEntrypoint<Env> {
         });
       }
 
-      if (url.pathname === "/interrupt-releases") {
-        return Response.json(await stub.releases(url.searchParams.get("id") ?? ""));
+      if (url.pathname === "/interrupt-pauses") {
+        return Response.json(await stub.pauses(url.searchParams.get("id") ?? ""));
       }
 
       if (url.pathname === "/interrupt-waits") {

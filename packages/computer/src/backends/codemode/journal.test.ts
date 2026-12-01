@@ -204,6 +204,28 @@ describe("ExecutionJournal", () => {
     });
   });
 
+  it("lists one run's waiting calls without reading the others'", () => {
+    const db = database();
+    for (const id of ["run", "other"]) {
+      db.run(
+        `INSERT INTO workspace_runtime_resume (backend, execution_id, on_interrupt, attempt)
+         VALUES ('js', ?, 'replay', 1)`,
+        id,
+      );
+      const journal = new ExecutionJournal(db, "js", id);
+      const step = journal.begin("host/codemode:test.approve", [id]);
+      if (step.kind !== "live") throw new Error("expected a live call");
+      journal.interrupt(step.seq, { action: id });
+    }
+    // A payload that can't be decoded, so reading it would throw.
+    db.run(
+      `UPDATE workspace_runtime_journal SET interrupt_payload = 'not json' WHERE execution_id = 'other'`,
+    );
+    expect(waitingCalls(db, "js", "run")).toEqual([
+      { id: "run", seq: 1, payload: { action: "run" }, since: expect.any(Number) },
+    ]);
+  });
+
   it("keeps when each call started waiting, and the run's first", () => {
     const db = database();
     db.run(
