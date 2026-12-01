@@ -1597,6 +1597,18 @@ describe("CodemodeBackend", () => {
     ).toThrow('Module "lib" description must be a string.');
   });
 
+  it("refuses source given with keys other than source and description", () => {
+    expect(
+      () =>
+        new CodemodeBackend({
+          loader: throwingLoader("must not load"),
+          modules: {
+            lib: { source: "export const x = 1;", run: async () => null } as never,
+          },
+        }),
+    ).toThrow('Module "lib" is source, so it can only have "source" and "description", not "run".');
+  });
+
   it("keeps an object of functions with a source function a host module", () => {
     const backend = new CodemodeBackend({
       loader: throwingLoader("must not load"),

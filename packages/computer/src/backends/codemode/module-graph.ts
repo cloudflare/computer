@@ -269,6 +269,14 @@ function sourceModuleOf(
   ) {
     return undefined;
   }
+  // A key it doesn't take, such as a function, would otherwise be dropped without a word.
+  for (const key of Object.keys(module)) {
+    if (key !== "source" && key !== "description") {
+      throw new Error(
+        `Module ${JSON.stringify(specifier)} is source, so it can only have "source" and "description", not ${JSON.stringify(key)}.`,
+      );
+    }
+  }
   const { source, description } = module as WorkspaceSourceModule;
   if (description !== undefined && typeof description !== "string") {
     throw new Error(`Module ${JSON.stringify(specifier)} description must be a string.`);

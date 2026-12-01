@@ -390,7 +390,7 @@ modules: {
 }
 ```
 
-Either kind can say what it offers. Give `{ source, description }` instead of the text, and the backend's description shows `description` in place of "a bundled library" or "a library the host provides":
+Either kind can say what it offers. Give `{ source, description }` instead of the text, and the backend's description shows `description` in place of "a bundled library" or "a library the host provides". It takes no other keys, so an object of functions can't be mistaken for source:
 
 ```ts
 modules: {
