@@ -11,7 +11,20 @@ import {
 import { CodemodeBackend } from "@cloudflare/computer/backends/codemode";
 import { defineExec, type ExecToolOutput } from "@cloudflare/computer/tools/core";
 
-export class ContainerExample extends withWorkspace(class extends DurableObject<Env> {}, (self) => {
+// The exec tool calls this object has started, by call ID, each with a
+// digest of its source. Kept after the call's run is gone, so a call made
+// again late finds that its run ended rather than starting it over.
+class ToolCalls extends DurableObject<Env> {
+  async toolCallSource(callId: string): Promise<string | null> {
+    return (await this.ctx.storage.get<string>(`tool-call:${callId}`)) ?? null;
+  }
+
+  async recordToolCall(callId: string, digest: string): Promise<void> {
+    await this.ctx.storage.put(`tool-call:${callId}`, digest);
+  }
+}
+
+export class ContainerExample extends withWorkspace(ToolCalls, (self) => {
   const { ctx, env } = self as unknown as { ctx: DurableObjectState; env: Env };
   return {
     storage: ctx.storage,
@@ -194,7 +207,10 @@ async function handleExec(request: Request, env: Env, name: string): Promise<Res
 // The exec tool, as a host that keeps an agent's tool call open while
 // its code waits for an answer would run it. A run that waits comes back
 // with a `status` of "waiting", and the same call made again, with the
-// same `callId`, takes the run back and follows it, until it ends.
+// same `callId` and source, takes the run back and follows it, until it
+// ends. The call ID stands for that source: a call that reuses it for
+// other source is refused, and one made again after its run is gone
+// says so rather than running the code a second time.
 async function handleTool(request: Request, env: Env, name: string): Promise<Response> {
   if (request.method !== "POST") {
     return new Response("method not allowed", { status: 405, headers: { allow: "POST" } });
@@ -210,6 +226,11 @@ async function handleTool(request: Request, env: Env, name: string): Promise<Res
     return errorJSON(new Error("must provide callId and source"), 400);
   }
   const stub = env.ContainerExample.get(env.ContainerExample.idFromName(name));
+  const digest = await sourceDigest(source);
+  const started = await stub.toolCallSource(callId);
+  if (started !== null && started !== digest) {
+    return errorJSON(new Error(`call ${callId} already ran other source`), 409);
+  }
   const { runtime } = await getWorkspace(stub as unknown as Parameters<typeof getWorkspace>[0]);
   const exec = defineExec({
     workspace: {
@@ -217,11 +238,16 @@ async function handleTool(request: Request, env: Env, name: string): Promise<Res
         // The tool call's run is named for it, so the call made again reads
         // the run it started rather than starting another.
         exec: async (command, options) => {
+          if (started === null) {
+            const handle = await runtime.exec(command, { ...options, id: callId });
+            await stub.recordToolCall(callId, digest);
+            return handle;
+          }
           try {
             return await runtime.getExec(callId, { encoding: "utf8" });
           } catch (error) {
             if ((error as { code?: string }).code !== "ENOENT") throw error;
-            return runtime.exec(command, { ...options, id: callId });
+            throw new Error(`call ${callId} already ran, and its run is no longer kept`);
           }
         },
         pending: () => runtime.pending(),
@@ -235,6 +261,11 @@ async function handleTool(request: Request, env: Env, name: string): Promise<Res
   let reply: ExecToolOutput | undefined;
   for await (const snapshot of exec.execute({ command: source })) reply = snapshot;
   return Response.json(reply ?? null);
+}
+
+async function sourceDigest(source: string): Promise<string> {
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(source));
+  return [...new Uint8Array(bytes)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 async function handlePending(env: Env, name: string): Promise<Response> {
