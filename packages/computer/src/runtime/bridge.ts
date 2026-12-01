@@ -769,9 +769,13 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
    * Let go of an object code released early, with `using` or
    * `Symbol.dispose`. Its disposer runs with reason "disposed", and the
    * ref can't be called again in this scope.
+   *
+   * Once the bridge is cancelled, the scope disposes what's left, so a
+   * stopped isolate that lets go of an object as its cancelled calls
+   * unwind changes nothing, and nothing is disposed twice.
    */
   async release(ref: unknown): Promise<void> {
-    if (typeof ref !== "string") return;
+    if (typeof ref !== "string" || this.#cancelled) return;
     this.#known.delete(ref);
     this.#dropMembers(ref);
     const object = this.#live.get(ref);

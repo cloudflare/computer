@@ -2213,6 +2213,38 @@ describe("interrupts", () => {
     expect(disposals).toEqual(["dispose build/main paused", "dispose build/main completed"]);
   });
 
+  it("doesn't dispose an object again when the released isolate lets go of it", async () => {
+    await start(
+      "objects-using",
+      `
+        import { approve } from "codemode:test-host";
+        import { createJob } from "codemode:test-jobs";
+        export default async function () {
+          const job = await createJob("build");
+          await using run = await job.start("main");
+          await approve("deploy");
+          return await run.wait();
+        }
+      `,
+      watched("objects-using"),
+    );
+    const call = await waitingCall("objects-using");
+    // The released isolate's wait fails, so its `await using` lets go of the object.
+    await vi.waitFor(async () => expect(await evaluations("objects-using")).toEqual([true]), {
+      timeout: 2000,
+    });
+    await respond("objects-using", call.callId, { ok: true });
+    expect(await result("objects-using", "codemode-watched")).toMatchObject({
+      status: "completed",
+      value: { id: "build/main", status: "done" },
+    });
+    // Closed once when the run paused, and once by the resumed run's `await using`.
+    const disposals = (await sessionEvents("objects-using")).filter((event) =>
+      event.startsWith("dispose"),
+    );
+    expect(disposals).toEqual(["dispose build/main paused", "dispose build/main disposed"]);
+  });
+
   it("replays a stream read before a wait, and streams the rest live after it", async () => {
     await start(
       "members-wait",
