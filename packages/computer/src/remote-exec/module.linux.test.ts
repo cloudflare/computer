@@ -8,7 +8,12 @@ import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { decodeValue, encodeValue } from "../backends/codemode/journal";
-import { type BridgeJournal, type BridgeResponse, WorkspaceRuntimeBridge } from "../runtime/bridge";
+import {
+  type BridgeJournal,
+  type BridgeResponse,
+  CODEMODE_SIGNAL_MARKER,
+  WorkspaceRuntimeBridge,
+} from "../runtime/bridge";
 import type { WorkspaceRuntimeCapability } from "../runtime/capability";
 import {
   codemodeMember,
@@ -636,6 +641,72 @@ describe("codemode:exec through the bridge", () => {
     expect(Date.now() - started).toBeLessThan(5000);
     expect(result(await waiting)).toMatchObject({ exitCode: 137 });
     expect(() => process.kill(pid, 0)).toThrow(/ESRCH/);
+  });
+
+  /** What the isolate sends with a member call: what code has read and cancelled. */
+  const infoOf = (delivered: Record<string, number>, cancelled: string[] = []) => ({
+    delivered,
+    cancelled,
+  });
+
+  type Answer = { chunk?: Uint8Array; done?: true };
+  const readChunk = async (bridge: WorkspaceRuntimeBridge, ref: string, info: unknown) =>
+    result(await bridge.call(`host/${ref}.@read:stdout`, [info])) as Answer;
+
+  it("after a restart, a stream code cancelled doesn't hold the command back", async () => {
+    const memory = memoryJournal();
+    const script = "echo start; sleep 0.5; head -c 300000 /dev/zero >&2; echo end";
+    const calls = async (bridge: WorkspaceRuntimeBridge) => {
+      const spawned = await bridge.call("host/codemode:exec.exec", [["sh", "-c", script], null]);
+      const ref = ("objects" in spawned ? spawned.objects?.[0]?.ref : undefined) as string;
+      const first = await readChunk(bridge, ref, infoOf({}));
+      const read = first.chunk?.byteLength ?? 0;
+      // Code cancels stderr, which the first attempt drains.
+      await bridge.call(`host/${ref}.@cancel:stderr`, [null, infoOf({ stdout: read }, ["stderr"])]);
+      return { ref, read };
+    };
+    await calls(bridgeFor(definitionOf({ reattach: true }), memory.journal));
+
+    // The Workspace restarts before the command writes its stderr: replay, then go on reading.
+    memory.restart();
+    const second = bridgeFor(definitionOf({ reattach: true }), memory.journal);
+    const { ref, read } = await calls(second);
+    let out = "";
+    for (let total = read; ;) {
+      const answer = await readChunk(second, ref, infoOf({ stdout: total }, ["stderr"]));
+      if (answer.done) break;
+      total += answer.chunk?.byteLength ?? 0;
+      out += new TextDecoder().decode(answer.chunk);
+    }
+    expect(out).toBe("end\n");
+    const exit = await second.call(`host/${ref}.@await:exitCode`, [
+      infoOf({ stdout: read + 4 }, ["stderr"]),
+    ]);
+    expect(result(exit)).toMatchObject({ value: 0 });
+  });
+
+  it("after a restart, code's signal still kills the command and skips its pull", async () => {
+    const memory = memoryJournal();
+    const script = "echo up; sleep 30; mkdir -p out; echo late > out/f";
+    const options = { signal: { [CODEMODE_SIGNAL_MARKER]: "a1" }, pull: ["out/**"] };
+    const calls = async (bridge: WorkspaceRuntimeBridge) => {
+      const spawned = await bridge.call("host/codemode:exec.exec", [["sh", "-c", script], options]);
+      const ref = ("objects" in spawned ? spawned.objects?.[0]?.ref : undefined) as string;
+      await readChunk(bridge, ref, infoOf({}));
+      return ref;
+    };
+    await calls(bridgeFor(definitionOf({ reattach: true }), memory.journal));
+
+    memory.restart();
+    const second = bridgeFor(definitionOf({ reattach: true }), memory.journal);
+    const ref = await calls(second);
+    // Code aborts its signal now, after the restart: the rebuilt process hears it.
+    const waiting = second.call(`host/${ref}.@await:exitCode`, [infoOf({ stdout: 3 })]);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await second.call("signal.abort", ["a1"]);
+    const exit = await waiting;
+    expect(result(exit)).toMatchObject({ value: 137 });
+    await expect(fsp.stat(path.join(h.ws, "out/f"))).rejects.toThrow(/ENOENT/);
   });
 
   it("replays a command and its output without starting anything, then says it's gone", async () => {

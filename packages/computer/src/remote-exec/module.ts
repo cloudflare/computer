@@ -122,6 +122,11 @@ function deliveredOf(info: CodemodeMemberInfo | undefined, stream: "stdout" | "s
   return info?.delivered[stream] ?? 0;
 }
 
+/** Whether code has cancelled `stream`, from a member's info: it reads no more of it. */
+function cancelledOf(info: CodemodeMemberInfo | undefined, stream: "stdout" | "stderr"): boolean {
+  return info?.cancelled.includes(stream) ?? false;
+}
+
 /** A command this module started, while its scope lasts. */
 interface Running {
   readonly proc: RemoteProcess;
@@ -194,7 +199,12 @@ interface ProcessState {
    * rebuilt after a restart picks it up again by `id`. Its `pull` and `cwd` are kept so it pulls
    * back as it would have. Missing in state from before reattach existed.
    */
-  readonly detachable?: { readonly pull: readonly string[]; readonly cwd: string | null };
+  readonly detachable?: {
+    readonly pull: readonly string[];
+    readonly cwd: string | null;
+    /** The command's `signal`, which the bridge gives back after a restart, still aborting it. */
+    readonly signal?: AbortSignal;
+  };
 }
 
 function record(value: unknown, what: string): Record<string, unknown> {
@@ -419,6 +429,10 @@ export function createExecModule(options: ExecModuleOptions): CodemodeModule {
         // Where this call says code is: no further on in either stream than the call that opens
         // it, which may come later and skips ahead.
         const from = { stdout: deliveredOf(info, "stdout"), stderr: deliveredOf(info, "stderr") };
+        // A stream code cancelled before the restart was being drained: its output is ignored
+        // now, as nothing would read it, and it mustn't hold the command's exit back.
+        const wants = (which: "stdout" | "stderr") =>
+          state[which] && !cancelledOf(info, which) ? "pipe" : "ignore";
         const proc = await attachRemoteExec(
           {
             target: await target(context),
@@ -431,10 +445,11 @@ export function createExecModule(options: ExecModuleOptions): CodemodeModule {
           },
           state.id,
           {
-            stdout: state.stdout ? "pipe" : "ignore",
-            stderr: state.stderr ? "pipe" : "ignore",
+            stdout: wants("stdout"),
+            stderr: wants("stderr"),
             pull: [...detachable.pull],
             ...(detachable.cwd === null ? {} : { cwd: detachable.cwd }),
+            ...(detachable.signal === undefined ? {} : { signal: detachable.signal }),
             from,
           },
         );
@@ -469,6 +484,11 @@ export function createExecModule(options: ExecModuleOptions): CodemodeModule {
         const entry = await live(context, info);
         if (entry.outputTaken) throw new TypeError(`exec: output() has already read ${which}`);
         let stream = entry.proc[which];
+        // Cancelled before a restart, so reattached without it: nothing is left for code to read.
+        if (stream === undefined && entry.from !== undefined && state[which])
+          return (entry.opened[which] ??= new ReadableStream<Uint8Array>({
+            start: (controller) => controller.close(),
+          }));
         if (stream === undefined) throw new TypeError(`exec: ${which} isn't piped`);
         entry.streamed = true;
         if (entry.opened[which] === undefined && entry.from !== undefined) {
@@ -652,7 +672,13 @@ export function createExecModule(options: ExecModuleOptions): CodemodeModule {
         stdout: (execOptions.stdout ?? "pipe") === "pipe",
         stderr: (execOptions.stderr ?? "pipe") === "pipe",
         ...(detachable
-          ? { detachable: { pull: execOptions.pull ?? [], cwd: execOptions.cwd ?? null } }
+          ? {
+              detachable: {
+                pull: execOptions.pull ?? [],
+                cwd: execOptions.cwd ?? null,
+                ...(execOptions.signal === undefined ? {} : { signal: execOptions.signal }),
+              },
+            }
           : {}),
       });
     }, unsafeUnlessDetachable),

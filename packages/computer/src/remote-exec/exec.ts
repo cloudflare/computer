@@ -435,7 +435,8 @@ export async function attachRemoteExec(
   id: string,
   options: AttachOptions = {},
 ): Promise<RemoteProcess> {
-  if (options.signal?.aborted) throw abortError();
+  // An aborted signal still attaches: the command may be running, and only then can it be killed,
+  // which the process does at once, skipping the pull.
   const workspaceRoot = config.workspaceRoot ?? "/workspace";
   const agentPath = config.agentPath ?? DEFAULT_AGENT_PATH;
   const limits = { ...DEFAULT_LIMITS, ...config.limits };
