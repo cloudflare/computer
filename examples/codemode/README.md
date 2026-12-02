@@ -148,7 +148,7 @@ environment is never exposed), and `stdin` is readable through
 
 ## Waiting for an answer
 
-The backend gives code a `codemode:approval` module whose `ask(question)` waits in `ctx.interrupt()` until someone answers. Start a run that asks, in one terminal. Its request stays open until the run ends:
+The backend provides a `codemode:approval` module. Its `ask(question)` function waits in `ctx.interrupt()` until someone answers. Start a run that asks a question in one terminal. The request stays open until the run ends:
 
 ```sh
 curl -X POST http://127.0.0.1:8787/c/demo/exec \
@@ -156,7 +156,7 @@ curl -X POST http://127.0.0.1:8787/c/demo/exec \
   -d '{"source":"import { ask } from \"codemode:approval\";\nexport default async () => `answered: ${await ask(\"ship it?\")}`;"}'
 ```
 
-While it waits, its isolate is released. In another terminal, find the waiting call and answer it:
+The backend releases the run's isolate while it waits. In another terminal, list the waiting call and answer it:
 
 ```sh
 curl http://127.0.0.1:8787/c/demo/pending
@@ -166,11 +166,11 @@ curl -X POST http://127.0.0.1:8787/c/demo/respond \
   -d '{"id":"<id>","callId":"<callId>","answer":"yes"}'
 ```
 
-The run starts again from the top, `ask()` returns `"yes"` this time, and the first request's result has `"value": "answered: yes"`. See [Waiting for an answer](../../docs/17_isolate_javascript.md#waiting-for-an-answer).
+The run starts again from the top. This time `ask()` returns `"yes"`, and the first request returns `"value": "answered: yes"`. See [Waiting for an answer](../../docs/17_isolate_javascript.md#waiting-for-an-answer).
 
 ## Making the same tool call again
 
-An agent's host can't always keep a request open while a person decides. `/c/<name>/tool` runs the source as the `exec` tool does for an agent, with `detach: { reattach: "same-call" }`, as a host that keeps the agent's tool call open and makes it again would. A run that waits comes back at once:
+An agent's host cannot always keep a request open while a person decides. `/c/<name>/tool` runs source through the `exec` tool with `detach: { reattach: "same-call" }`. That models a host that keeps the agent's tool call open and repeats it later. A run that waits returns right away:
 
 ```sh
 curl -X POST http://127.0.0.1:8787/c/demo/tool \
@@ -178,9 +178,9 @@ curl -X POST http://127.0.0.1:8787/c/demo/tool \
   -d '{"callId":"call-1","source":"import { ask } from \"codemode:approval\";\nexport default async () => {\n  const answer = await ask(\"ship it?\");\n  await new Promise((resolve) => setTimeout(resolve, 5000));\n  return `answered: ${answer}`;\n};"}'
 ```
 
-The reply has `"status": "waiting"`, the call in `waiting`, and a `note` that says to make the call again. Answer it through `/c/demo/respond` as above, with `call-1` as the `id`, then make the same call again within five seconds, while the run is still going. The tool finds the run by its `callId`, takes it back with `attachExec()`, and replies with its `result`. A run that ends while no call is following it is kept for the call: the backend's `onDetachedExit` logs that it ended, and the call made again gets its `result` all the same.
+The reply includes `"status": "waiting"`, the pending call in `waiting`, and a `note` telling the host to repeat the call. Answer the call through `/c/demo/respond` as above, using `call-1` as the `id`. Then repeat the same call within five seconds while the run is still going. The tool finds the run by its `callId`, reattaches with `attachExec()`, and replies with its `result`. If the run ends while no call is watching it, the backend keeps it for that call. `onDetachedExit` logs that the run ended, and repeating the call still returns its `result`.
 
-A call ID stands for the source it first ran. The same ID with other source gets a 409, and a call made again after its run is no longer kept (the backend keeps the last 100) gets an `error` saying so, rather than running the code again. A result too long to show is saved to a file, and the reply's `path` names it. See [Detaching](../../docs/09_tool_interface.md#detaching).
+Each call ID stays bound to the source it first ran. Sending the same ID with different source returns 409. Repeating a call after the backend stops keeping its run returns an `error` instead of running the code again. The backend keeps the last 100 runs. If a result is too long to show, the tool saves it to a file and names that file in the reply's `path`. See [Detaching](../../docs/09_tool_interface.md#detaching).
 
 ## Layout
 
