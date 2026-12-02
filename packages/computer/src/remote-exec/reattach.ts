@@ -176,6 +176,8 @@ export async function reattach(
       return { session, run, pid };
     } catch (error) {
       session?.abort();
+      // The keeper took this id, but its command never started: the caller may start it again.
+      if (error instanceof RemoteExecError && error.code === "unstarted") throw error;
       if (
         error instanceof RemoteExecError &&
         (error.code === "gone" || error.code === "protocol")

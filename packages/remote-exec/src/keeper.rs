@@ -160,6 +160,17 @@ fn spool_write(mut file: &File, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)
 }
 
+/// Answer a control connection with an error, unread, and close it.
+pub fn refuse(mut conn: UnixStream, code: &str, why: &str) {
+    let mut message = Builder::new_default();
+    let mut err = message.init_root::<response::Builder>().init_error();
+    err.set_code(code);
+    err.set_message(why);
+    let _ = capnp::serialize::write_message(&mut conn, &message);
+    let _ = conn.flush();
+    let _ = conn.shutdown(std::net::Shutdown::Both);
+}
+
 /// Copy stdin to the keeper and the keeper to stdout, until the keeper closes its end.
 fn relay(conn: UnixStream, mut stdin: BufReader<io::Stdin>) -> i32 {
     let mut up = match conn.try_clone() {

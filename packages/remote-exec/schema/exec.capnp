@@ -151,7 +151,7 @@ struct Response {
   }
 
   struct Error {
-    code    @0 :Text;        # protocol, busy, attach-timeout, spawn, io, limit, gone, exists
+    code    @0 :Text;        # protocol, busy, attach-timeout, spawn, io, limit, gone, exists, unstarted, lost
     message @1 :Text;
     errno   @2 :Int32;
   }

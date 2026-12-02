@@ -37,6 +37,8 @@ fn attach_timeout() -> Duration {
 }
 /// How long one connection may take to send its attach message: `remote-exec run` sends it right
 /// after connecting, so one that stays silent isn't run and mustn't hold up the one that is.
+/// How long a keeper whose command never started waits for the connection that took it over.
+const UNSTARTED_WAIT: Duration = Duration::from_millis(200);
 const ATTACH_MESSAGE: Duration = Duration::from_secs(2);
 const CHUNK: usize = 1024 * 1024;
 const GRACE: Duration = Duration::from_secs(2);
@@ -241,7 +243,17 @@ impl Session {
             }
             if self.job.is_none() {
                 log("host-gone", "the control connection closed before the command started");
-                break 0;
+                // A host that took the connection over found this id taken because its first
+                // attempt got this far. Let go of everything under the id, and the lock, before
+                // telling it to start the command afresh: after that, the id's paths are its
+                // new keeper's, so this one touches nothing more.
+                self.cleanup();
+                let _ = fs::remove_file(keeper::ctl_path(&self.id));
+                let _ = fs::remove_file(keeper::keeper_path(&self.id));
+                while let Ok(c) = rx.recv_timeout(UNSTARTED_WAIT) {
+                    keeper::refuse(c, "unstarted", "the command never started: start it again");
+                }
+                return 0;
             }
             log("detached", &format!("waiting {} ms for a reattach", self.detach_ms));
             keeper::log_to_file(&self.id);

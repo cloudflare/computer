@@ -527,7 +527,6 @@ export function createExecModule(options: ExecModuleOptions): CodemodeModule {
   });
 
   return module.module({
-    // A command can't be run twice safely: an interruption during this call fails the run.
     // A command that can't reattach mustn't run twice: an interruption while it starts fails the
     // run. One that can has an id from the call's alone, so running the call again finds the
     // keeper the first attempt started, and reattaches to it instead.
@@ -579,22 +578,30 @@ export function createExecModule(options: ExecModuleOptions): CodemodeModule {
           ...(options.containerRoot ? { containerRoot: options.containerRoot } : {}),
           ...(options.limits ? { limits: options.limits } : {}),
         };
-        try {
-          // `input` is bytes, sent again with each attempt, so unlike a caller's stream it can
-          // retry.
-          return await remoteExec(config, args, { ...execOptions, signal });
-        } catch (error) {
-          if (!(detachable && error instanceof RemoteExecError && error.code === "exists"))
-            throw error;
-          // An earlier attempt of this call started the command, and lost the answer (the
-          // Durable Object restarted meanwhile, say): carry on with it. Code has read nothing.
-          return attachRemoteExec(config, id, {
-            stdout: execOptions.stdout ?? "pipe",
-            stderr: execOptions.stderr ?? "pipe",
-            pull: execOptions.pull ?? [],
-            ...(execOptions.cwd === undefined ? {} : { cwd: execOptions.cwd }),
-            signal,
-          });
+        for (let attempt = 1; ; attempt++) {
+          try {
+            // `input` is bytes, sent again with each attempt, so unlike a caller's stream it can
+            // retry.
+            return await remoteExec(config, args, { ...execOptions, signal });
+          } catch (error) {
+            if (!(detachable && error instanceof RemoteExecError && error.code === "exists"))
+              throw error;
+          }
+          // An earlier attempt of this call got as far as the keeper, and lost the answer (the
+          // Durable Object restarted meanwhile, say): carry on with its command. Code has read
+          // nothing. If the command never started, the keeper lets go of the id: start it here.
+          try {
+            return await attachRemoteExec(config, id, {
+              stdout: execOptions.stdout ?? "pipe",
+              stderr: execOptions.stderr ?? "pipe",
+              pull: execOptions.pull ?? [],
+              ...(execOptions.cwd === undefined ? {} : { cwd: execOptions.cwd }),
+              signal,
+            });
+          } catch (error) {
+            if (!(error instanceof RemoteExecError && error.code === "unstarted") || attempt >= 3)
+              throw error;
+          }
         }
       };
       const start = async (): Promise<RemoteProcess> => {

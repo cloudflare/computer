@@ -3,6 +3,7 @@
  * `ctx.container.exec()`'s process; most tests use that object on the host, as the bridge would
  * on code's behalf, and a few go through the bridge itself, journal and all.
  */
+import { execFileSync } from "node:child_process";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -25,7 +26,7 @@ import {
   type RemoteExecOutput,
 } from "./module";
 import { BIN, harness, type Harness, write } from "./testing/harness";
-import { ResettableTarget } from "./testing/resettable";
+import { RESET_ERROR, ResettableTarget } from "./testing/resettable";
 
 let h: Harness;
 let calls = 0;
@@ -500,6 +501,59 @@ describe("codemode:exec with reattach", () => {
     );
     const [stdout, exitCode] = await Promise.all([new Response(proc.stdout).text(), proc.exitCode]);
     expect({ stdout, exitCode }).toEqual({ stdout: "hello\nbye\n", exitCode: 3 });
+    expect(await fsp.readFile(path.join(h.ctr, "runs.txt"), "utf8")).toBe("ran\n");
+  });
+
+  it("run again while its first attempt waits for the lock, starts the command once", async () => {
+    // Another command holds the root's lock, so the first attempt's keeper waits before starting.
+    const holder = await exec(["sleep", "1"], { pull: ["out/**"] }, { module: { reattach: true } });
+    const context = makeContext();
+    const script = "echo ran >> runs.txt; echo hello; sleep 1; echo bye";
+    // The first attempt's host goes away for good: its execs end, and it can make no more.
+    const dying = new ResettableTarget(h.env);
+    let dead = false;
+    const deadTarget = {
+      exec: (cmd: string[], options?: Parameters<ResettableTarget["exec"]>[1]) =>
+        dead ? Promise.reject(new Error(RESET_ERROR)) : dying.exec(cmd, options),
+    };
+    const first = definitionOf({
+      target: () => deadTarget,
+      reattach: { retryMs: 50, target: () => Promise.reject(new Error("the host is gone")) },
+    })
+      .functions.exec?.([["sh", "-c", script], { pull: ["out/**"] }], context)
+      .catch((e: unknown) => e);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    dead = true;
+    dying.reset();
+    // The call runs again, on a new instance, with the same call id, before the first has started.
+    const again = definitionOf({ reattach: true });
+    const proc = asProc(
+      (await again.functions.exec?.(
+        [["sh", "-c", script], { pull: ["out/**"] }],
+        context,
+      )) as unknown as HostObject,
+      context,
+    );
+    const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader();
+    expect(new TextDecoder().decode((await reader.read()).value)).toBe("hello\n");
+    // The first attempt's keeper has gone, and left the new keeper's paths alone: its command is
+    // still listed, so a later restart could reattach to it.
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const jobs = execFileSync(BIN, ["jobs"], {
+      env: { ...process.env, ...h.env },
+      encoding: "utf8",
+    });
+    expect(jobs.split("\n").filter(Boolean)).toHaveLength(1);
+    let rest = "";
+    for (let r = await reader.read(); !r.done; r = await reader.read())
+      rest += new TextDecoder().decode(r.value);
+    expect(rest).toBe("bye\n");
+    expect(await proc.exitCode).toBe(0);
+    expect(await holder.exitCode).toBe(0);
+    // It found the first attempt's keeper, which had started nothing, and started afresh.
+    expect(h.target.children.some(({ cmd }) => cmd.includes("--attach"))).toBe(true);
+    // The first attempt lost its connection to the keeper, and never started anything.
+    expect(await first).toBeInstanceOf(Error);
     expect(await fsp.readFile(path.join(h.ctr, "runs.txt"), "utf8")).toBe("ran\n");
   });
 

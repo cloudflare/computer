@@ -984,7 +984,7 @@ export class Response_Error extends $.Struct {
     size: new $.ObjectSize(8, 2),
   };
   /**
-   * protocol, busy, attach-timeout, spawn, io, limit, gone, exists
+   * protocol, busy, attach-timeout, spawn, io, limit, gone, exists, unstarted, lost
    *
    */
   get code(): string {
