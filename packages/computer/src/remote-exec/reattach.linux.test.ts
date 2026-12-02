@@ -276,6 +276,29 @@ describe("reattach", () => {
     expect(target.execs.every((cmd) => !cmd.includes("--attach"))).toBe(true);
   });
 
+  it("output the keeper couldn't spool fails the command, rather than look whole", async () => {
+    const full = await harness({ REMOTE_EXEC_TEST_SPOOL_MAX: "1000" });
+    try {
+      const proc = await remoteExec({ ...full.config, reattach: { retryMs: 2_000 } }, [
+        "head",
+        "-c",
+        "5000",
+        "/dev/zero",
+      ]);
+      const [stdout, exit] = await Promise.all([
+        collect(proc.stdout),
+        proc.exitCode.catch((e: unknown) => e),
+        collect(proc.stderr),
+      ]);
+      expect(stdout.length).toBeLessThanOrEqual(1000);
+      expect(exit).toBeInstanceOf(RemoteExecError);
+      expect(exit).toMatchObject({ code: "lost" });
+      expect(String((exit as Error).message)).toMatch(/output is incomplete/);
+    } finally {
+      await full.cleanup();
+    }
+  });
+
   it("a streamed stdin isn't detachable, and a reset stops the command saying why", async () => {
     const proc = await remoteExec(config, ["sh", "-c", "echo up; sleep 30"], { stdin: "pipe" });
     const out = collect(proc.stdout).catch((e: unknown) => e);

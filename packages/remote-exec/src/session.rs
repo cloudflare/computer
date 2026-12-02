@@ -488,6 +488,14 @@ impl Session {
                 }
                 self.respond(|mut r| r.set_signaled(()))?;
             }
+            Which::Pull(()) | Which::Close(()) if self.job.as_ref().and_then(|j| j.lost()).is_some() => {
+                // The host has all the output there is: say it's incomplete, rather than pull or
+                // close as if it were whole, and end.
+                let why = self.job.as_ref().and_then(|j| j.lost()).unwrap_or_default();
+                log("lost", &why);
+                let _ = self.error(&Error::new("lost", why));
+                return Ok(Flow::Exit);
+            }
             Which::Pull(()) => {
                 self.pull()?;
             }

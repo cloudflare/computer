@@ -396,6 +396,19 @@ export async function remoteExec(
   }
 }
 
+/**
+ * Close a kept command's session. Only a keeper that couldn't spool all the output fails it, with
+ * `lost`: the output the caller got is incomplete. Any other failure just ends the session.
+ */
+async function closeKept(session: SessionClient): Promise<void> {
+  try {
+    await session.close();
+  } catch (error) {
+    session.terminate();
+    if (error instanceof RemoteExecError && error.code === "lost") throw error;
+  }
+}
+
 export interface AttachOptions {
   stdout?: "pipe" | "ignore";
   /** As the command was started: a combined stderr is in stdout's stream. */
@@ -566,8 +579,8 @@ function detached(args: DetachedArgs): RemoteProcess {
     const session = current.session;
     try {
       if (aborted || pullGlobs.length === 0) {
+        await closeKept(session);
         resolvePulled(skippedReport(lockWaitMs));
-        await session.close().catch(() => session.terminate());
         return code;
       }
       const report = await pull(
@@ -579,11 +592,12 @@ function detached(args: DetachedArgs): RemoteProcess {
         lockWaitMs,
       );
       resolvePulled(report);
-      await session.close().catch(() => session.terminate());
+      await closeKept(session);
       return code;
     } catch (error) {
       session.terminate();
       rejectPulled(error);
+      if (error instanceof RemoteExecError && error.code === "lost") throw error;
       throw new ExecSyncError(
         `exec: the command exited ${code}, but pull failed: ${error instanceof Error ? error.message : String(error)}`,
         code,

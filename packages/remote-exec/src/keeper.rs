@@ -146,6 +146,20 @@ pub fn attach(id: &str) -> i32 {
     }
 }
 
+/// Append to a spool. A write that would take it past `REMOTE_EXEC_TEST_SPOOL_MAX` bytes fails as
+/// on a full disk, for tests, like the other `REMOTE_EXEC_*` overrides; it can only lose output.
+fn spool_write(mut file: &File, bytes: &[u8]) -> io::Result<()> {
+    if let Some(max) = std::env::var("REMOTE_EXEC_TEST_SPOOL_MAX")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        if file.metadata()?.len() + bytes.len() as u64 > max {
+            return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+        }
+    }
+    file.write_all(bytes)
+}
+
 /// Copy stdin to the keeper and the keeper to stdout, until the keeper closes its end.
 fn relay(conn: UnixStream, mut stdin: BufReader<io::Stdin>) -> i32 {
     let mut up = match conn.try_clone() {
@@ -221,6 +235,9 @@ enum Sent {
 
 struct State {
     len: [u64; 2],
+    /// Bytes the command wrote that couldn't be spooled, and why: its output is incomplete.
+    lost: [u64; 2],
+    lost_why: Option<String>,
     closed: [bool; 2],
     delivered: [u64; 2],
     exit: Option<i32>,
@@ -298,6 +315,8 @@ impl Job {
             spool,
             state: Mutex::new(State {
                 len: [0, 0],
+                lost: [0, 0],
+                lost_why: None,
                 closed: [false, err_r.is_none()],
                 delivered: [0, 0],
                 exit: None,
@@ -327,6 +346,16 @@ impl Job {
     }
 
     /// (stdout length, stderr length, exit code) so far.
+    /// Why the command's output is incomplete, if some of it couldn't be spooled.
+    pub fn lost(&self) -> Option<String> {
+        let st = self.state.lock().unwrap();
+        let why = st.lost_why.as_ref()?;
+        Some(format!(
+            "the command's output is incomplete: {} bytes of stdout and {} of stderr couldn't be written to the container's spool ({why})",
+            st.lost[0], st.lost[1]
+        ))
+    }
+
     pub fn status(&self) -> (u64, u64, Option<i32>) {
         let st = self.state.lock().unwrap();
         (st.len[0], st.len[1], st.exit)
@@ -343,13 +372,25 @@ impl Job {
             };
             {
                 let mut st = self.state.lock().unwrap();
+                // Once a write failed, nothing more is spooled, so offsets stay true; the rest is
+                // read and counted, so the command isn't blocked on a pipe nobody empties.
+                if st.lost_why.is_some() {
+                    st.lost[s] += n as u64;
+                    continue;
+                }
                 while st.len[s].saturating_sub(st.delivered[s]) > SPOOL_CAP {
                     st = self.cv.wait(st).unwrap();
                 }
             }
-            if let Err(e) = (&self.spool[s]).write_all(&buf[..n]) {
+            if let Err(e) = spool_write(&self.spool[s], &buf[..n]) {
                 log("spool", &format!("can't write the spool: {e}"));
-                break;
+                // A partial write may have landed: truncate to what's counted, so a reader never
+                // gets bytes past it.
+                let mut st = self.state.lock().unwrap();
+                let _ = self.spool[s].set_len(st.len[s]);
+                st.lost[s] += n as u64;
+                st.lost_why = Some(e.to_string());
+                continue;
             }
             self.state.lock().unwrap().len[s] += n as u64;
             self.cv.notify_all();
