@@ -45,7 +45,10 @@ describe("reattach", () => {
       // Partway through the command.
       await new Promise((resolve) => setTimeout(resolve, 4000));
       await ws.reset(which);
-      expect(await ws.result(id)).toMatchObject({ status: "completed", value: expected });
+      const result = (await ws.result(id)) as { reattaches: number };
+      expect(result).toMatchObject({ status: "completed", value: expected });
+      // The reset landed while the command ran: the run had to reattach to it.
+      expect(result.reattaches).toBeGreaterThan(0);
       expect(await ws.get(`out/${which}.txt`)).toBe(
         Array.from({ length: TICKS }, (_, i) => `${i + 1}\n`).join(""),
       );

@@ -96,7 +96,14 @@ export class WorkspaceObject extends DurableObject<Env> {
               target: () => env.SANDBOX.getByName(ctx.id.toString()),
               fs: () => this.#workspace.fs,
               binaries,
-              reattach: true,
+              // Counted, so a test can tell its reset landed while a command ran.
+              reattach: {
+                onReattach: () =>
+                  ctx.storage.kv.put(
+                    "reattaches",
+                    (ctx.storage.kv.get<number>("reattaches") ?? 0) + 1,
+                  ),
+              },
             }),
           },
           defaultTimeoutMs: RUN_TIMEOUT_MS,
@@ -109,6 +116,8 @@ export class WorkspaceObject extends DurableObject<Env> {
   /** Starts a durable run and returns without waiting for it. */
   async start(source: string, id: string): Promise<void> {
     await this.#workspace.ready();
+    // Reattaches are counted from each run's start: see the durable backend.
+    this.ctx.storage.kv.put("reattaches", 0);
     await this.#workspace.runtime.exec(source, { backend: DURABLE, id, encoding: "utf8" });
   }
 
@@ -126,6 +135,7 @@ export class WorkspaceObject extends DurableObject<Env> {
       value: result.value ?? null,
       stdout: result.stdout,
       stderr: result.stderr,
+      reattaches: this.ctx.storage.kv.get<number>("reattaches") ?? 0,
     };
   }
 
