@@ -156,7 +156,7 @@ curl -X POST http://127.0.0.1:8787/c/demo/exec \
   -d '{"source":"import { ask } from \"codemode:approval\";\nexport default async () => `answered: ${await ask(\"ship it?\")}`;"}'
 ```
 
-The backend releases the run's isolate while it waits. In another terminal, list the waiting call and answer it:
+The backend releases the run's isolate while it waits, and its `onPaused` hook logs the pause in the `wrangler dev` output. In another terminal, list the waiting call and answer it:
 
 ```sh
 curl http://127.0.0.1:8787/c/demo/pending
@@ -166,7 +166,7 @@ curl -X POST http://127.0.0.1:8787/c/demo/respond \
   -d '{"id":"<id>","callId":"<callId>","answer":"yes"}'
 ```
 
-The run starts again from the top. This time `ask()` returns `"yes"`, and the first request returns `"value": "answered: yes"`. See [Waiting for an answer](../../docs/17_isolate_javascript.md#waiting-for-an-answer).
+The run starts again from the top. This time `ask()` returns `"yes"`, and the first request returns `"value": "answered: yes"`. The backend's `onResumed` hook logs the resume in the `wrangler dev` output. See [Waiting for an answer](../../docs/17_isolate_javascript.md#waiting-for-an-answer).
 
 ## Making the same tool call again
 

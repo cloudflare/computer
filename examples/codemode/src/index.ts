@@ -41,6 +41,12 @@ export class ContainerExample extends withWorkspace(ToolCalls, (self) => {
             ask: (args, ctx) => ctx.interrupt({ question: String(args[0]) }),
           },
         },
+        // A waiting run has let go of its isolate, and its Durable
+        // Object can leave memory until someone answers.
+        onPaused: (exec) => console.log(`run ${exec.id} paused, waiting for an answer`),
+        // An answered run starts again. A host that let go of what
+        // serves the run's host calls while it waited brings it back here.
+        onResumed: (exec) => console.log(`run ${exec.id} resumed after its answers`),
         // Told when a run ends while nothing is reading it. A run the
         // /c/<name>/tool route left waiting is kept for the call made
         // again, so for it this only says to make the call.

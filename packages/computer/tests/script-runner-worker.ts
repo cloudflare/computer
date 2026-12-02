@@ -8,6 +8,7 @@ import type {
   WorkspaceRuntimePendingCall,
   WorkspaceRuntimeExecExit,
   WorkspaceRuntimePausedExec,
+  WorkspaceRuntimeResumedExec,
   WorkspaceRuntimeValue,
   WorkspaceStub,
 } from "../src/index";
@@ -79,12 +80,16 @@ const durableCalls = new Map<string, number>();
 // Each call onWait was told about.
 const waits: WorkspaceRuntimePendingCall[] = [];
 // Each run onPaused was told about, with the session events and host calls the run had
-// made by then.
+// made by then, and whether each call into its Dynamic Worker had ended.
 const pauses: Array<{
   exec: WorkspaceRuntimePausedExec;
   events: string[];
   calls: Record<string, number>;
+  evaluations: boolean[];
 }> = [];
+
+// Each run onResumed was told about, with the session events the run had made by then.
+const resumes: Array<{ exec: WorkspaceRuntimeResumedExec; events: string[] }> = [];
 // Each exit onDetachedExit was handed, as often as it was handed it.
 const exits: WorkspaceRuntimeExecExit[] = [];
 // Execs whose next onDetachedExit call throws, as a hook that couldn't
@@ -108,6 +113,45 @@ const sessionCounts = new Map<string, number>();
 
 // Paused closes held until the test lets them go, by execution id.
 const heldCloses = new Map<string, () => void>();
+
+// Each call into a watched backend's Dynamic Workers, by the `RUN` in its run's env, and whether
+// it has ended. One that never ends keeps the Durable Object in memory.
+const evaluations: Array<{ run: string; ended: boolean }> = [];
+
+// The Worker Loader, noting each `evaluate()` call in `evaluations`.
+function watchedLoader(loader: WorkerLoader): CodemodeBackendOptions["loader"] {
+  type Entrypoint = {
+    evaluate(
+      input: unknown,
+      host: unknown,
+      context: { env: Record<string, string> },
+    ): Promise<void>;
+  } & Partial<Disposable>;
+  return {
+    load(code) {
+      const worker = loader.load(code) as ReturnType<WorkerLoader["load"]> & Partial<Disposable>;
+      return {
+        getEntrypoint(name, options) {
+          const entrypoint = worker.getEntrypoint(name, options) as unknown as Entrypoint;
+          return {
+            evaluate(input: unknown, host: unknown, context: { env: Record<string, string> }) {
+              const evaluation = { run: context.env.RUN ?? "", ended: false };
+              evaluations.push(evaluation);
+              const done = entrypoint.evaluate(input, host, context);
+              const end = () => {
+                evaluation.ended = true;
+              };
+              done.then(end, end);
+              return done;
+            },
+            [Symbol.dispose]: () => entrypoint[Symbol.dispose]?.(),
+          };
+        },
+        [Symbol.dispose]: () => worker[Symbol.dispose]?.(),
+      };
+    },
+  };
+}
 
 function countCall(name: string): number {
   const count = (durableCalls.get(name) ?? 0) + 1;
@@ -395,6 +439,30 @@ const NETWORK_BACKEND = "codemode-network";
 const REPLAY_BACKEND = "codemode-replay";
 // A backend whose runs may stream only 8 KiB.
 const SMALL_STREAMS_BACKEND = "codemode-small-streams";
+// A backend whose calls into its Dynamic Workers are noted in `evaluations`.
+const WATCHED_BACKEND = "codemode-watched";
+
+// Set while a test needs a run's isolate not to start: the Worker Loader
+// refuses it ("load"), or its entrypoint fails before the runner gets to
+// run anything ("evaluate").
+let refuseLoads: "load" | "evaluate" | undefined;
+
+function refusableLoader(
+  loader: CodemodeBackendOptions["loader"],
+): CodemodeBackendOptions["loader"] {
+  return {
+    load(code) {
+      if (refuseLoads === "load") throw new Error("The loader refused the run.");
+      if (refuseLoads === "evaluate") {
+        const refused = {
+          evaluate: () => Promise.reject(new Error("The isolate refused the run.")),
+        };
+        return { getEntrypoint: () => refused } as unknown as ReturnType<typeof loader.load>;
+      }
+      return loader.load(code);
+    },
+  };
+}
 
 function codemodeBackend(
   env: Env,
@@ -412,8 +480,8 @@ function codemodeBackend(
   > = {},
 ) {
   return new CodemodeBackend({
-    loader: env.LOADER,
     ...overrides,
+    loader: refusableLoader(overrides.loader ?? env.LOADER),
     maxStdioBytes: overrides.maxStdioBytes ?? 64,
     maxCapabilityBytes: 1024,
     onWait: (call) => void waits.push(call),
@@ -422,6 +490,14 @@ function codemodeBackend(
         exec,
         events: sessionEvents.filter((item) => item.id === exec.id).map((item) => item.event),
         calls: Object.fromEntries(durableCalls),
+        evaluations: evaluations
+          .filter((evaluation) => evaluation.run === exec.id)
+          .map((evaluation) => evaluation.ended),
+      }),
+    onResumed: (exec) =>
+      void resumes.push({
+        exec,
+        events: sessionEvents.filter((item) => item.id === exec.id).map((item) => item.event),
       }),
     onDetachedExit: (exec) => {
       if (refuseExit.delete(exec.id)) throw new Error("the app is away");
@@ -567,6 +643,11 @@ export class HostDO extends DurableObject<Env> {
           maxStdioBytes: 4096,
         }),
         codemodeBackend(env, { id: SMALL_STREAMS_BACKEND, maxStreamBytes: 8192 }),
+        codemodeBackend(env, {
+          id: WATCHED_BACKEND,
+          loader: watchedLoader(env.LOADER),
+          onInterrupt: "replay",
+        }),
         fakeContainerBackend(),
       ],
     });
@@ -624,10 +705,10 @@ export class HostDO extends DurableObject<Env> {
     return handle.id;
   }
 
-  async getRuntime(id: string, resume?: "tail", network?: boolean) {
+  async getRuntime(id: string, resume?: "tail", network?: boolean, backend?: string) {
     try {
       const handle = await this.#workspace.runtime.getExec(id, {
-        backend: network === true ? NETWORK_BACKEND : "codemode",
+        backend: backend ?? (network === true ? NETWORK_BACKEND : "codemode"),
         encoding: "utf8",
         resume,
       });
@@ -674,11 +755,14 @@ export class HostDO extends DurableObject<Env> {
     onInterrupt?: "fail" | "restart" | "replay";
     timeoutMs?: number;
     metadata?: Record<string, string>;
+    backend?: string;
+    env?: Record<string, string>;
   }) {
     durableCalls.clear();
     waits.length = 0;
     const handle = await this.#workspace.runtime.exec(input.source, {
-      backend: "codemode",
+      backend: input.backend ?? "codemode",
+      env: input.env,
       id: input.id,
       onInterrupt: input.onInterrupt ?? "replay",
       timeoutMs: input.timeoutMs,
@@ -698,6 +782,14 @@ export class HostDO extends DurableObject<Env> {
 
   pauses(id: string) {
     return pauses.filter((pause) => pause.exec.id === id);
+  }
+
+  resumes(id: string) {
+    return resumes.filter((resume) => resume.exec.id === id);
+  }
+
+  evaluations(run: string) {
+    return evaluations.filter((evaluation) => evaluation.run === run);
   }
 
   // Runs source through the exec tool with `detach`, as an agent would,
@@ -775,6 +867,10 @@ export class HostDO extends DurableObject<Env> {
   }
 
   // Restart the object, as a deploy or crash would.
+  refuseLoads(refuse: "load" | "evaluate" | undefined) {
+    refuseLoads = refuse;
+  }
+
   restart(open?: string) {
     gateOpen = true;
     if (open !== undefined) opened.add(open);
@@ -803,8 +899,8 @@ export class HostDO extends DurableObject<Env> {
     return release !== undefined;
   }
 
-  killRuntime(id: string) {
-    return this.#workspace.runtime.killExec(id, { backend: "codemode" });
+  killRuntime(id: string, backend?: string) {
+    return this.#workspace.runtime.killExec(id, { backend: backend ?? "codemode" });
   }
 
   disposeRuntime(id: string) {
@@ -1038,6 +1134,7 @@ export default class extends WorkerEntrypoint<Env> {
           url.searchParams.get("id") ?? "missing",
           url.searchParams.get("resume") === "tail" ? "tail" : undefined,
           url.searchParams.has("network"),
+          url.searchParams.get("backend") ?? undefined,
         );
         return response.ok
           ? Response.json(response.result)
@@ -1059,6 +1156,12 @@ export default class extends WorkerEntrypoint<Env> {
         });
       }
 
+      if (url.pathname === "/refuse-loads") {
+        const refuse = url.searchParams.get("refuse");
+        await stub.refuseLoads(refuse === "load" || refuse === "evaluate" ? refuse : undefined);
+        return new Response(null, { status: 204 });
+      }
+
       if (url.pathname === "/durable-restart") {
         await stub.restart(url.searchParams.get("open") ?? undefined).catch(() => undefined);
         return new Response(null, { status: 204 });
@@ -1078,6 +1181,8 @@ export default class extends WorkerEntrypoint<Env> {
               onInterrupt?: "fail" | "restart" | "replay";
               timeoutMs?: number;
               metadata?: Record<string, string>;
+              backend?: string;
+              env?: Record<string, string>;
             },
           ),
         });
@@ -1085,6 +1190,14 @@ export default class extends WorkerEntrypoint<Env> {
 
       if (url.pathname === "/interrupt-pauses") {
         return Response.json(await stub.pauses(url.searchParams.get("id") ?? ""));
+      }
+
+      if (url.pathname === "/interrupt-resumes") {
+        return Response.json(await stub.resumes(url.searchParams.get("id") ?? ""));
+      }
+
+      if (url.pathname === "/evaluations") {
+        return Response.json(await stub.evaluations(url.searchParams.get("run") ?? ""));
       }
 
       if (url.pathname === "/interrupt-waits") {
@@ -1155,7 +1268,10 @@ export default class extends WorkerEntrypoint<Env> {
       }
 
       if (url.pathname === "/runtime-kill") {
-        await stub.killRuntime(url.searchParams.get("id") ?? "missing");
+        await stub.killRuntime(
+          url.searchParams.get("id") ?? "missing",
+          url.searchParams.get("backend") ?? undefined,
+        );
         return new Response(null, { status: 204 });
       }
 
