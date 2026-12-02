@@ -99,6 +99,8 @@ GET  /c/<name>/file/workspace/<path>   octet-stream of /workspace/<path>
 POST /c/<name>/exec                    { source, input?, cwd?, env?, stdin? }
                                        cwd defaults to /workspace
                                        → JSON { status, exitCode, stdout, stderr, value }
+GET  /c/<name>/pending                 JSON list of calls waiting for an answer
+POST /c/<name>/respond                 { id, callId, answer } answers one
 ```
 
 ## Run it locally
@@ -141,6 +143,28 @@ environment is never exposed), and `stdin` is readable through
 `process.stdin`. `console.log` / `console.error` and
 `process.stdout` / `process.stderr` writes come back as the result's
 `stdout` and `stderr`.
+
+## Waiting for an answer
+
+The backend provides a `codemode:approval` module. Its `ask(question)` function waits in `ctx.interrupt()` until someone answers. Start a run that asks a question in one terminal. The request stays open until the run ends:
+
+```sh
+curl -X POST http://127.0.0.1:8787/c/demo/exec \
+  -H 'content-type: application/json' \
+  -d '{"source":"import { ask } from \"codemode:approval\";\nexport default async () => `answered: ${await ask(\"ship it?\")}`;"}'
+```
+
+The backend releases the run's isolate while it waits. In another terminal, list the waiting call and answer it:
+
+```sh
+curl http://127.0.0.1:8787/c/demo/pending
+
+curl -X POST http://127.0.0.1:8787/c/demo/respond \
+  -H 'content-type: application/json' \
+  -d '{"id":"<id>","callId":"<callId>","answer":"yes"}'
+```
+
+The run starts again from the top. This time `ask()` returns `"yes"`, and the first request returns `"value": "answered: yes"`. The backend's `onResumed` hook logs the resume in the `wrangler dev` output. See [Waiting for an answer](../../docs/17_isolate_javascript.md#waiting-for-an-answer).
 
 ## Layout
 

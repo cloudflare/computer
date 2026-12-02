@@ -1951,9 +1951,9 @@ describe("interrupts", () => {
     return (await response.json()) as { ok: boolean; code?: string };
   }
 
-  async function result(id: string) {
+  async function result(id: string, backend = "codemode") {
     const response = await SELF.fetch(
-      `https://example.test/runtime-get?id=${encodeURIComponent(id)}`,
+      `https://example.test/runtime-get?id=${encodeURIComponent(id)}&backend=${backend}`,
     );
     return (await response.json()) as {
       status: string;
@@ -1969,6 +1969,18 @@ describe("interrupts", () => {
       number
     >;
   }
+
+  // The calls the host made into a run's Dynamic Workers, on the watched backend, and whether
+  // each has ended.
+  async function evaluations(id: string) {
+    const response = await SELF.fetch(
+      `https://example.test/evaluations?run=${encodeURIComponent(id)}`,
+    );
+    return ((await response.json()) as Array<{ ended: boolean }>).map((call) => call.ended);
+  }
+
+  // Starts a run on the watched backend, which notes its calls into Dynamic Workers.
+  const watched = (id: string) => ({ backend: "codemode-watched", env: { RUN: id } });
 
   const approval = `
     import { approve, tick } from "codemode:test-host";
@@ -2200,6 +2212,38 @@ describe("interrupts", () => {
       event.startsWith("dispose"),
     );
     expect(disposals).toEqual(["dispose build/main paused", "dispose build/main completed"]);
+  });
+
+  it("doesn't dispose an object again when the released isolate lets go of it", async () => {
+    await start(
+      "objects-using",
+      `
+        import { approve } from "codemode:test-host";
+        import { createJob } from "codemode:test-jobs";
+        export default async function () {
+          const job = await createJob("build");
+          await using run = await job.start("main");
+          await approve("deploy");
+          return await run.wait();
+        }
+      `,
+      watched("objects-using"),
+    );
+    const call = await waitingCall("objects-using");
+    // The released isolate's wait fails, so its `await using` lets go of the object.
+    await vi.waitFor(async () => expect(await evaluations("objects-using")).toEqual([true]), {
+      timeout: 2000,
+    });
+    await respond("objects-using", call.callId, { ok: true });
+    expect(await result("objects-using", "codemode-watched")).toMatchObject({
+      status: "completed",
+      value: { id: "build/main", status: "done" },
+    });
+    // Closed once when the run paused, and once by the resumed run's `await using`.
+    const disposals = (await sessionEvents("objects-using")).filter((event) =>
+      event.startsWith("dispose"),
+    );
+    expect(disposals).toEqual(["dispose build/main paused", "dispose build/main disposed"]);
   });
 
   it("replays a stream read before a wait, and streams the rest live after it", async () => {
@@ -2656,6 +2700,197 @@ describe("interrupts", () => {
     ]);
     await respond("pause-twice", second.callId, { v: "second" });
     expect(await result("pause-twice")).toMatchObject({ status: "completed" });
+  });
+
+  // What onResumed heard about a run, with the session events it had made by then.
+  async function resumes(id: string) {
+    const response = await SELF.fetch(
+      `https://example.test/interrupt-resumes?id=${encodeURIComponent(id)}`,
+    );
+    return (await response.json()) as Array<{
+      exec: { id: string; backend: string; metadata: Record<string, string> };
+      events: string[];
+    }>;
+  }
+
+  it("tells onResumed when its answer starts a released run again", async () => {
+    await start("resume-hook", session, { metadata: { conversation: "c5" } });
+    const call = await waitingCall("resume-hook");
+    // Released: its scope has closed.
+    await vi.waitFor(async () => expect(await sessionEvents("resume-hook")).toContain("closed 1"));
+    expect(await resumes("resume-hook")).toEqual([]);
+    await respond("resume-hook", call.callId, { ok: true });
+    expect(await result("resume-hook")).toMatchObject({ status: "completed" });
+    // Heard before the resumed run made its first call.
+    expect(await resumes("resume-hook")).toEqual([
+      {
+        exec: { id: "resume-hook", backend: "codemode", metadata: { conversation: "c5" } },
+        events: ["start 1", "approve", "close paused 1", "closed 1"],
+      },
+    ]);
+  });
+
+  it("tells onResumed once, when the last of a run's waiting calls is answered", async () => {
+    await start(
+      "resume-last",
+      `
+        import { approveLater } from "codemode:test-host";
+        export default async () => Promise.all([approveLater("one"), approveLater("two")]);
+      `,
+    );
+    const first = await waitingCall("resume-last");
+    const second = await waitingCall("resume-last", first.callId);
+    await respond("resume-last", first.callId, 1);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(await resumes("resume-last")).toEqual([]);
+    await respond("resume-last", second.callId, 2);
+    expect(await result("resume-last")).toMatchObject({ status: "completed", value: [1, 2] });
+    expect(await resumes("resume-last")).toHaveLength(1);
+  });
+
+  it("tells onResumed when the answer arrived while the run was being released", async () => {
+    await start(
+      "resume-early",
+      `
+        import { approve, slowTick } from "codemode:test-host";
+        export default async () => Promise.all([slowTick(500, "early"), approve("x")]);
+      `,
+    );
+    const call = await waitingCall("resume-early");
+    await respond("resume-early", call.callId, { ok: true });
+    expect(await result("resume-early")).toMatchObject({ status: "completed" });
+    expect(await resumes("resume-early")).toHaveLength(1);
+  });
+
+  it("tells onResumed when a run waiting across a restart is answered", async () => {
+    await start("resume-restart", approval);
+    await waitingCall("resume-restart");
+    await SELF.fetch("https://example.test/durable-restart", { method: "POST" });
+    const call = await waitingCall("resume-restart");
+    expect(await resumes("resume-restart")).toEqual([]);
+    await respond("resume-restart", call.callId, { ok: true });
+    expect(await result("resume-restart")).toMatchObject({ status: "completed" });
+    expect(await resumes("resume-restart")).toHaveLength(1);
+  });
+
+  it("tells onResumed nothing when the answered run can't start again", async () => {
+    await start("resume-refused", approval);
+    const call = await waitingCall("resume-refused");
+    await SELF.fetch("https://example.test/refuse-loads?refuse=load");
+    try {
+      await respond("resume-refused", call.callId, { ok: true });
+      const settled = await result("resume-refused");
+      expect(settled.status).toBe("failed");
+      expect(settled.stderr).toContain("The loader refused the run.");
+    } finally {
+      await SELF.fetch("https://example.test/refuse-loads?refuse=");
+    }
+    expect(await resumes("resume-refused")).toEqual([]);
+  });
+
+  it("tells onResumed nothing when the answered run's isolate fails before it runs", async () => {
+    await start("resume-refused-evaluate", approval);
+    const call = await waitingCall("resume-refused-evaluate");
+    await SELF.fetch("https://example.test/refuse-loads?refuse=evaluate");
+    try {
+      await respond("resume-refused-evaluate", call.callId, { ok: true });
+      const settled = await result("resume-refused-evaluate");
+      expect(settled.status).toBe("failed");
+      expect(settled.stderr).toContain("The isolate refused the run.");
+    } finally {
+      await SELF.fetch("https://example.test/refuse-loads?refuse=");
+    }
+    expect(await resumes("resume-refused-evaluate")).toEqual([]);
+  });
+
+  it("tells onResumed when a restart cut short the release its answer arrived during", async () => {
+    await start("resume-restart-releasing", session, { metadata: { holdClose: "1" } });
+    const call = await waitingCall("resume-restart-releasing");
+    // Its scope's close is held, so it's still being released when the answer comes.
+    await vi.waitFor(async () =>
+      expect(await sessionEvents("resume-restart-releasing")).toContain("close paused 1"),
+    );
+    await respond("resume-restart-releasing", call.callId, { ok: true });
+    await SELF.fetch("https://example.test/durable-restart", { method: "POST" });
+    expect(await result("resume-restart-releasing")).toMatchObject({ status: "completed" });
+    expect(await resumes("resume-restart-releasing")).toHaveLength(1);
+  });
+
+  it("tells onResumed nothing about a run killed while it waits", async () => {
+    await start("resume-kill", approval);
+    await waitingCall("resume-kill");
+    await SELF.fetch("https://example.test/runtime-kill?id=resume-kill", { method: "POST" });
+    expect(await result("resume-kill")).toMatchObject({ status: "cancelled" });
+    expect(await resumes("resume-kill")).toEqual([]);
+  });
+
+  it("ends the call into its Dynamic Worker once it's released, and resumes with the answer", async () => {
+    await start("watch-release", approval, watched("watch-release"));
+    const call = await waitingCall("watch-release");
+    // Nothing is left open in the object while the run waits.
+    await vi.waitFor(async () => expect(await evaluations("watch-release")).toEqual([true]), {
+      timeout: 2000,
+    });
+    await respond("watch-release", call.callId, { ok: true });
+    expect(await result("watch-release", "codemode-watched")).toMatchObject({
+      status: "completed",
+      stdout: "before 1\nafter true\n",
+      value: { ok: true },
+    });
+    expect(await calls()).toEqual({ a: 1, "ask:deploy": 2, "answered:deploy": 1 });
+    expect(await evaluations("watch-release")).toEqual([true, true]);
+  });
+
+  it("ends the call into its Dynamic Worker when a call reached the host while it was released", async () => {
+    await start(
+      "watch-held",
+      `
+        import { approve } from "codemode:test-host";
+        export default async () => (await Promise.all([approve("one"), approve("two")])).map((a) => a.v);
+      `,
+      watched("watch-held"),
+    );
+    const first = await waitingCall("watch-held");
+    await vi.waitFor(async () => expect(await evaluations("watch-held")).toEqual([true]), {
+      timeout: 2000,
+    });
+    await respond("watch-held", first.callId, { v: "first" });
+    const second = await waitingCall("watch-held", first.callId);
+    await vi.waitFor(async () => expect(await evaluations("watch-held")).toEqual([true, true]), {
+      timeout: 2000,
+    });
+    await respond("watch-held", second.callId, { v: "second" });
+    expect(await result("watch-held", "codemode-watched")).toMatchObject({
+      status: "completed",
+      value: ["first", "second"],
+    });
+    expect(await calls()).toEqual({
+      "ask:one": 2,
+      "answered:one": 1,
+      "ask:two": 2,
+      "answered:two": 1,
+    });
+  });
+
+  it("ends the call into its Dynamic Worker when it's killed while it waits", async () => {
+    await start(
+      "watch-kill",
+      `
+        import { approve, slowTick } from "codemode:test-host";
+        // Killed while slowTick is in flight, so the run hasn't been released yet.
+        export default async () =>
+          Promise.all([slowTick(1000, "slow").catch(() => "stopped"), approve("x")]);
+      `,
+      watched("watch-kill"),
+    );
+    await waitingCall("watch-kill");
+    await SELF.fetch("https://example.test/runtime-kill?id=watch-kill&backend=codemode-watched", {
+      method: "POST",
+    });
+    expect(await result("watch-kill", "codemode-watched")).toMatchObject({ status: "cancelled" });
+    await vi.waitFor(async () => expect(await evaluations("watch-kill")).toEqual([true]), {
+      timeout: 2000,
+    });
   });
 
   it("throws in a run that can't be released", async () => {

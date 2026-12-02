@@ -333,6 +333,21 @@ export function answerCall(
   return waiting;
 }
 
+/**
+ * Whether a run has a call that was answered, which the run hasn't made
+ * again since: it's to start again for its answers.
+ */
+export function hasAnsweredCall(db: Database, backend: string, id: string): boolean {
+  return (
+    db.one(
+      `SELECT 1 AS answered FROM workspace_runtime_journal
+       WHERE backend = ? AND execution_id = ? AND state = 'answered' LIMIT 1`,
+      backend,
+      id,
+    ) !== undefined
+  );
+}
+
 /** Every call of this backend's runs that's waiting for an answer. */
 export function waitingCalls(db: Database, backend: string, id?: string): WaitingCall[] {
   // One run's calls, when it's given, without reading every other run's.

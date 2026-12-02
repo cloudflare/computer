@@ -225,11 +225,14 @@ Each entry from `pending()` includes a `paused` boolean. It is `false` while the
 
 Once none of its calls are waiting, the run replays to the call and the function runs again with the same `callId`. This time `interrupt()` returns the answer straight away, and the function carries on. Anything it does before `interrupt()` runs twice, so keep that part safe to repeat. A waiting run survives a deploy like any interrupted run, and `killExec()` ends one.
 
+Pass an `onResumed` callback to the backend to hear when a waiting run starts again, for example to reconnect resources serving its host calls. It receives `{ id, backend, metadata }` after the last waiting call gets an answer, no matter how that answer arrived, and the isolate restarts. It fires before the run makes its next host call. The run does not wait for an async `onResumed` callback to settle, so the next host call can arrive before setup finishes. Handlers serving those calls should await their own setup, for example when initializing a scoped context. The backend calls `onResumed` at least once when a run starts again, and can call it more than once for the same answers. If the Durable Object restarts before the run reaches the answered call, the run restarts and the backend calls `onResumed` again. Treat it as a wake-up, not a count of resumes.
+
 - A call can interrupt once. A second `interrupt()` in the same call throws.
 - Only a run with `onInterrupt: "replay"` can wait. Anywhere else, `interrupt()` throws, so a Workspace with modules that interrupt should make `"replay"` its backend's default.
 - A run is released once each call in flight has finished or is waiting too, and those waits are answered together. A call the run makes after the first interrupt is held until it resumes, so a call that interrupts straight away can leave the next one to wait for a later round.
 - `respond()` throws `ENOTWAITING` for a call that isn't waiting, such as one already answered, so answering twice changes nothing.
 - Every answer replays the run from the top.
+- Once a waiting run releases its isolate, it holds nothing open in the Durable Object. The runtime can evict the Durable Object while the run waits. Pending calls inside the stopped isolate fail with a cancellation error, and the backend never journals that error. When the run resumes, it gets the real answer. If code catches that error and keeps running, for example by awaiting a timer, it keeps the isolate call open and holds the Durable Object in memory until it returns.
 
 ### Detaching a run that waits
 
@@ -605,7 +608,8 @@ import { clone, push } from "codemode:git";
 export default async function () {
   const { remote } = await get("site");
   const { plaintext } = await createToken("site", "write", "15m");
-  const headers = { Authorization: `Bearer ${plaintext}` };
+  // The plaintext ends in an `?expires=` hint that isn't part of the token.
+  const headers = { Authorization: `Bearer ${plaintext.split("?expires=")[0]}` };
   await clone({ url: remote, dir: "site", headers });
   // ...change and commit files...
   return push({ dir: "site", ref: "main", headers });
