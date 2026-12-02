@@ -146,7 +146,7 @@ environment is never exposed), and `stdin` is readable through
 
 ## Waiting for an answer
 
-The backend gives code a `codemode:approval` module whose `ask(question)` waits in `ctx.interrupt()` until someone answers. Start a run that asks, in one terminal. Its request stays open until the run ends:
+The backend provides a `codemode:approval` module. Its `ask(question)` function waits in `ctx.interrupt()` until someone answers. Start a run that asks a question in one terminal. The request stays open until the run ends:
 
 ```sh
 curl -X POST http://127.0.0.1:8787/c/demo/exec \
@@ -154,7 +154,7 @@ curl -X POST http://127.0.0.1:8787/c/demo/exec \
   -d '{"source":"import { ask } from \"codemode:approval\";\nexport default async () => `answered: ${await ask(\"ship it?\")}`;"}'
 ```
 
-While it waits, its isolate is released. In another terminal, find the waiting call and answer it:
+The backend releases the run's isolate while it waits. In another terminal, list the waiting call and answer it:
 
 ```sh
 curl http://127.0.0.1:8787/c/demo/pending
@@ -164,7 +164,7 @@ curl -X POST http://127.0.0.1:8787/c/demo/respond \
   -d '{"id":"<id>","callId":"<callId>","answer":"yes"}'
 ```
 
-The run starts again from the top, `ask()` returns `"yes"` this time, and the first request's result has `"value": "answered: yes"`. The backend's `onResumed` logs that the run started again in the `wrangler dev` output. See [Waiting for an answer](../../docs/17_isolate_javascript.md#waiting-for-an-answer).
+The run starts again from the top. This time `ask()` returns `"yes"`, and the first request returns `"value": "answered: yes"`. The backend's `onResumed` hook logs the resume in the `wrangler dev` output. See [Waiting for an answer](../../docs/17_isolate_javascript.md#waiting-for-an-answer).
 
 ## Layout
 
