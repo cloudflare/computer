@@ -128,5 +128,24 @@
     "request": {
       "type": "close"
     }
+  },
+  {
+    "name": "begin-detach",
+    "request": {
+      "type": "begin",
+      "id": "x2",
+      "root": "/workspace",
+      "lock": true,
+      "lockTimeoutMs": 60000,
+      "detachMs": 600000
+    }
+  },
+  {
+    "name": "reattach",
+    "request": {
+      "type": "reattach",
+      "stdoutFrom": 1234,
+      "stderrFrom": 0
+    }
   }
 ]

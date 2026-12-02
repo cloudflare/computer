@@ -18,6 +18,13 @@ export type { SyncFs } from "./fs";
 export { ensureRemoteExec, type Arch, type RemoteExecBinaries } from "./install";
 export { PROTOCOL } from "./messages";
 export {
+  DEFAULT_DETACH_MS,
+  DEFAULT_RETRY_MS,
+  isDisconnect,
+  type ReattachEvent,
+  type ReattachOptions,
+} from "./reattach";
+export {
   createExecModule,
   EXEC_DESCRIPTION,
   type ExecModuleOptions,

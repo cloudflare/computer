@@ -1,0 +1,201 @@
+/**
+ * Reattaching to a command that outlived its execs (protocol 2): when the target's calls break,
+ * typically because the sandbox's Durable Object was reset by a deploy, the container's keeper still
+ * runs the command and spools its output. `remoteExec()` then starts `remote-exec session --attach`
+ * and a new `remote-exec run` through a fresh `target.exec()`, asks for the output from the bytes
+ * it already delivered, and carries on: callers see one uninterrupted stdout and stderr and the
+ * command's real exit code.
+ */
+import { hex } from "./fs";
+import { PROTOCOL } from "./messages";
+import { RemoteExecError, SessionClient } from "./session";
+import { startProcess, type ExecTarget, type ResolvedProcess } from "./target";
+
+export interface ReattachOptions {
+  /** How long the container keeps a command nobody is attached to. Default 10 minutes. */
+  detachMs?: number;
+  /** How long to keep trying to reattach after a disconnect. Default 2 minutes. */
+  retryMs?: number;
+  /**
+   * The target for each reattach. A stub to a reset Durable Object can stay broken, so a host
+   * that can should mint a new one here. Defaults to the config's target.
+   */
+  target?: () => ExecTarget | Promise<ExecTarget>;
+  /** Which errors mean "the target's call broke, the container may be fine". */
+  isDisconnect?: (error: unknown) => boolean;
+  /** Called before each reattach attempt, for logs. */
+  onReattach?: (event: ReattachEvent) => void;
+}
+
+export interface ReattachEvent {
+  attempt: number;
+  error: unknown;
+  stdoutFrom: number;
+  stderrFrom: number;
+}
+
+export const DEFAULT_DETACH_MS = 10 * 60 * 1000;
+export const DEFAULT_RETRY_MS = 2 * 60 * 1000;
+
+const DISCONNECTS = [
+  "Network connection lost",
+  "disconnected prematurely",
+  "abortAllDurableObjects",
+  "Durable Object reset",
+  "Durable Object's code has been updated",
+  "was reset",
+  "broken stub",
+];
+
+export function isDisconnect(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return DISCONNECTS.some((m) => message.includes(m));
+}
+
+/**
+ * One stream as callers see it, fed by one attachment's stream after another. `delivered` counts
+ * the bytes handed to the caller, which is where a reattach resumes.
+ */
+export class Stitch {
+  delivered = 0;
+  readonly stream: ReadableStream<Uint8Array>;
+  #controller!: ReadableStreamDefaultController<Uint8Array>;
+  #waiters: (() => void)[] = [];
+  #gen = 0;
+  #reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  #cancelled = false;
+  #done = false;
+
+  constructor() {
+    this.stream = new ReadableStream<Uint8Array>({
+      start: (c) => {
+        this.#controller = c;
+      },
+      pull: () => this.#wake(),
+      cancel: () => {
+        this.#cancelled = true;
+        this.#wake();
+      },
+    });
+  }
+
+  #wake(): void {
+    for (const w of this.#waiters.splice(0)) w();
+  }
+
+  /** Copy `source` to the caller until it ends (resolves) or breaks (rejects). */
+  async feed(source: ReadableStream<Uint8Array>): Promise<void> {
+    const gen = ++this.#gen;
+    const reader = source.getReader();
+    this.#reader = reader;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (gen !== this.#gen) return;
+      if (done) return;
+      // A caller that stopped reading still lets the command finish: drop the bytes.
+      if (this.#cancelled) continue;
+      this.#controller.enqueue(value);
+      this.delivered += value.byteLength;
+      while (!this.#cancelled && gen === this.#gen && (this.#controller.desiredSize ?? 1) <= 0)
+        await new Promise<void>((resolve) => this.#waiters.push(resolve));
+    }
+  }
+
+  /** Stop the current feed: nothing it reads from now on reaches the caller. */
+  detach(): void {
+    this.#gen++;
+    this.#wake();
+    void this.#reader?.cancel().catch(() => undefined);
+    this.#reader = undefined;
+  }
+
+  close(): void {
+    if (this.#done) return;
+    this.#done = true;
+    if (!this.#cancelled) {
+      try {
+        this.#controller.close();
+      } catch {
+        // Already closed or errored.
+      }
+    }
+  }
+
+  error(e: unknown): void {
+    if (this.#done) return;
+    this.#done = true;
+    try {
+      this.#controller.error(e);
+    } catch {
+      // Already closed or errored.
+    }
+  }
+}
+
+export interface Attachment {
+  session: SessionClient;
+  run: ResolvedProcess;
+  pid: number;
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Reattach to job `id` until it works, `gone` says the job is no more, or `retryMs` passes. Each
+ * attempt is a fresh `target.exec()` for the session and one for `run`.
+ */
+export async function reattach(
+  id: string,
+  agentPath: string,
+  defaultTarget: ExecTarget,
+  options: ReattachOptions,
+  streams: { stdout: "pipe" | "ignore"; stderr: "pipe" | "ignore" },
+  from: () => { stdoutFrom: number; stderrFrom: number },
+  cause: unknown,
+): Promise<Attachment> {
+  const deadline = Date.now() + (options.retryMs ?? DEFAULT_RETRY_MS);
+  let last = cause;
+  for (let attempt = 1; ; attempt++) {
+    const offsets = from();
+    options.onReattach?.({ attempt, error: last, ...offsets });
+    let session: SessionClient | undefined;
+    try {
+      const target = options.target ? await options.target() : defaultTarget;
+      session = await SessionClient.start(target, agentPath, id, { attach: true });
+      const r = await session.request({ type: "reattach", ...offsets }, "reattached");
+      if (r.protocol !== PROTOCOL)
+        throw new RemoteExecError("protocol", `the keeper speaks protocol ${r.protocol}`);
+      const run = await startProcess(
+        target,
+        [agentPath, "run", "--session", id, "--token", hex(r.token)],
+        streams,
+      );
+      const { pid } = await session.request({ type: "awaitStart" }, "started");
+      return { session, run, pid };
+    } catch (error) {
+      session?.abort();
+      if (
+        error instanceof RemoteExecError &&
+        (error.code === "gone" || error.code === "protocol")
+      ) {
+        throw new RemoteExecError(
+          error.code,
+          `exec: the command is lost after its sandbox restarted (${errorText(cause)}): ${error.message}`,
+          error.errno,
+        );
+      }
+      last = error;
+      if (Date.now() >= deadline) {
+        throw new RemoteExecError(
+          "reattach",
+          `exec: couldn't reattach to the command after its sandbox restarted (${errorText(cause)}): ${errorText(error)}`,
+        );
+      }
+      await sleep(Math.min(200 * 2 ** attempt, 5_000));
+    }
+  }
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}

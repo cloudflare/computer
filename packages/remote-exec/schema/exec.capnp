@@ -8,7 +8,8 @@
 
 @0xf207ac577c32e5f0;
 
-const protocolVersion :UInt16 = 1;
+# 2: Begin.detachMs, Reattach/Reattached (commands that outlive the call's execs).
+const protocolVersion :UInt16 = 2;
 
 struct Entry {
   path   @0 :Text;          # relative to the root, "/"-separated, no "..", no leading "/"
@@ -76,6 +77,7 @@ struct Request {
     signal     @6 :UInt8;
     pull       @7 :Void;
     close      @8 :Void;
+    reattach   @9 :Reattach;  # first request on `session --attach`, instead of Begin
   }
 
   struct Begin {
@@ -84,6 +86,15 @@ struct Request {
     lock          @2 :Bool;
     lockTimeoutMs @3 :UInt32;
     protocol      @4 :UInt16;
+    detachMs      @5 :UInt32;  # 0: the command dies with the call (protocol 1). Otherwise a keeper
+                               # owns it, spools its output, and waits this long for a reattach
+                               # after the host goes; the command gets /dev/null as stdin.
+  }
+
+  struct Reattach {
+    protocol   @0 :UInt16;
+    stdoutFrom @1 :UInt64;    # bytes of stdout the host already has; the spool resumes there
+    stderrFrom @2 :UInt64;
   }
 
   struct Push {
@@ -113,6 +124,18 @@ struct Response {
     pullEnd    @8 :Report;
     error      @9 :Error;
     closed     @10 :Void;
+    reattached @11 :Reattached;
+  }
+
+  struct Reattached {
+    protocol     @0 :UInt16;
+    version      @1 :Text;
+    token        @2 :Data;    # 16 bytes, for `remote-exec run`, then awaitStart, as after prepared
+    pid          @3 :UInt32;
+    exited       @4 :Bool;
+    exitCode     @5 :Int32;
+    stdoutLength @6 :UInt64;  # spooled so far
+    stderrLength @7 :UInt64;
   }
 
   struct Begun {
@@ -123,7 +146,7 @@ struct Response {
   }
 
   struct Error {
-    code    @0 :Text;        # protocol, busy, attach-timeout, spawn, io, limit
+    code    @0 :Text;        # protocol, busy, attach-timeout, spawn, io, limit, gone
     message @1 :Text;
     errno   @2 :Int32;
   }

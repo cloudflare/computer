@@ -275,7 +275,7 @@ describe("what the host sends", () => {
           if (r.type === "begin")
             await s.send({
               type: "begun",
-              protocol: 1,
+              protocol: 2,
               version: "f",
               arch: "x86_64",
               lockWaitMs: 0,
@@ -447,7 +447,7 @@ describe("a session that misbehaves", () => {
       for (;;) {
         const r = await s.next();
         if (r?.type === "begin")
-          await s.send({ type: "begun", protocol: 1, version: "", arch: "", lockWaitMs: 0 });
+          await s.send({ type: "begun", protocol: 2, version: "", arch: "", lockWaitMs: 0 });
         if (r?.type === "prepare") await s.send({ type: "prepared", token: new Uint8Array(16) });
         if (r?.type === "awaitStart")
           return s.send({ type: "error", code: "spawn", message: "nope: No such file", errno: 2 });

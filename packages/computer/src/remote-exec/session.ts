@@ -39,8 +39,18 @@ export class SessionClient {
     if (process.stderr) void this.#collectLogs(process.stderr);
   }
 
-  static async start(target: ExecTarget, agentPath: string, id: string): Promise<SessionClient> {
-    const process = await startProcess(target, [agentPath, "session", "--id", id], {
+  /**
+   * Start `remote-exec session`. With `attach`, a session for a command a keeper already has
+   * (protocol 2): its first request is `reattach`, and a container without it answers `gone`.
+   */
+  static async start(
+    target: ExecTarget,
+    agentPath: string,
+    id: string,
+    options: { attach?: boolean } = {},
+  ): Promise<SessionClient> {
+    const argv = [agentPath, "session", "--id", id, ...(options.attach ? ["--attach"] : [])];
+    const process = await startProcess(target, argv, {
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
@@ -100,6 +110,16 @@ export class SessionClient {
     } finally {
       this.abort();
     }
+  }
+
+  /**
+   * End a detachable session for good: to a keeper, stdin closing only means "detached", so send
+   * Close first (it kills the command if it still runs), without waiting for the answer.
+   */
+  terminate(): void {
+    if (this.#closed) return;
+    void this.#writer.write(encodeRequest({ type: "close" })).catch(() => undefined);
+    this.abort();
   }
 
   /**

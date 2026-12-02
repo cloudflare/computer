@@ -135,5 +135,19 @@
     "response": {
       "type": "closed"
     }
+  },
+  {
+    "name": "reattached",
+    "response": {
+      "type": "reattached",
+      "protocol": 2,
+      "version": "remote-exec 0.11.2 protocol 2 sha256:00",
+      "token": "000102030405060708090a0b0c0d0e0f",
+      "pid": 42,
+      "exited": true,
+      "exitCode": 7,
+      "stdoutLength": 1234,
+      "stderrLength": 5
+    }
   }
 ]

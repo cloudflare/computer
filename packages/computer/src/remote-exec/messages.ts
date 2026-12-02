@@ -8,7 +8,7 @@
 import * as $ from "capnp-es";
 import * as S from "./capnp/exec";
 
-export const PROTOCOL = 1;
+export const PROTOCOL = 2;
 
 export class ProtocolError extends Error {
   override name = "ProtocolError";
@@ -50,7 +50,17 @@ export interface Report {
 }
 
 export type Request =
-  | { type: "begin"; id: string; root: string; lock: boolean; lockTimeoutMs: number }
+  | {
+      type: "begin";
+      id: string;
+      root: string;
+      lock: boolean;
+      lockTimeoutMs: number;
+      /** Keep the command this long after the host goes, for a reattach; 0 or absent: don't. */
+      detachMs?: number;
+    }
+  /** The first request on `remote-exec session --id <id> --attach`. */
+  | { type: "reattach"; stdoutFrom: number; stderrFrom: number }
   | {
       type: "push";
       selection: Selection;
@@ -78,7 +88,18 @@ export type Response =
   | { type: "chunk"; index: number; data: Uint8Array; last: boolean }
   | { type: "pullEnd"; report: Report }
   | { type: "error"; code: string; message: string; errno: number }
-  | { type: "closed" };
+  | { type: "closed" }
+  | {
+      type: "reattached";
+      protocol: number;
+      version: string;
+      token: Uint8Array;
+      pid: number;
+      exited: boolean;
+      exitCode: number;
+      stdoutLength: number;
+      stderrLength: number;
+    };
 
 const MAX_PATH = 4096;
 const MAX_LIST = 1_000_000;
@@ -144,6 +165,15 @@ export function encodeRequest(request: Request): Uint8Array {
       b.lock = request.lock;
       b.lockTimeoutMs = Math.max(0, Math.min(0xffffffff, Math.floor(request.lockTimeoutMs)));
       b.protocol = PROTOCOL;
+      if (request.detachMs)
+        b.detachMs = Math.max(0, Math.min(0xffffffff, Math.floor(request.detachMs)));
+      break;
+    }
+    case "reattach": {
+      const r = root._initReattach();
+      r.protocol = PROTOCOL;
+      r.stdoutFrom = BigInt(request.stdoutFrom);
+      r.stderrFrom = BigInt(request.stderrFrom);
       break;
     }
     case "push": {
@@ -336,6 +366,26 @@ export function decodeResponse(frame: Uint8Array): Response {
       }
       case S.Response.CLOSED:
         return { type: "closed" };
+      case S.Response.REATTACHED: {
+        const b = r.reattached;
+        const token = bytes(b.token);
+        if (token.byteLength !== 16) throw new ProtocolError("the token must be 16 bytes");
+        const length = (n: bigint, what: string) => {
+          if (n > BigInt(Number.MAX_SAFE_INTEGER)) throw new ProtocolError(`${what} is too large`);
+          return Number(n);
+        };
+        return {
+          type: "reattached",
+          protocol: b.protocol,
+          version: text(b.version, "version"),
+          token,
+          pid: b.pid,
+          exited: b.exited,
+          exitCode: b.exitCode,
+          stdoutLength: length(b.stdoutLength, "stdoutLength"),
+          stderrLength: length(b.stderrLength, "stderrLength"),
+        };
+      }
       default:
         throw new ProtocolError(`unknown response ${r.which()}`);
     }
