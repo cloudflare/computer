@@ -13,14 +13,37 @@ import { defineExec, type ExecToolOutput } from "@cloudflare/computer/tools/core
 
 // The exec tool calls this object has started, by call ID, each with a
 // digest of its source. Kept after the call's run is gone, so a call made
-// again late finds that its run ended rather than starting it over.
+// again late finds that its run ended rather than starting it over. Only
+// the last MAX_TOOL_CALLS are kept, ten times the runs the backend keeps.
+const MAX_TOOL_CALLS = 1000;
+
 class ToolCalls extends DurableObject<Env> {
+  #table() {
+    this.ctx.storage.sql.exec(
+      "CREATE TABLE IF NOT EXISTS example_tool_calls (call_id TEXT PRIMARY KEY, digest TEXT NOT NULL)",
+    );
+  }
+
   async toolCallSource(callId: string): Promise<string | null> {
-    return (await this.ctx.storage.get<string>(`tool-call:${callId}`)) ?? null;
+    this.#table();
+    const [row] = this.ctx.storage.sql
+      .exec<{ digest: string }>("SELECT digest FROM example_tool_calls WHERE call_id = ?", callId)
+      .toArray();
+    return row?.digest ?? null;
   }
 
   async recordToolCall(callId: string, digest: string): Promise<void> {
-    await this.ctx.storage.put(`tool-call:${callId}`, digest);
+    this.#table();
+    this.ctx.storage.sql.exec(
+      "INSERT OR REPLACE INTO example_tool_calls (call_id, digest) VALUES (?, ?)",
+      callId,
+      digest,
+    );
+    this.ctx.storage.sql.exec(
+      `DELETE FROM example_tool_calls WHERE rowid NOT IN
+         (SELECT rowid FROM example_tool_calls ORDER BY rowid DESC LIMIT ?)`,
+      MAX_TOOL_CALLS,
+    );
   }
 }
 
