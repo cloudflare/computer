@@ -173,7 +173,7 @@ export class RunSpec extends $.Struct {
   static readonly _capnp = {
     displayName: "RunSpec",
     id: "f1e42d5ef49dc613",
-    size: new $.ObjectSize(8, 5),
+    size: new $.ObjectSize(8, 4),
   };
   static _Env: $.ListCtor<RunSpec_EnvVar>;
   _adoptArgv(value: $.Orphan<$.List<string>>): void {
@@ -224,8 +224,8 @@ export class RunSpec extends $.Struct {
   }
   /**
    * "uid:gid" or ""
-   * With a keeper only (Begin.detachMs > 0), whose command otherwise gets /dev/null as stdin and
-   * its own stderr:
+   * With a keeper only (Begin.retentionMs > 0), whose command otherwise gets /dev/null as stdin
+   * and its own stderr:
    *
    */
   get user(): string {
@@ -234,37 +234,27 @@ export class RunSpec extends $.Struct {
   set user(value: string) {
     $.utils.setText(3, value, this);
   }
-  _adoptStdin(value: $.Orphan<$.Data>): void {
-    $.utils.adopt(value, $.utils.getPointer(4, this));
-  }
-  _disownStdin(): $.Orphan<$.Data> {
-    return $.utils.disown(this.stdin);
-  }
   /**
-   * fed to the command, then closed; at most 1 MiB
+   * run's stdin carries the command's, framed: chunks of a u32
+   * little-endian length and that many bytes, then a 0 length for the
+   * end. EOF without it is a disconnect, which leaves stdin open.
    *
    */
-  get stdin(): $.Data {
-    return $.utils.getData(4, this);
+  get stdin(): boolean {
+    return $.utils.getBit(0, this);
   }
-  _hasStdin(): boolean {
-    return !$.utils.isNull($.utils.getPointer(4, this));
-  }
-  _initStdin(length: number): $.Data {
-    return $.utils.initData(4, length, this);
-  }
-  set stdin(value: $.Data) {
-    $.utils.copyFrom(value, $.utils.getPointer(4, this));
+  set stdin(value: boolean) {
+    $.utils.setBit(0, value, this);
   }
   /**
    * stderr goes to stdout's pipe, so one spool keeps them interleaved
    *
    */
   get mergeStderr(): boolean {
-    return $.utils.getBit(0, this);
+    return $.utils.getBit(1, this);
   }
   set mergeStderr(value: boolean) {
-    $.utils.setBit(0, value, this);
+    $.utils.setBit(1, value, this);
   }
   toString(): string {
     return "RunSpec_" + super.toString();
@@ -481,14 +471,14 @@ export class Request_Begin extends $.Struct {
   }
   /**
    * 0: the command dies with the call (protocol 1). Otherwise a keeper
-   * owns it, spools its output, and waits this long for a reattach
-   * after the host goes; the command gets /dev/null as stdin.
+   * owns it, spools its output, and keeps it this long for a reattach
+   * after the host goes.
    *
    */
-  get detachMs(): number {
+  get retentionMs(): number {
     return $.utils.getUint32(8, this);
   }
-  set detachMs(value: number) {
+  set retentionMs(value: number) {
     $.utils.setUint32(8, value, this);
   }
   toString(): string {
@@ -938,6 +928,17 @@ export class Response_Reattached extends $.Struct {
   }
   set stderrLength(value: bigint) {
     $.utils.setUint64(24, value, this);
+  }
+  /**
+   * the command's framed stdin hasn't ended: what was in flight when
+   * the host went is lost, so it can't be carried on exactly
+   *
+   */
+  get stdinOpen(): boolean {
+    return $.utils.getBit(17, this);
+  }
+  set stdinOpen(value: boolean) {
+    $.utils.setBit(17, value, this);
   }
   toString(): string {
     return "Response_Reattached_" + super.toString();

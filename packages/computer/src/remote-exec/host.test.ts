@@ -6,7 +6,7 @@ import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { ExecSyncError, remoteExec, type RemoteExecConfig } from "./exec";
+import { ExecSyncError, remoteExec, stdinFrames, type RemoteExecConfig } from "./exec";
 import { ProtocolError } from "./messages";
 import { RemoteExecError } from "./session";
 import {
@@ -132,11 +132,12 @@ describe("what the host sends", () => {
     ]);
   });
 
-  it("aborts the session when the command's exit code can't be read, freeing its lock", async () => {
+  it("ends the session for good when the command's exit code can't be read, freeing its lock", async () => {
     const target = new FakeSessionTarget(
       async (s) => {
         await openNormally(s);
-        // An abort, not a close: the session's input just ends.
+        // To a keeper, input that just ends means "detached": Close ends the command too, unanswered.
+        expect(await s.next()).toMatchObject({ type: "close" });
         expect(await s.next()).toBeUndefined();
       },
       { exitError: new Error("connection lost") },
@@ -703,6 +704,47 @@ describe("pull against a misbehaving session", () => {
       await s.end();
     });
     expect(await (await remoteExec(config(target), ["x"])).exitCode).toBe(0);
+  });
+});
+
+describe("stdinFrames", () => {
+  const bytes = async (stream: ReadableStream<Uint8Array>) => [
+    ...new Uint8Array(await new Response(stream).arrayBuffer()),
+  ];
+
+  it("sends each chunk after its length, skips empty ones, and ends with a 0 length", async () => {
+    const source = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array([7, 8]));
+        controller.enqueue(new Uint8Array());
+        controller.enqueue(new Uint8Array([9]));
+        controller.close();
+      },
+    });
+    expect(await bytes(stdinFrames(source))).toEqual([2, 0, 0, 0, 7, 8, 1, 0, 0, 0, 9, 0, 0, 0, 0]);
+  });
+
+  it("takes the source only once read, and lets go of it at the end", async () => {
+    const source = new Blob(["x"]).stream();
+    const framed = stdinFrames(source);
+    // A command that never started never read it: the caller can still use it.
+    expect(source.locked).toBe(false);
+    expect(await bytes(framed)).toEqual([1, 0, 0, 0, 120, 0, 0, 0, 0]);
+    expect(source.locked).toBe(false);
+  });
+
+  it("ends a source that fails where it failed", async () => {
+    let pulls = 0;
+    const source = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          if (pulls++ === 0) controller.enqueue(new Uint8Array([1]));
+          else controller.error(new Error("broke"));
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    expect(await bytes(stdinFrames(source))).toEqual([1, 0, 0, 0, 1, 0, 0, 0, 0]);
   });
 });
 

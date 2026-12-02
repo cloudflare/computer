@@ -147,7 +147,8 @@
       "exited": true,
       "exitCode": 7,
       "stdoutLength": 1234,
-      "stderrLength": 5
+      "stderrLength": 5,
+      "stdinOpen": true
     }
   }
 ]

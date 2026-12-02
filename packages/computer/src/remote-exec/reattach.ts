@@ -1,5 +1,6 @@
 /**
- * Reattaching to a command that outlived its execs (protocol 2): when the target's calls break,
+ * Reattaching to a command that outlived its execs (protocol 2), which every command does: when
+ * the target's calls break,
  * typically because the sandbox's Durable Object was reset by a deploy, the container's keeper still
  * runs the command and spools its output. `remoteExec()` then starts `remote-exec session --attach`
  * and a new `remote-exec run` through a fresh `target.exec()`, asks for the output from the bytes
@@ -12,17 +13,21 @@ import { RemoteExecError, SessionClient } from "./session";
 import { startProcess, type ExecTarget, type ResolvedProcess } from "./target";
 
 export interface ReattachOptions {
-  /** How long the container keeps a command nobody is attached to. Default 10 minutes. */
-  detachMs?: number;
-  /** How long to keep trying to reattach after a disconnect. Default 2 minutes. */
-  retryMs?: number;
+  /**
+   * How long the container keeps a command nobody is attached to, and so how long to keep trying
+   * to reattach after a disconnect. Default 3 minutes.
+   */
+  retentionMs?: number;
   /**
    * The target for each reattach. A stub to a reset Durable Object can stay broken, so a host
    * that can should mint a new one here. Defaults to the config's target.
    */
   target?: () => ExecTarget | Promise<ExecTarget>;
-  /** Which errors mean "the target's call broke, the container may be fine". */
-  isDisconnect?: (error: unknown) => boolean;
+  /**
+   * Which errors mean "the target's call broke, the container may be fine": reconnect and carry
+   * on. Defaults to `isDisconnect()`.
+   */
+  shouldReconnect?: (error: unknown) => boolean;
   /** Called before each reattach attempt, for logs. */
   onReattach?: (event: ReattachEvent) => void;
 }
@@ -34,8 +39,23 @@ export interface ReattachEvent {
   stderrFrom: number;
 }
 
-export const DEFAULT_DETACH_MS = 10 * 60 * 1000;
-export const DEFAULT_RETRY_MS = 2 * 60 * 1000;
+export const DEFAULT_RETENTION_MS = 3 * 60 * 1000;
+
+/** `options.retentionMs`, checked: a command must outlive its execs for a while. */
+export function retentionMs(options: ReattachOptions): number {
+  const ms = options.retentionMs ?? DEFAULT_RETENTION_MS;
+  if (!Number.isFinite(ms) || ms < 1 || ms > 0xffffffff)
+    throw new RangeError("exec: reattach.retentionMs must be at least 1 and fit 32 bits");
+  return Math.floor(ms);
+}
+
+/** Before reattach attempt `attempt` + 1: exponential, capped, with full jitter. */
+export function backoff(attempt: number, random = Math.random): number {
+  return Math.floor(random() * Math.min(BACKOFF_BASE_MS * 2 ** attempt, BACKOFF_MAX_MS));
+}
+
+const BACKOFF_BASE_MS = 200;
+const BACKOFF_MAX_MS = 5_000;
 
 const DISCONNECTS = [
   "Network connection lost",
@@ -143,8 +163,10 @@ export interface Attachment {
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
- * Reattach to job `id` until it works, `gone` says the job is no more, or `retryMs` passes. Each
- * attempt is a fresh `target.exec()` for the session and one for `run`.
+ * Reattach to job `id` until it works, `gone` says the job is no more, or `retentionMs` passes,
+ * after which the keeper has let it go. Each attempt is a fresh `target.exec()` for the session
+ * and one for `run`. A command whose stdin hadn't ended is stopped: what was being written to it
+ * when the call broke is lost.
  */
 export async function reattach(
   id: string,
@@ -155,7 +177,7 @@ export async function reattach(
   from: () => { stdoutFrom: number; stderrFrom: number },
   cause: unknown,
 ): Promise<Attachment> {
-  const deadline = Date.now() + (options.retryMs ?? DEFAULT_RETRY_MS);
+  const deadline = Date.now() + retentionMs(options);
   let last = cause;
   for (let attempt = 1; ; attempt++) {
     const offsets = from();
@@ -167,6 +189,14 @@ export async function reattach(
       const r = await session.request({ type: "reattach", ...offsets }, "reattached");
       if (r.protocol !== PROTOCOL)
         throw new RemoteExecError("protocol", `the keeper speaks protocol ${r.protocol}`);
+      if (r.stdinOpen && !r.exited) {
+        // Closing ends the keeper, and the command with it.
+        await session.close().catch(() => undefined);
+        throw new RemoteExecError(
+          "stdin",
+          `exec: the command was stopped after its connection broke (${errorText(cause)}): its stdin was still open, and what was being written to it is lost. A command carries on after a restart once its stdin has ended.`,
+        );
+      }
       const run = await startProcess(
         target,
         [agentPath, "run", "--session", id, "--token", hex(r.token)],
@@ -177,14 +207,18 @@ export async function reattach(
     } catch (error) {
       session?.abort();
       // The keeper took this id, but its command never started: the caller may start it again.
-      if (error instanceof RemoteExecError && error.code === "unstarted") throw error;
+      if (
+        error instanceof RemoteExecError &&
+        (error.code === "unstarted" || error.code === "stdin")
+      )
+        throw error;
       if (
         error instanceof RemoteExecError &&
         (error.code === "gone" || error.code === "protocol")
       ) {
         throw new RemoteExecError(
           error.code,
-          `exec: the command is lost after its sandbox restarted (${errorText(cause)}): ${error.message}`,
+          `exec: the command is lost after its connection broke (${errorText(cause)}): ${error.message}`,
           error.errno,
         );
       }
@@ -192,10 +226,10 @@ export async function reattach(
       if (Date.now() >= deadline) {
         throw new RemoteExecError(
           "reattach",
-          `exec: couldn't reattach to the command after its sandbox restarted (${errorText(cause)}): ${errorText(error)}`,
+          `exec: couldn't reattach to the command after its connection broke (${errorText(cause)}): ${errorText(error)}`,
         );
       }
-      await sleep(Math.min(200 * 2 ** attempt, 5_000));
+      await sleep(Math.min(backoff(attempt), Math.max(0, deadline - Date.now())));
     }
   }
 }

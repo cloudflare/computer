@@ -54,8 +54,8 @@ struct Session {
     out: BufWriter<Box<dyn Write + Send>>,
     /// A write to the host failed: in a keeper, that's a detach, not an error.
     out_broken: bool,
-    /// Begin.detachMs: non-zero in a keeper.
-    detach_ms: u32,
+    /// Begin.retentionMs: non-zero in a keeper.
+    retention_ms: u32,
     job: Option<Arc<Job>>,
     /// Set by Reattach: where the next attached run's streams resume.
     reattach_from: Option<(u64, u64)>,
@@ -88,12 +88,12 @@ enum End {
 
 type Message = capnp::message::Reader<capnp::serialize::OwnedSegments>;
 
-fn detach_ms(message: &Message) -> u32 {
+fn retention_ms(message: &Message) -> u32 {
     message
         .get_root::<request::Reader>()
         .ok()
         .and_then(|r| match r.which().ok()? {
-            request::Which::Begin(b) => b.ok().map(|b| b.get_detach_ms()),
+            request::Which::Begin(b) => b.ok().map(|b| b.get_retention_ms()),
             _ => None,
         })
         .unwrap_or(0)
@@ -108,7 +108,7 @@ fn serve<R: BufRead>(session: &mut Session, input: &mut R, mut first: Option<Mes
                 Ok(Some(m)) => m,
                 Ok(None) => return End::Eof,
                 // A keeper's connection can be cut mid-message (superseded, or the host went).
-                Err(_) if session.detach_ms > 0 => return End::Eof,
+                Err(_) if session.retention_ms > 0 => return End::Eof,
                 Err(e) => {
                     log("bad-message", &e.to_string());
                     let _ = session.error(&Error::protocol(e.to_string()));
@@ -161,7 +161,7 @@ pub fn main(id: &str, attach: bool) -> i32 {
         id: id.to_string(),
         out: BufWriter::new(Box::new(io::stdout())),
         out_broken: false,
-        detach_ms: 0,
+        retention_ms: 0,
         job: None,
         reattach_from: None,
         root: None,
@@ -176,7 +176,7 @@ pub fn main(id: &str, attach: bool) -> i32 {
         running: None,
     };
     let mut stdin = BufReader::with_capacity(CHUNK + 4096, io::stdin());
-    // Begin decides: with detachMs, a keeper takes the call over and this process only relays.
+    // Begin decides: with retentionMs, a keeper takes the call over and this process only relays.
     let first = match capnp::serialize::try_read_message(&mut stdin, proto::reader_options()) {
         Ok(Some(m)) => m,
         Ok(None) => {
@@ -189,11 +189,11 @@ pub fn main(id: &str, attach: bool) -> i32 {
             return 1;
         }
     };
-    let detach = detach_ms(&first);
+    let detach = retention_ms(&first);
     if detach > 0 {
         return match keeper::split(id, stdin) {
             Ok((listener, conn)) => {
-                session.detach_ms = detach;
+                session.retention_ms = detach;
                 session.keep(listener, conn, first)
             }
             Err(e) => {
@@ -217,7 +217,7 @@ pub fn main(id: &str, attach: bool) -> i32 {
 
 impl Session {
     /// The keeper's life: serve one control connection after another, detaching in between, until
-    /// Close, a fatal error, or `detach_ms` without one.
+    /// Close, a fatal error, or `retention_ms` without one.
     fn keep(mut self, listener: UnixListener, conn: UnixStream, first: Message) -> i32 {
         let current = Arc::new(Mutex::new(None::<UnixStream>));
         let (tx, rx) = std::sync::mpsc::channel();
@@ -255,9 +255,9 @@ impl Session {
                 }
                 return 0;
             }
-            log("detached", &format!("waiting {} ms for a reattach", self.detach_ms));
+            log("detached", &format!("waiting {} ms for a reattach", self.retention_ms));
             keeper::log_to_file(&self.id);
-            match rx.recv_timeout(Duration::from_millis(self.detach_ms as u64)) {
+            match rx.recv_timeout(Duration::from_millis(self.retention_ms as u64)) {
                 Ok(mut c) => {
                     // Only the newest of several waiting connections is served.
                     while let Ok(newer) = rx.try_recv() {
@@ -420,20 +420,14 @@ impl Session {
                     user: spec.get_user()?.to_str()?.to_string(),
                 };
                 let keep_io = keeper::KeepIo {
-                    stdin: prepare.get_spec()?.get_stdin()?.to_vec(),
+                    stdin: prepare.get_spec()?.get_stdin(),
                     merge_stderr: prepare.get_spec()?.get_merge_stderr(),
                 };
                 if spec.argv.is_empty() {
                     return Err(Error::protocol("argv is empty"));
                 }
-                if self.detach_ms == 0 && (!keep_io.stdin.is_empty() || keep_io.merge_stderr) {
-                    return Err(Error::protocol("stdin and mergeStderr need Begin.detachMs"));
-                }
-                if keep_io.stdin.len() > keeper::MAX_STDIN {
-                    return Err(Error::new(
-                        "limit",
-                        format!("stdin is {} bytes, over {}", keep_io.stdin.len(), keeper::MAX_STDIN),
-                    ));
+                if self.retention_ms == 0 && (keep_io.stdin || keep_io.merge_stderr) {
+                    return Err(Error::protocol("stdin and mergeStderr need Begin.retentionMs"));
                 }
                 parse_owner(&spec.user)?;
                 let pull = prepare.get_pull()?;
@@ -479,6 +473,7 @@ impl Session {
                     b.set_token(&token);
                     b.set_pid(job.pid as u32);
                     b.set_exited(exit.is_some());
+                    b.set_stdin_open(job.stdin_open());
                     b.set_exit_code(exit.unwrap_or(0));
                     b.set_stdout_length(out_len);
                     b.set_stderr_length(err_len);
@@ -553,7 +548,7 @@ impl Session {
     /// In a keeper: start the command on our pipes the first time, and (re)attach run's stdout and
     /// stderr to the spool, from where Reattach said.
     fn attach_detachable(&mut self, token: [u8; 16]) -> Res<i32> {
-        let (conn, [_stdin, out, err]) = self.accept_run(token)?;
+        let (conn, [stdin, out, err]) = self.accept_run(token)?;
         let job = match &self.job {
             Some(job) => job.clone(),
             None => {
@@ -576,13 +571,13 @@ impl Session {
         };
         send_to_run(&conn, |mut m| m.set_accepted(()))?;
         let from = self.reattach_from.take().unwrap_or((0, 0));
-        job.attach(conn, out, err, from);
+        job.attach(conn, stdin, out, err, from);
         Ok(job.pid)
     }
 
     /// Accept `remote-exec run`, check its token, and start the command on its descriptors.
     fn attach(&mut self, token: [u8; 16]) -> Res<i32> {
-        if self.detach_ms > 0 {
+        if self.retention_ms > 0 {
             return self.attach_detachable(token);
         }
         let listener = self.listener.as_ref().ok_or_else(|| Error::protocol("no socket"))?;

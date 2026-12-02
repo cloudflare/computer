@@ -7,8 +7,8 @@
  *   GET  /s/:session/files/<path>   read a workspace file
  *   POST /s/:session/run            run a codemode module (body = source); returns the result
  *   POST /s/:session/run-read       the same, as a read-only agent: on a backend that only reads
- *   POST /s/:session/start?id=<id>  start a durable run (body = source) whose commands reattach,
- *                                   and return at once
+ *   POST /s/:session/start?id=<id>  start a durable run (body = source), which a restart of this
+ *                                   object doesn't end, and return at once
  *   GET  /s/:session/result?id=<id> wait for that run's result
  *   POST /s/:session/reset-sandbox  reset the container's Durable Object, as a deploy of its Worker
  *                                   does to a busy one
@@ -50,8 +50,8 @@ const RUN_TIMEOUT_MS = 120_000;
 
 const BACKENDS = { "read-write": "codemode", read: "codemode-read" } as const;
 /**
- * Runs that survive a restart of this object (`onInterrupt: "replay"`), whose commands survive a
- * reset of either Durable Object (`reattach`).
+ * Runs that survive a restart of this object (`onInterrupt: "replay"`), so their commands survive
+ * a reset of either Durable Object. Every command survives a reset of the sandbox's.
  */
 const DURABLE = "codemode-durable";
 

@@ -1,5 +1,5 @@
 /**
- * A command started with `reattach` outlives a reset of either Durable Object on its path: the
+ * A command in a durable run outlives a reset of either Durable Object on its path: the
  * container's, as a deploy of the sandbox's Worker does, and the workspace's, which runs the code,
  * as a deploy of the host's does. Code reads its output once, every line in order with none twice,
  * and gets the command's real exit code and its changes to the workspace's files.

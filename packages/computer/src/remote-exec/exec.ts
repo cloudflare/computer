@@ -4,9 +4,9 @@
  */
 import { hex, type SyncFs } from "./fs";
 import {
-  DEFAULT_DETACH_MS,
   isDisconnect,
   reattach as reattachJob,
+  retentionMs,
   Stitch,
   type Attachment,
   type ReattachOptions,
@@ -36,13 +36,13 @@ export interface RemoteExecConfig {
   /** Session id; defaults to a random one. */
   id?: string;
   /**
-   * Let commands outlive the target's calls (protocol 2): a keeper in the container owns the
-   * command and spools its output, and when the target's call breaks (the sandbox's Durable Object
-   * was reset) remoteExec() reattaches through a fresh `target.exec()` and resumes the streams
-   * where they were. Not for commands whose stdin is a stream or `"pipe"` (it can't be resumed),
-   * or whose `input` is over `MAX_INPUT`: those run as before.
+   * How commands outlive the target's calls (protocol 2). A keeper in the container owns each
+   * command and spools its stdin and output, and when the target's call breaks (the sandbox's
+   * Durable Object was reset) remoteExec() reattaches through a fresh `target.exec()` and resumes
+   * the streams where they were. A command whose stdin is still open then is stopped instead: what
+   * was being written to it is lost.
    */
-  reattach?: boolean | ReattachOptions;
+  reattach?: ReattachOptions;
 }
 
 export interface RemoteExecOptions {
@@ -54,11 +54,7 @@ export interface RemoteExecOptions {
   cwd?: string;
   env?: Record<string, string>;
   stdin?: ReadableStream<Uint8Array> | "pipe";
-  /**
-   * The command's whole stdin, closed after it; instead of `stdin`. A command that can reattach
-   * gets it from the keeper (at most `MAX_INPUT` bytes), so it survives a reset; others get it
-   * streamed, as `stdin`.
-   */
+  /** The command's whole stdin, closed after it; instead of `stdin`. */
   input?: Uint8Array | string;
   stdout?: "pipe" | "ignore";
   stderr?: "pipe" | "ignore" | "combined";
@@ -148,23 +144,50 @@ function checkUser(user: string | undefined): string {
   return user;
 }
 
-/** The most `input` a command that can reattach takes: the keeper holds it. */
-export const MAX_INPUT = 1024 * 1024;
-
 /** The bytes of `input`. */
 function inputBytes(input: Uint8Array | string | undefined): Uint8Array | undefined {
   return typeof input === "string" ? new TextEncoder().encode(input) : input;
 }
 
-/** Whether remoteExec() runs this command under a keeper, so it can reattach. */
-export function isDetachable(
-  reattach: RemoteExecConfig["reattach"],
-  options: Pick<RemoteExecOptions, "stdin" | "input">,
-): boolean {
-  return (
-    !!reattach &&
-    options.stdin === undefined &&
-    (inputBytes(options.input)?.byteLength ?? 0) <= MAX_INPUT
+/**
+ * `source` as the keeper reads the command's stdin (`RunSpec.stdin`): each chunk after its u32
+ * little-endian length, then a 0 length for the end. A source that fails ends there too, as a
+ * pipe whose writer went away would. Only the end tells the keeper that stdin is done: a broken
+ * call leaves it open.
+ */
+export function stdinFrames(source: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
+  // Taken on the first read, and let go at the end: a command that never starts, such as one that
+  // timed out waiting for the lock, leaves the caller's stream as it was.
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  return new ReadableStream<Uint8Array>(
+    {
+      async pull(controller) {
+        reader ??= source.getReader();
+        for (;;) {
+          let result: ReadableStreamReadResult<Uint8Array>;
+          try {
+            result = await reader.read();
+          } catch {
+            result = { done: true, value: undefined };
+          }
+          if (result.done) {
+            reader.releaseLock();
+            controller.enqueue(new Uint8Array(4));
+            controller.close();
+            return;
+          }
+          const chunk = result.value;
+          if (chunk.byteLength === 0) continue;
+          const frame = new Uint8Array(4 + chunk.byteLength);
+          new DataView(frame.buffer).setUint32(0, chunk.byteLength, true);
+          frame.set(chunk, 4);
+          controller.enqueue(frame);
+          return;
+        }
+      },
+      cancel: (reason) => (reader ?? source).cancel(reason),
+    },
+    { highWaterMark: 0 },
   );
 }
 
@@ -200,16 +223,24 @@ export async function remoteExec(
   const pushOwner = options.pushOwner === undefined ? user : checkUser(options.pushOwner);
   const id = config.id ?? `x${hex(crypto.getRandomValues(new Uint8Array(12)))}`;
 
-  const reattach: ReattachOptions | undefined =
-    config.reattach === true ? {} : config.reattach || undefined;
-  const detachable = reattach !== undefined && isDetachable(reattach, options);
+  const reattach = config.reattach ?? {};
+  const retention = retentionMs(reattach);
   const input = inputBytes(options.input);
-  // Under a keeper, the command's stdin and its stderr are the keeper's: `run` only carries
-  // what it spooled, and a combined stderr is in stdout's spool already.
-  const runStdin = detachable
-    ? undefined
-    : (options.stdin ?? (input === undefined ? undefined : bytesStream(input)));
-  const runStderr = detachable && options.stderr === "combined" ? "ignore" : options.stderr;
+  // The command's stdio is the keeper's: `run` carries its stdin to the keeper, framed, and back
+  // only what it spooled, where a combined stderr is in stdout's spool already.
+  let stdin: WritableStream<Uint8Array> | undefined;
+  let source: ReadableStream<Uint8Array> | undefined;
+  if (options.stdin === "pipe") {
+    const pipe = new TransformStream<Uint8Array, Uint8Array>();
+    stdin = pipe.writable;
+    source = pipe.readable;
+  } else if (options.stdin !== undefined) {
+    source = options.stdin;
+  } else if (input !== undefined) {
+    source = bytesStream(input);
+  }
+  const runStdin = source === undefined ? undefined : stdinFrames(source);
+  const runStderr = options.stderr === "combined" ? "ignore" : options.stderr;
 
   const signal = options.signal;
   // The platform's exec() waits for a container that's still coming up, which can take as long as
@@ -221,9 +252,7 @@ export async function remoteExec(
   );
   let started = false;
   let aborted = false;
-  let exited = false;
   const signalCommand = (sig: number) => {
-    if (exited) return;
     void session.request({ type: "signal", signal: sig }, "signaled").catch(() => undefined);
   };
   // One listener for the whole call. Before the command starts (waiting for the lock, pushing,
@@ -244,7 +273,7 @@ export async function remoteExec(
         root: containerRoot,
         lock: pushGlobs.length + pullGlobs.length > 0,
         lockTimeoutMs: options.lockTimeoutMs ?? 60_000,
-        ...(detachable ? { detachMs: reattach.detachMs ?? DEFAULT_DETACH_MS } : {}),
+        retentionMs: retention,
       },
       "begun",
     );
@@ -268,8 +297,8 @@ export async function remoteExec(
           cwd,
           env: options.env ?? {},
           user,
-          ...(detachable && input !== undefined ? { stdin: input } : {}),
-          ...(detachable && options.stderr === "combined" ? { mergeStderr: true } : {}),
+          ...(runStdin === undefined ? {} : { stdin: true }),
+          ...(options.stderr === "combined" ? { mergeStderr: true } : {}),
         },
         pull: { root: containerRoot, globs: pullGlobs },
       },
@@ -289,98 +318,21 @@ export async function remoteExec(
     if (aborted) throw abortError();
     started = true;
 
-    if (detachable) {
-      signal?.removeEventListener("abort", onAbort);
-      return detached({
-        config,
-        id,
-        agentPath,
-        options,
-        reattach,
-        first: { session, run, pid },
-        pushed,
-        pullGlobs,
-        limits,
-        lockWaitMs: begun.lockWaitMs,
-        aborted,
-      });
-    }
-
-    let resolvePulled!: (r: SyncReport) => void;
-    let rejectPulled!: (e: unknown) => void;
-    const pulled = new Promise<SyncReport>((resolve, reject) => {
-      resolvePulled = resolve;
-      rejectPulled = reject;
-    });
-    pulled.catch(() => undefined);
-
-    const exitCode = (async () => {
-      let code: number;
-      try {
-        code = await run.exitCode;
-      } catch (caught) {
-        // Without the abort, the remote-exec session keeps its root's lock until it times out.
-        session.abort();
-        // With reattach, say why this one didn't: it's the caller's choice of stdin.
-        const error =
-          reattach !== undefined && (reattach.isDisconnect ?? isDisconnect)(caught)
-            ? new RemoteExecError(
-                "gone",
-                `exec: the command was stopped when the connection to its container broke: only a command whose stdin isn't "pipe" or a stream outlives a restart (${caught instanceof Error ? caught.message : String(caught)})`,
-              )
-            : caught;
-        rejectPulled(error);
-        throw error;
-      } finally {
-        exited = true;
-        signal?.removeEventListener("abort", onAbort);
-      }
-      try {
-        if (aborted || pullGlobs.length === 0) {
-          resolvePulled(skippedReport(begun.lockWaitMs));
-          await session.close().catch(() => session.abort());
-          return code;
-        }
-        const report = await pull(
-          session,
-          config.fs,
-          workspaceRoot,
-          pushed.hashes,
-          limits,
-          begun.lockWaitMs,
-        );
-        resolvePulled(report);
-        await session.close().catch(() => session.abort());
-        return code;
-      } catch (error) {
-        session.abort();
-        rejectPulled(error);
-        throw new ExecSyncError(
-          `exec: the command exited ${code}, but pull failed: ${error instanceof Error ? error.message : String(error)}`,
-          code,
-          {
-            cause: error,
-          },
-        );
-      }
-    })();
-
-    return {
+    signal?.removeEventListener("abort", onAbort);
+    return detached({
+      config,
       id,
-      pid,
-      stdin: run.stdin,
-      stdout: run.stdout,
-      stderr: run.stderr,
-      exitCode,
-      pushed: pushed.report,
-      pulled,
-      abort: onAbort,
-      kill: (signal = 15) => {
-        if (!Number.isInteger(signal) || signal < 1 || signal > 64)
-          throw new RangeError("exec: signal must be 1 to 64");
-        signalCommand(signal);
-      },
-    };
+      agentPath,
+      options,
+      reattach,
+      first: { session, run, pid },
+      stdin,
+      pushed,
+      pullGlobs,
+      limits,
+      lockWaitMs: begun.lockWaitMs,
+      aborted,
+    });
   } catch (error) {
     if (!started) {
       session.abort();
@@ -428,7 +380,7 @@ export interface AttachOptions {
  * bytes `from` says the caller has, to the command's real exit code, and pulls back as the
  * command would have. What push did isn't known here, so `pushed` reports it as skipped.
  * Fails with `RemoteExecError("gone")` when the command is no more: the container was replaced,
- * or nobody reattached within `detachMs`, or it was never detachable.
+ * or nobody reattached within `retentionMs`.
  */
 export async function attachRemoteExec(
   config: RemoteExecConfig,
@@ -441,7 +393,7 @@ export async function attachRemoteExec(
   const agentPath = config.agentPath ?? DEFAULT_AGENT_PATH;
   const limits = { ...DEFAULT_LIMITS, ...config.limits };
   const pullGlobs = normalizeGlobs(options.pull, workspaceRoot, options.cwd);
-  const reattach: ReattachOptions = config.reattach === true ? {} : config.reattach || {};
+  const reattach = config.reattach ?? {};
   const streams = {
     stdout: options.stdout ?? "pipe",
     stderr: options.stderr === "ignore" || options.stderr === "combined" ? "ignore" : "pipe",
@@ -479,6 +431,8 @@ interface DetachedArgs {
   options: RemoteExecOptions;
   reattach: ReattachOptions;
   first: Attachment;
+  /** The command's stdin, for `"pipe"`: what's written reaches the first attachment's keeper. */
+  stdin?: WritableStream<Uint8Array>;
   pushed: { report: SyncReport; hashes: Map<string, Uint8Array> };
   pullGlobs: string[];
   limits: SyncLimits;
@@ -547,7 +501,7 @@ function detached(args: DetachedArgs): RemoteProcess {
           [code] = await Promise.all([run.exitCode, ...feeds]);
           break;
         } catch (error) {
-          if (!(reattach.isDisconnect ?? isDisconnect)(error)) throw error;
+          if (!(reattach.shouldReconnect ?? isDisconnect)(error)) throw error;
           // Stop the old attachment before counting what it delivered: from here on, nothing it
           // still reads reaches the caller, so the counts are exact.
           stdout?.detach();
@@ -612,7 +566,7 @@ function detached(args: DetachedArgs): RemoteProcess {
     get pid() {
       return current.pid;
     },
-    stdin: undefined,
+    stdin: args.stdin,
     stdout: stdout?.stream,
     stderr: stderr?.stream,
     exitCode,

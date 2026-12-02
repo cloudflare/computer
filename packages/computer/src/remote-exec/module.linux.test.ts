@@ -21,6 +21,7 @@ import {
   type CodemodeMember,
   type WorkspaceModuleScopeEnd,
 } from "../runtime/codemode-module";
+import { isUnsafeToRepeat } from "../runtime/replay-safety";
 import type { WorkspaceModuleCallContext, WorkspaceRuntimeValue } from "../runtime/types";
 import { bundledRemoteExec } from "./bundle";
 import type { RemoteExecBinaries } from "./install";
@@ -230,7 +231,7 @@ describe("codemode:exec", () => {
       firstLine: 996,
     });
     const saved = (out.truncated?.stdout as { path?: string } | undefined)?.path ?? "";
-    expect(saved).toMatch(/^\/workspace\/\.out\/x.+\.stdout\.log$/);
+    expect(saved).toMatch(/^\/workspace\/\.out\/j[0-9a-f]{32}\.stdout\.log$/);
     expect(
       (await fsp.readFile(path.join(h.ws, saved.slice("/workspace/".length)), "utf8")).split("\n"),
     ).toHaveLength(1001);
@@ -458,6 +459,16 @@ describe("codemode:exec", () => {
     expect(installs).toHaveLength(1);
   });
 
+  it("is safe to repeat, but for a call with a stream as stdin, whose replay can't resend it", () => {
+    const exec = definitionOf().functions.exec;
+    expect(isUnsafeToRepeat(exec, [["cat"], { stdin: "in" }])).toBe(false);
+    expect(isUnsafeToRepeat(exec, [["cat"], { stdin: "pipe" }])).toBe(false);
+    expect(isUnsafeToRepeat(exec, [["cat"], null])).toBe(false);
+    expect(isUnsafeToRepeat(exec, [["cat"], { stdin: new Blob(["x"]).stream() }])).toBe(true);
+    // Options it would refuse count as unsafe.
+    expect(isUnsafeToRepeat(exec, [["cat"], { nope: 1 }])).toBe(true);
+  });
+
   it("describes itself for the model", () => {
     const description = createExecModule(moduleOptions()).description ?? "";
     expect(description).toBe(EXEC_DESCRIPTION);
@@ -476,14 +487,17 @@ describe("codemode:exec", () => {
   });
 });
 
-describe("codemode:exec with reattach", () => {
+describe("codemode:exec across restarts", () => {
   it("run again for the same call, reattaches to the command its first attempt started", async () => {
     const context = makeContext();
     // The first attempt's host goes away for good: its target breaks, and it can't reattach.
     const dying = new ResettableTarget(h.env);
     const first = definitionOf({
       target: () => dying,
-      reattach: { retryMs: 50, target: () => Promise.reject(new Error("the host is gone")) },
+      reattach: {
+        retentionMs: 5_000,
+        target: () => Promise.reject(new Error("the host is gone")),
+      },
     });
     const script = "echo ran >> runs.txt; echo hello; sleep 0.5; echo bye; exit 3";
     const old = asProc(
@@ -496,7 +510,7 @@ describe("codemode:exec with reattach", () => {
     void old.exitCode.catch(() => undefined);
     dying.reset();
     // The call runs again, on a new instance, with the same call id.
-    const again = definitionOf({ reattach: true });
+    const again = definitionOf();
     const proc = asProc(
       (await again.functions.exec?.(
         [["sh", "-c", script], null],
@@ -511,7 +525,7 @@ describe("codemode:exec with reattach", () => {
 
   it("run again while its first attempt waits for the lock, starts the command once", async () => {
     // Another command holds the root's lock, so the first attempt's keeper waits before starting.
-    const holder = await exec(["sleep", "1"], { pull: ["out/**"] }, { module: { reattach: true } });
+    const holder = await exec(["sleep", "1"], { pull: ["out/**"] });
     const context = makeContext();
     const script = "echo ran >> runs.txt; echo hello; sleep 1; echo bye";
     // The first attempt's host goes away for good: its execs end, and it can make no more.
@@ -523,7 +537,10 @@ describe("codemode:exec with reattach", () => {
     };
     const first = definitionOf({
       target: () => deadTarget,
-      reattach: { retryMs: 50, target: () => Promise.reject(new Error("the host is gone")) },
+      reattach: {
+        retentionMs: 5_000,
+        target: () => Promise.reject(new Error("the host is gone")),
+      },
     })
       .functions.exec?.([["sh", "-c", script], { pull: ["out/**"] }], context)
       .catch((e: unknown) => e);
@@ -531,7 +548,7 @@ describe("codemode:exec with reattach", () => {
     dead = true;
     dying.reset();
     // The call runs again, on a new instance, with the same call id, before the first has started.
-    const again = definitionOf({ reattach: true });
+    const again = definitionOf();
     const proc = asProc(
       (await again.functions.exec?.(
         [["sh", "-c", script], { pull: ["out/**"] }],
@@ -562,15 +579,11 @@ describe("codemode:exec with reattach", () => {
     expect(await fsp.readFile(path.join(h.ctr, "runs.txt"), "utf8")).toBe("ran\n");
   });
 
-  it("takes a string as stdin and a combined stderr, both detachable", async () => {
-    const proc = await exec(
-      ["sh", "-c", "read x; echo out $x; echo err >&2"],
-      {
-        stdin: "in\n",
-        stderr: "combined",
-      },
-      { module: { reattach: true } },
-    );
+  it("takes a string as stdin and a combined stderr, both through the keeper", async () => {
+    const proc = await exec(["sh", "-c", "read x; echo out $x; echo err >&2"], {
+      stdin: "in\n",
+      stderr: "combined",
+    });
     expect(proc.stderr).toBeNull();
     expect(await new Response(proc.stdout).text()).toBe("out in\nerr\n");
     expect(await proc.exitCode).toBe(0);
@@ -665,11 +678,11 @@ describe("codemode:exec through the bridge", () => {
       await bridge.call(`host/${ref}.@cancel:stderr`, [null, infoOf({ stdout: read }, ["stderr"])]);
       return { ref, read };
     };
-    await calls(bridgeFor(definitionOf({ reattach: true }), memory.journal));
+    await calls(bridgeFor(definitionOf(), memory.journal));
 
     // The Workspace restarts before the command writes its stderr: replay, then go on reading.
     memory.restart();
-    const second = bridgeFor(definitionOf({ reattach: true }), memory.journal);
+    const second = bridgeFor(definitionOf(), memory.journal);
     const { ref, read } = await calls(second);
     let out = "";
     for (let total = read; ;) {
@@ -695,10 +708,10 @@ describe("codemode:exec through the bridge", () => {
       await readChunk(bridge, ref, infoOf({}));
       return ref;
     };
-    await calls(bridgeFor(definitionOf({ reattach: true }), memory.journal));
+    await calls(bridgeFor(definitionOf(), memory.journal));
 
     memory.restart();
-    const second = bridgeFor(definitionOf({ reattach: true }), memory.journal);
+    const second = bridgeFor(definitionOf(), memory.journal);
     const ref = await calls(second);
     // Code aborts its signal now, after the restart: the rebuilt process hears it.
     const waiting = second.call(`host/${ref}.@await:exitCode`, [infoOf({ stdout: 3 })]);
@@ -709,7 +722,7 @@ describe("codemode:exec through the bridge", () => {
     await expect(fsp.stat(path.join(h.ws, "out/f"))).rejects.toThrow(/ENOENT/);
   });
 
-  it("replays a command and its output without starting anything, then says it's gone", async () => {
+  it("replays a command and its output without starting anything, then says it's lost", async () => {
     const memory = memoryJournal();
     const first = bridgeFor(definitionOf(), memory.journal);
     const spawned = await first.call("host/codemode:exec.exec", [["echo", "replayed"], null]);
@@ -735,8 +748,9 @@ describe("codemode:exec through the bridge", () => {
     await second.call("host/codemode:exec.exec", [["echo", "replayed"], null]);
     expect(await read(second)).toBe("replayed\n");
     expect(h.target.children.length).toBe(children);
-    // Past what the journal holds, the call is live, and this scope never had the command.
+    // Past what the journal holds, the call is live, and reattaches: the command is done, and its
+    // keeper gone.
     const live = await second.call(`host/${ref}.@await:exitCode`, []);
-    expect("error" in live && live.error.message).toMatch(/no longer running here/);
+    expect("error" in live && live.error.message).toMatch(/the command is lost/);
   });
 });

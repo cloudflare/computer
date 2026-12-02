@@ -124,8 +124,8 @@ mod tests {
                 let mut begin = json!({ "type": "begin", "id": b.get_id().unwrap().to_str().unwrap(), "root": b.get_root().unwrap().to_str().unwrap(),
                         "lock": b.get_lock(), "lockTimeoutMs": b.get_lock_timeout_ms() });
                 // As TypeScript describes it: only when detachable.
-                if b.get_detach_ms() > 0 {
-                    begin["detachMs"] = json!(b.get_detach_ms());
+                if b.get_retention_ms() > 0 {
+                    begin["retentionMs"] = json!(b.get_retention_ms());
                 }
                 begin
             }
@@ -166,8 +166,8 @@ mod tests {
                 let mut spec_json = json!({ "argv": text_list_json(spec.get_argv().unwrap()), "cwd": spec.get_cwd().unwrap().to_str().unwrap(),
                                   "env": env, "user": spec.get_user().unwrap().to_str().unwrap() });
                 // As TypeScript describes them: only a kept command's, and only when set.
-                if spec.has_stdin() && !spec.get_stdin().unwrap().is_empty() {
-                    spec_json["stdin"] = json!(hex(spec.get_stdin().unwrap()));
+                if spec.get_stdin() {
+                    spec_json["stdin"] = json!(true);
                 }
                 if spec.get_merge_stderr() {
                     spec_json["mergeStderr"] = json!(true);
@@ -273,6 +273,7 @@ mod tests {
                 b.set_exit_code(v["exitCode"].as_i64().unwrap() as i32);
                 b.set_stdout_length(v["stdoutLength"].as_u64().unwrap());
                 b.set_stderr_length(v["stderrLength"].as_u64().unwrap());
+                b.set_stdin_open(v["stdinOpen"].as_bool().unwrap());
             }
             other => panic!("unknown response type {other}"),
         }

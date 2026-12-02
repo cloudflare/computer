@@ -113,7 +113,7 @@
         "cwd": "/workspace",
         "env": {},
         "user": "",
-        "stdin": "68690a",
+        "stdin": true,
         "mergeStderr": true
       },
       "pull": {
@@ -148,14 +148,14 @@
     }
   },
   {
-    "name": "begin-detach",
+    "name": "begin-kept",
     "request": {
       "type": "begin",
       "id": "x2",
       "root": "/workspace",
       "lock": true,
       "lockTimeoutMs": 60000,
-      "detachMs": 600000
+      "retentionMs": 180000
     }
   },
   {

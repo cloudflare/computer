@@ -140,10 +140,10 @@ export interface ContainerExecOptions<Egress = undefined> {
   egressKey?: (egress: Egress | undefined) => string | undefined;
   /**
    * Keeps the container's route across restarts of the Durable Object, such as in its storage.
-   * Commands started with reattach (`remoteExec()`'s `reattach`) keep running in the container
-   * while the object restarts; with the route kept, a new instance refuses to re-route the
-   * container for a different egress while any of them is still there, as it refuses while its
-   * own commands run. Without it, a new instance knows of no route, as before.
+   * Commands `remoteExec()` started keep running in the container while the object restarts;
+   * with the route kept, a new instance refuses to re-route the container for a different egress
+   * while any of them is still there, as it refuses while its own commands run. Without it, a new
+   * instance knows of no route, as before.
    */
   routeStore?: RouteStore;
   /** Where remote-exec is in the container, to list its kept commands. */

@@ -35,8 +35,11 @@ export interface RunSpec {
   cwd: string;
   env: Record<string, string>;
   user: string;
-  /** With a keeper only: fed to the command, then closed; at most 1 MiB. */
-  stdin?: Uint8Array;
+  /**
+   * With a keeper only: the command's stdin comes framed on the first `run`'s stdin (`stdinFrames()`);
+   * otherwise it's /dev/null.
+   */
+  stdin?: boolean;
   /** With a keeper only: the command's stderr goes to its stdout, in one spool. */
   mergeStderr?: boolean;
 }
@@ -61,7 +64,7 @@ export type Request =
       lock: boolean;
       lockTimeoutMs: number;
       /** Keep the command this long after the host goes, for a reattach; 0 or absent: don't. */
-      detachMs?: number;
+      retentionMs?: number;
     }
   /** The first request on `remote-exec session --id <id> --attach`. */
   | { type: "reattach"; stdoutFrom: number; stderrFrom: number }
@@ -103,6 +106,8 @@ export type Response =
       exitCode: number;
       stdoutLength: number;
       stderrLength: number;
+      /** The command's stdin hadn't ended: what was in flight when the host went is lost. */
+      stdinOpen: boolean;
     };
 
 const MAX_PATH = 4096;
@@ -169,8 +174,8 @@ export function encodeRequest(request: Request): Uint8Array {
       b.lock = request.lock;
       b.lockTimeoutMs = Math.max(0, Math.min(0xffffffff, Math.floor(request.lockTimeoutMs)));
       b.protocol = PROTOCOL;
-      if (request.detachMs)
-        b.detachMs = Math.max(0, Math.min(0xffffffff, Math.floor(request.detachMs)));
+      if (request.retentionMs)
+        b.retentionMs = Math.max(0, Math.min(0xffffffff, Math.floor(request.retentionMs)));
       break;
     }
     case "reattach": {
@@ -217,9 +222,7 @@ export function encodeRequest(request: Request): Uint8Array {
         v.value = value;
       }
       spec.user = request.spec.user;
-      const stdin = request.spec.stdin;
-      if (stdin !== undefined && stdin.byteLength > 0)
-        spec._initStdin(stdin.byteLength).copyBuffer(stdin);
+      if (request.spec.stdin) spec.stdin = true;
       if (request.spec.mergeStderr) spec.mergeStderr = true;
       setSelection(p._initPull(), request.pull);
       break;
@@ -392,6 +395,7 @@ export function decodeResponse(frame: Uint8Array): Response {
           exitCode: b.exitCode,
           stdoutLength: length(b.stdoutLength, "stdoutLength"),
           stderrLength: length(b.stderrLength, "stderrLength"),
+          stdinOpen: b.stdinOpen,
         };
       }
       default:

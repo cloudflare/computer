@@ -120,6 +120,7 @@ export function encodeResponse(r: Response | (Loose<Response> & { type: string }
       b.exitCode = Number(v.exitCode ?? 0);
       b.stdoutLength = BigInt(Number(v.stdoutLength ?? 0));
       b.stderrLength = BigInt(Number(v.stderrLength ?? 0));
+      b.stdinOpen = Boolean(v.stdinOpen);
       break;
     }
     default:
@@ -141,7 +142,7 @@ export function decodeRequest(frame: Uint8Array): Request {
         root: b.root,
         lock: b.lock,
         lockTimeoutMs: b.lockTimeoutMs,
-        ...(b.detachMs ? { detachMs: b.detachMs } : {}),
+        ...(b.retentionMs ? { retentionMs: b.retentionMs } : {}),
       };
     }
     case S.Request.REATTACH:
@@ -185,7 +186,6 @@ export function decodeRequest(frame: Uint8Array): Request {
       const env: Record<string, string> = {};
       for (let i = 0; i < p.spec.env.length; i++)
         env[p.spec.env.get(i).name] = p.spec.env.get(i).value;
-      const stdin = p.spec._hasStdin() ? p.spec.stdin.toUint8Array().slice() : undefined;
       return {
         type: "prepare",
         spec: {
@@ -193,7 +193,7 @@ export function decodeRequest(frame: Uint8Array): Request {
           cwd: p.spec.cwd,
           env,
           user: p.spec.user,
-          ...(stdin?.byteLength ? { stdin } : {}),
+          ...(p.spec.stdin ? { stdin: true } : {}),
           ...(p.spec.mergeStderr ? { mergeStderr: true } : {}),
         },
         pull: { root: p.pull.root, globs: list(p.pull.globs) },

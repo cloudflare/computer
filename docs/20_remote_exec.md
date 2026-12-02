@@ -157,8 +157,8 @@ const binaries = bundledRemoteExec({ x86_64 });
 Either way, the module checks that the binary speaks its protocol before running anything.
 `remote-exec` keeps its state in `/var/lib/remote-exec` and `/run/remote-exec`. A Worker that
 carries the binary replaces an older one in the container by itself. An image with the binary
-copied in has to be rebuilt with the new one when the protocol changes, as it did for reattach
-(protocol 2): until then, the module refuses the older binary.
+copied in has to be rebuilt with the new one when the protocol changes, as it did for protocol 2,
+which keeps commands running through restarts: until then, the module refuses the older binary.
 
 ### 3. Register the module
 
@@ -211,7 +211,7 @@ new CodemodeBackend({
 | `description` | What the model reads about the module, in place of `EXEC_DESCRIPTION`. Build on it to add notes about your containers: `` `${EXEC_DESCRIPTION} Commands time out after 2 minutes.` ``. |
 | `workspaceRoot`, `containerRoot` | The directories that map to each other. Both default to `/workspace`. |
 | `limits` | `maxFileBytes`, `maxSyncBytes` and `maxSyncFiles`. The defaults are 32 MiB, 512 MiB and 50,000. Files over a limit are skipped and reported. |
-| `reattach` | `true`, or options, to let commands outlive a restart of either Durable Object: see [Surviving restarts](#surviving-restarts). |
+| `reattach` | How commands outlive a restart of either Durable Object: see [Surviving restarts](#surviving-restarts). |
 
 ## Usage
 
@@ -297,24 +297,22 @@ session ends and the root's lock is freed.
 
 The process works in [replayable runs](./17_isolate_javascript.md#interrupted-executions) too.
 Every call it makes is journaled, so a replay gives the same output and exit code without running
-anything. Without `reattach`, a command can't run twice safely, so a run interrupted during
-`exec()` itself fails rather than run it again. After a replay, a call the journal doesn't hold
-finds the command gone, since it was stopped when the run paused or the Durable Object restarted,
-and fails saying so. With `reattach`, it carries on with the command instead: see
-[Surviving restarts](#surviving-restarts).
+anything. After a replay, a call the journal doesn't hold carries on with the command, and so does
+`exec()` itself, interrupted while it started one: see [Surviving restarts](#surviving-restarts).
+A command its code paused or released was stopped, and a call on it fails saying so.
 
 ### Surviving restarts
 
 A command's bytes pass through two Durable Objects: the one that holds the Workspace, and the
-container's. A deploy of either one's Worker resets it, which by default ends the command. With
-`reattach`, it goes on running, and the code reading it doesn't notice:
+container's. A deploy of either one's Worker resets it. The command goes on running, and the code
+reading it doesn't notice. For a restart of the Workspace's, the run has to replay:
 
 ```ts
 new CodemodeBackend({
   loader: env.LOADER,
   onInterrupt: "replay", // so a run outlives a restart of this Durable Object
   modules: {
-    "codemode:exec": createExecModule({ target, fs, binaries, reattach: true }),
+    "codemode:exec": createExecModule({ target, fs, binaries }),
   },
 });
 ```
@@ -326,11 +324,19 @@ new CodemodeBackend({
   how many bytes of each stream code had read. The first call the journal doesn't hold reconnects
   to the command, and each stream resumes at its own count, so code sees every byte once and in
   order. A restart while `exec()` itself runs is safe too: the command's id comes from the call's,
-  so running the call again finds the command the first attempt started.
-- **When it can't.** A command whose `stdin` is `"pipe"` or a stream can't resume exactly, and runs
-  as without `reattach`. So does one whose string input is over 1 MiB. A restart stops it, and the
-  error says why. A container replaced in the meantime, such as by a deploy that changes its image,
-  has lost the command, and it fails with `gone`.
+  so running the call again finds the command the first attempt started. The exception is a
+  command whose `stdin` is a stream: the replay answers the stream's chunks from the journal, so a
+  command started again wouldn't get them, and the run fails instead. In a run that doesn't
+  replay, the restart ends the run, and the command ends once nobody has reconnected for
+  `retentionMs`.
+- **Stdin.** The keeper holds the command's stdin as it holds its output: what's sent is spooled
+  as it arrives, however slowly the command reads it. Once stdin has ended, as a string does at
+  once, a stream when it's done and `"pipe"` when it's closed, a restart doesn't matter. A restart
+  while it's still open stops the command, which fails with `RemoteExecError` code `stdin`: what
+  was being written when the connection broke is lost, so it can't carry on exactly.
+- **When it can't.** A container replaced in the meantime, such as by a deploy that changes its
+  image, has lost the command, and it fails with `gone`. So does one nobody reconnected to within
+  `retentionMs`.
 - **Around the exit.** Two short windows are still open. A restart of the Workspace's Durable
   Object after the command exits but before the run records its result finds the command gone. A
   restart of the container's during the pull after the exit fails the pull, which may have
@@ -338,15 +344,18 @@ new CodemodeBackend({
 
 | `reattach` option | |
 | --- | --- |
-| `detachMs` | How long the container keeps a command nobody is attached to. Default 10 minutes. |
-| `retryMs` | How long to keep trying to reconnect after a disconnect. Default 2 minutes. |
+| `retentionMs` | How long the container keeps a command nobody is attached to, and so how long to keep trying to reconnect, with exponential backoff and jitter. Default 3 minutes. |
 | `target()` | The target for each reconnect. Defaults to a fresh `target(context)`. |
-| `isDisconnect(error)` | Which errors mean the call broke and the container may be fine. |
+| `shouldReconnect(error)` | Which errors mean the call broke and the container may be fine, so it should reconnect. Defaults to `isDisconnect()`, which knows the platform's. |
 | `onReattach(event)` | Called before each attempt, with the error and both streams' offsets, for logs. |
 
 The container must outlast a reset:
 
-- Keep `ExecSandbox`'s `inactivityTimeoutMs` at least `detachMs`. Both default to 10 minutes.
+- Keep `ExecSandbox`'s `inactivityTimeoutMs` at least `retentionMs`. Its default, 10 minutes, is
+  longer than the 3 `retentionMs` defaults to.
+- Leave room on disk. The keeper holds up to 64 MiB of each stream that hasn't been delivered:
+  past it, whoever writes waits. What has been delivered stays on disk until the command's session
+  ends.
 - `ExecSandbox` holds its snapshot while commands are kept, and remembers its egress route in
   storage: after a restart it routes the container again for the same egress, and refuses any
   other while kept commands still run. Without a saved route, as for a `ContainerExec` with no
@@ -471,12 +480,15 @@ Each command uses two `exec()` calls in the container:
 
 After the command exits, the session reports what changed and the Worker pulls those files.
 Each command runs in its own session and process group, and anything still running when it exits
-is stopped. If the Worker goes away, the session kills the command.
+is stopped.
 
-With `reattach`, the session hands the command to a keeper: a process of its own that outlives the
-`exec()` calls. It spools stdout and stderr under `/var/lib/remote-exec/jobs/<id>/`. Past 64 MiB
-of a stream not yet delivered, the command blocks, as on a full pipe. A reconnecting `remote-exec session --attach` asks for them from byte offsets. If nobody
-attaches for `detachMs`, the keeper ends the command. `remote-exec jobs` lists the commands kept.
+The session hands the command to a keeper: a process of its own that outlives the `exec()` calls.
+`run` carries the command's stdin to it, framed, so the keeper can tell its end from a broken call,
+and carries back the command's output. The keeper spools stdin, stdout and stderr under
+`/var/lib/remote-exec/jobs/<id>/`. Past 64 MiB of a stream not yet delivered, its writer waits, as
+on a full pipe. A reconnecting `remote-exec session --attach` asks for the output from byte offsets.
+If nobody attaches for `retentionMs`, the keeper ends the command. `remote-exec jobs` lists the
+commands kept.
 
 You can also call the protocol directly from a Durable Object, without codemode, using
 `remoteExec(config, argv, options)`. It returns a process with raw streams. Call

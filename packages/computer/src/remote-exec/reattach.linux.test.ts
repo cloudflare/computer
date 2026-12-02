@@ -26,8 +26,7 @@ beforeEach(async () => {
     ...h.config,
     target,
     reattach: {
-      detachMs: 5_000,
-      retryMs: 5_000,
+      retentionMs: 5_000,
       // The new instance takes a moment to come up; output spooled meanwhile must still arrive.
       target: async () => {
         await sleep(300);
@@ -173,17 +172,16 @@ describe("reattach", () => {
     const error = await proc.exitCode.catch((e: unknown) => e);
     expect(error).toBeInstanceOf(RemoteExecError);
     expect(error).toMatchObject({ code: "gone" });
-    expect(String((error as Error).message)).toMatch(/sandbox restarted/);
+    expect(String((error as Error).message)).toMatch(/connection broke/);
     expect(await out).toBeInstanceOf(Error);
   });
 
-  it("a keeper nobody reattaches to ends the command after detachMs", async () => {
+  it("a keeper nobody reattaches to ends the command after retentionMs", async () => {
     const proc = await remoteExec(
       {
         ...config,
         reattach: {
-          detachMs: 500,
-          retryMs: 3_000,
+          retentionMs: 500,
           target: async () => {
             await sleep(1_500);
             return target;
@@ -204,7 +202,7 @@ describe("reattach", () => {
     await out;
   });
 
-  it("abort() kills a detachable command at once and skips pull", async () => {
+  it("abort() kills the command at once and skips pull", async () => {
     const controller = new AbortController();
     const proc = await remoteExec(config, ["sh", "-c", "echo $$; exec sleep 30"], {
       signal: controller.signal,
@@ -223,7 +221,7 @@ describe("reattach", () => {
     await eventually(() => keepers(proc.id).length === 0);
   });
 
-  it("without a reset, a detachable command behaves like any other", async () => {
+  it("without a reset, the keeper is gone once the command is done", async () => {
     const proc = await remoteExec(config, ["sh", "-c", "echo out; echo err >&2; exit 4"]);
     expect(await finish(proc)).toMatchObject({ stdout: "out\n", stderr: "err\n", exitCode: 4 });
     await eventually(() => keepers(proc.id).length === 0);
@@ -244,7 +242,7 @@ describe("reattach", () => {
     ).toMatchObject({ stdout: "three\n", exitCode: 0 });
   });
 
-  it("input reaches the command from the keeper, and the command survives a reset", async () => {
+  it("input reaches the command through the keeper, and the command survives a reset", async () => {
     const lines = Array.from({ length: 20 }, (_, i) => `line ${i + 1}`)
       .map((line) => `${line}\n`)
       .join("");
@@ -269,17 +267,34 @@ describe("reattach", () => {
     expect(target.resets).toBe(1);
   });
 
-  it("input over MAX_INPUT isn't detachable, and is streamed as before", async () => {
-    const big = "x".repeat(1024 * 1024 + 1);
-    const proc = await remoteExec(config, ["wc", "-c"], { input: big });
-    expect(await finish(proc)).toMatchObject({ stdout: `${big.length}\n`, exitCode: 0 });
-    expect(target.execs.every((cmd) => !cmd.includes("--attach"))).toBe(true);
+  it("stdin ends once the keeper has it all, however slowly the command reads", async () => {
+    const big = "x".repeat(3 * 1024 * 1024);
+    const proc = await remoteExec(config, ["sh", "-c", "echo up; sleep 1; wc -c"], { input: big });
+    const spool = path.join(String(h.env.REMOTE_EXEC_STATE_DIR), "jobs", proc.id, "stdin");
+    let up = false;
+    const out = collect(proc.stdout, (text) => {
+      up ||= text.startsWith("up\n");
+    });
+    await eventually(() => up);
+    // The command hasn't read any of it yet, but the keeper has all of it: the reset is safe.
+    await eventually(
+      async () => (await fsp.stat(spool).catch(() => undefined))?.size === big.length,
+    );
+    target.reset();
+    const [stdout, exitCode] = await Promise.all([out, proc.exitCode]);
+    expect({ stdout, exitCode }).toEqual({ stdout: `up\n${big.length}\n`, exitCode: 0 });
+    expect(target.resets).toBe(1);
+  });
+
+  it("a command that doesn't read its stdin still exits", async () => {
+    const proc = await remoteExec(config, ["true"], { input: "x".repeat(3 * 1024 * 1024) });
+    expect(await finish(proc)).toMatchObject({ exitCode: 0 });
   });
 
   it("output the keeper couldn't spool fails the command, rather than look whole", async () => {
     const full = await harness({ REMOTE_EXEC_TEST_SPOOL_MAX: "1000" });
     try {
-      const proc = await remoteExec({ ...full.config, reattach: { retryMs: 2_000 } }, [
+      const proc = await remoteExec({ ...full.config, reattach: { retentionMs: 2_000 } }, [
         "head",
         "-c",
         "5000",
@@ -299,17 +314,97 @@ describe("reattach", () => {
     }
   });
 
-  it("a streamed stdin isn't detachable, and a reset stops the command saying why", async () => {
-    const proc = await remoteExec(config, ["sh", "-c", "echo up; sleep 30"], { stdin: "pipe" });
+  it("stdin the keeper couldn't spool fails the command, and nothing is pulled", async () => {
+    const full = await harness({ REMOTE_EXEC_TEST_SPOOL_MAX: "1000" });
+    try {
+      const proc = await remoteExec(
+        { ...full.config, reattach: { retentionMs: 2_000 } },
+        ["sh", "-c", "mkdir -p out; wc -c > out/n"],
+        { input: "x".repeat(5000), pull: ["out/**"] },
+      );
+      const [exit, pulled] = await Promise.all([
+        proc.exitCode.catch((e: unknown) => e),
+        proc.pulled.catch((e: unknown) => e),
+        collect(proc.stdout),
+        collect(proc.stderr),
+      ]);
+      expect(exit).toMatchObject({ code: "lost" });
+      expect(String((exit as Error).message)).toMatch(/stdin is incomplete: 5000 bytes/);
+      expect(pulled).toBeInstanceOf(Error);
+      await expect(fsp.stat(path.join(full.ws, "out/n"))).rejects.toThrow(/ENOENT/);
+    } finally {
+      await full.cleanup();
+    }
+  });
+
+  it("a stdin chunk that only partly fit reaches the command not at all", async () => {
+    const full = await harness({ REMOTE_EXEC_TEST_SPOOL_MAX: "1000" });
+    try {
+      // Two chunks: the first fits, the second only partly, as on a disk that fills mid-write.
+      const chunks = [new Uint8Array(600).fill(97), new Uint8Array(600).fill(98)];
+      const stdin = new ReadableStream<Uint8Array>(
+        {
+          pull(controller) {
+            const chunk = chunks.shift();
+            if (chunk === undefined) controller.close();
+            else controller.enqueue(chunk);
+          },
+        },
+        { highWaterMark: 0 },
+      );
+      const proc = await remoteExec(
+        { ...full.config, reattach: { retentionMs: 2_000 } },
+        ["sh", "-c", "sleep 0.5; wc -c"],
+        { stdin },
+      );
+      const [stdout, exit] = await Promise.all([
+        collect(proc.stdout),
+        proc.exitCode.catch((e: unknown) => e),
+        collect(proc.stderr),
+      ]);
+      // The command got what was counted, and none of the part after it.
+      expect(stdout.trim()).toBe("600");
+      expect(exit).toMatchObject({ code: "lost" });
+      expect(String((exit as Error).message)).toMatch(/stdin is incomplete: 600 bytes/);
+    } finally {
+      await full.cleanup();
+    }
+  });
+
+  it("a reset while stdin is still open stops the command, saying why", async () => {
+    const proc = await remoteExec(config, ["sh", "-c", "echo up; cat"], { stdin: "pipe" });
+    const writer = (proc.stdin as WritableStream<Uint8Array>).getWriter();
+    await writer.write(new TextEncoder().encode("partly\n"));
     const out = collect(proc.stdout).catch((e: unknown) => e);
     await sleep(200);
     target.reset();
     const error = await proc.exitCode.catch((e: unknown) => e);
     expect(error).toBeInstanceOf(RemoteExecError);
-    expect(error).toMatchObject({ code: "gone" });
-    expect(String((error as Error).message)).toMatch(/stdin isn't "pipe" or a stream/);
-    expect(target.execs.every((cmd) => !cmd.includes("--attach"))).toBe(true);
-    await out;
+    expect(error).toMatchObject({ code: "stdin" });
+    expect(String((error as Error).message)).toMatch(/stdin was still open/);
+    expect(await out).toBeInstanceOf(Error);
+    await eventually(() => keepers(proc.id).length === 0);
+  });
+
+  it('"pipe" stdin, once closed, carries on through a reset', async () => {
+    const proc = await remoteExec(config, ["sh", "-c", "cat; echo up; sleep 0.5; echo done"], {
+      stdin: "pipe",
+    });
+    const writer = (proc.stdin as WritableStream<Uint8Array>).getWriter();
+    await writer.write(new TextEncoder().encode("in\n"));
+    await writer.close();
+    let reset = false;
+    const [stdout, exitCode] = await Promise.all([
+      collect(proc.stdout, (text) => {
+        if (!reset && text.includes("up\n")) {
+          reset = true;
+          target.reset();
+        }
+      }),
+      proc.exitCode,
+    ]);
+    expect({ stdout, exitCode }).toEqual({ stdout: "in\nup\ndone\n", exitCode: 0 });
+    expect(target.resets).toBe(1);
   });
 
   it("a combined stderr is one stream in the order written, through a reset", async () => {
@@ -331,9 +426,36 @@ describe("reattach", () => {
     expect(target.resets).toBe(1);
   });
 
-  it("commands with stdin aren't detachable, and run as before", async () => {
-    const proc = await remoteExec(config, ["cat"], { stdin: new Blob(["hi"]).stream() });
-    expect(await finish(proc)).toMatchObject({ stdout: "hi", exitCode: 0 });
-    expect(target.execs.every((cmd) => !cmd.includes("--attach"))).toBe(true);
+  it("a stream as stdin, once it has ended, carries on through a reset", async () => {
+    const proc = await remoteExec(config, ["sh", "-c", "cat; echo up; sleep 0.5; echo done"], {
+      stdin: new Blob(["hi\n"]).stream(),
+    });
+    let reset = false;
+    const [stdout, exitCode] = await Promise.all([
+      collect(proc.stdout, (text) => {
+        if (!reset && text.includes("up\n")) {
+          reset = true;
+          target.reset();
+        }
+      }),
+      proc.exitCode,
+    ]);
+    expect({ stdout, exitCode }).toEqual({ stdout: "hi\nup\ndone\n", exitCode: 0 });
+    expect(target.resets).toBe(1);
+  });
+
+  it("a stream that fails ends the command's stdin there", async () => {
+    let pulls = 0;
+    const source = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          if (pulls++ === 0) controller.enqueue(new TextEncoder().encode("some"));
+          else controller.error(new Error("the source broke"));
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const proc = await remoteExec(config, ["cat"], { stdin: source });
+    expect(await finish(proc)).toMatchObject({ stdout: "some", exitCode: 0 });
   });
 });

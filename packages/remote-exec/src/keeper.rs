@@ -1,17 +1,17 @@
-//! Commands that outlive the call's execs (protocol 2, `Begin.detachMs > 0`).
+//! Commands that outlive the call's execs (protocol 2, `Begin.retentionMs > 0`).
 //!
 //! The exec'd `remote-exec session` forks at Begin: the child, the **keeper**, `setsid`s and becomes
 //! the session proper (lock, push, baseline, the command, pull), serving requests on a control
 //! socket, `<run_dir>/<id>.ctl`; the parent stays the exec and only **relays** bytes between its
 //! stdio and that socket. The keeper doesn't die with the relay: when the control connection
 //! closes (the host's Durable Object was reset, say) it **detaches**, keeps the command running,
-//! and waits `detachMs` for `remote-exec session --id <id> --attach`, a new relay, to send
+//! and waits `retentionMs` for `remote-exec session --id <id> --attach`, a new relay, to send
 //! `Reattach`. Last connection wins: a new one shuts the old one down.
 //!
 //! The command writes to the keeper's pipes, not the platform's. A pump per stream appends what it
 //! writes to `<state_dir>/jobs/<id>/{stdout,stderr}` and senders copy the spool, from the offsets
 //! the host asked for, to the descriptors of whichever `remote-exec run` is attached. So output is
-//! never lost while nobody listens, and a reattached host gets it exactly once. Past `SPOOL_CAP`
+//! never lost while nobody listens, and a reattached host gets it exactly once. Past `SPOOL_MAX`
 //! bytes not yet delivered, the pump stops reading and the command blocks, as it would on a full
 //! pipe.
 
@@ -34,7 +34,7 @@ use std::time::Duration;
 
 const CHUNK: usize = 64 * 1024;
 /// Undelivered bytes per stream before the command is made to wait.
-const SPOOL_CAP: u64 = 64 * 1024 * 1024;
+const SPOOL_MAX: u64 = 64 * 1024 * 1024;
 const GRACE: Duration = Duration::from_secs(2);
 
 pub fn ctl_path(id: &str) -> PathBuf {
@@ -146,14 +146,17 @@ pub fn attach(id: &str) -> i32 {
     }
 }
 
-/// Append to a spool. A write that would take it past `REMOTE_EXEC_TEST_SPOOL_MAX` bytes fails as
-/// on a full disk, for tests, like the other `REMOTE_EXEC_*` overrides; it can only lose output.
+/// Append to a spool. A write that would take it past `REMOTE_EXEC_TEST_SPOOL_MAX` bytes writes
+/// what fits and fails, as on a full disk, for tests, like the other `REMOTE_EXEC_*` overrides; it
+/// can only lose input or output. Either way, a failed write may have written part of `bytes`.
 fn spool_write(mut file: &File, bytes: &[u8]) -> io::Result<()> {
     if let Some(max) = std::env::var("REMOTE_EXEC_TEST_SPOOL_MAX")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
     {
-        if file.metadata()?.len() + bytes.len() as u64 > max {
+        let room = max.saturating_sub(file.metadata()?.len()) as usize;
+        if bytes.len() > room {
+            file.write_all(&bytes[..room])?;
             return Err(io::Error::from_raw_os_error(libc::ENOSPC));
         }
     }
@@ -257,21 +260,149 @@ struct State {
     run: Option<Arc<OwnedFd>>,
 }
 
-/// The most a command's stdin can carry in its RunSpec.
-pub const MAX_STDIN: usize = 1024 * 1024;
-
 /// How the keeper wires the command's stdio, besides its own stdout pipe.
 #[derive(Default)]
 pub struct KeepIo {
-    /// Written to the command's stdin, which is then closed; empty means /dev/null.
-    pub stdin: Vec<u8>,
+    /// The command's stdin comes framed from the first `run` (see `RunSpec.stdin`); otherwise it's
+    /// /dev/null.
+    pub stdin: bool,
     /// The command's stderr is its stdout pipe: one spool, in the order it wrote them.
     pub merge_stderr: bool,
+}
+
+/// The command's stdin, spooled like its output: `receive()` appends what the host sends, as fast
+/// as it comes, and a writer copies it to the command as it reads. So stdin ends as soon as the
+/// host has sent all of it, however slowly the command reads.
+struct Stdin {
+    spool: File,
+    state: Mutex<StdinState>,
+    cv: Condvar,
+}
+
+#[derive(Default)]
+struct StdinState {
+    /// Bytes received, and written to the command.
+    len: u64,
+    written: u64,
+    /// The end frame arrived: once written, the command's stdin closes.
+    ended: bool,
+    /// Nobody reads any more: the command closed its stdin, or exited.
+    closed: bool,
+    /// Bytes the host sent that the command won't get, because they couldn't be spooled, and why.
+    lost: u64,
+    lost_why: Option<String>,
+}
+
+impl Stdin {
+    /// Spool framed input from `run`'s stdin until the end frame. EOF before it is a disconnect:
+    /// the command's stdin stays open, and `stdin_open()` says so. Past `spool_max` bytes the
+    /// command hasn't read, wait, as a full pipe would make the host wait.
+    fn receive(&self, from: OwnedFd, spool_max: u64) {
+        let mut from = File::from(from);
+        let mut buf = vec![0u8; CHUNK];
+        loop {
+            let mut len = [0u8; 4];
+            if from.read_exact(&mut len).is_err() {
+                log("stdin", "run's stdin ended before its input did");
+                return;
+            }
+            let mut left = u32::from_le_bytes(len) as usize;
+            if left == 0 {
+                self.state.lock().unwrap().ended = true;
+                self.cv.notify_all();
+                return;
+            }
+            while left > 0 {
+                let n = left.min(CHUNK);
+                if from.read_exact(&mut buf[..n]).is_err() {
+                    log("stdin", "run's stdin ended in the middle of a chunk");
+                    return;
+                }
+                left -= n;
+                let mut st = self.state.lock().unwrap();
+                while !st.closed && st.lost_why.is_none() && st.len - st.written > spool_max {
+                    st = self.cv.wait(st).unwrap();
+                }
+                // Nobody reads it any more: drop it, and keep reading for the end.
+                if st.closed {
+                    continue;
+                }
+                // Past a gap, the rest is lost too: the command gets what came before it, then its
+                // end, and the host's call fails rather than look whole.
+                if st.lost_why.is_some() {
+                    st.lost += n as u64;
+                    continue;
+                }
+                if let Err(e) = spool_write(&self.spool, &buf[..n]) {
+                    log("stdin", &format!("can't spool the command's stdin: {e}"));
+                    st.lost += n as u64;
+                    st.lost_why = Some(e.to_string());
+                    st.ended = true;
+                    self.cv.notify_all();
+                    continue;
+                }
+                st.len += n as u64;
+                self.cv.notify_all();
+            }
+        }
+    }
+
+    /// Copy the spool to the command's stdin as it reads, and close it after the end frame. Only
+    /// what `receive()` counted: a write that failed may have left part of its chunk after it.
+    fn write_to(&self, mut pipe: File) {
+        let mut buf = vec![0u8; CHUNK];
+        loop {
+            let (at, want) = {
+                let mut st = self.state.lock().unwrap();
+                while !st.closed && st.written == st.len && !st.ended {
+                    st = self.cv.wait(st).unwrap();
+                }
+                if st.closed || st.written == st.len {
+                    return;
+                }
+                (st.written, CHUNK.min((st.len - st.written) as usize))
+            };
+            let n = match self.spool.read_at(&mut buf[..want], at) {
+                Ok(n) if n > 0 => n,
+                result => {
+                    let why = match result {
+                        Err(e) => e.to_string(),
+                        _ => "the spool is shorter than what was written to it".to_string(),
+                    };
+                    log("stdin", &format!("can't read the command's stdin back: {why}"));
+                    let mut st = self.state.lock().unwrap();
+                    st.lost += st.len - st.written;
+                    st.lost_why.get_or_insert(why);
+                    st.closed = true;
+                    self.cv.notify_all();
+                    return;
+                }
+            };
+            // A command that closed its stdin makes the write fail: SIGPIPE is ignored.
+            if pipe.write_all(&buf[..n]).is_err() {
+                self.close();
+                return;
+            }
+            self.state.lock().unwrap().written += n as u64;
+            self.cv.notify_all();
+        }
+    }
+
+    fn close(&self) {
+        self.state.lock().unwrap().closed = true;
+        self.cv.notify_all();
+    }
 }
 
 pub struct Job {
     pub pid: i32,
     pub done: Arc<AtomicBool>,
+    stdin: Option<Arc<Stdin>>,
+    /// Whether a run has been given stdin to feed: only the first is. A later one comes after a
+    /// disconnect, which lost whatever was in flight, so its host doesn't carry stdin on.
+    fed: AtomicBool,
+    /// Undelivered bytes per stream before the pump waits.
+    spool_max: u64,
     dir: PathBuf,
     spool: [File; 2],
     state: Mutex<State>,
@@ -279,7 +410,7 @@ pub struct Job {
 }
 
 impl Job {
-    /// Start the command on our pipes, with `io.stdin` (or /dev/null) as stdin. Returns the job and
+    /// Start the command on our pipes, with framed stdin (or /dev/null). Returns the job and
     /// its supervisor, which yields the exit code once the command and everything it left behind
     /// are gone.
     pub fn start(id: &str, spec: &procs::Spec, io: &KeepIo) -> Res<(Arc<Job>, JoinHandle<i32>)> {
@@ -303,25 +434,31 @@ impl Job {
             let (r, w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC)?;
             (Some(r), w)
         };
-        let (stdin, feed) = if io.stdin.is_empty() {
-            (File::open("/dev/null")?.into(), None)
-        } else {
+        let (stdin, feed) = if io.stdin {
             let (r, w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC)?;
-            (r, Some(w))
+            (r, Some((File::from(w), open("stdin")?)))
+        } else {
+            (File::open("/dev/null")?.into(), None)
         };
         let pid = procs::spawn(spec, [stdin, out_w, err_w])?;
-        if let Some(w) = feed {
-            // A command that stops reading early closes the pipe: SIGPIPE is ignored, so the
-            // write just fails, and the rest is dropped.
-            let data = io.stdin.clone();
-            std::thread::spawn(move || {
-                let _ = File::from(w).write_all(&data);
-            });
-        }
         let _ = fs::write(dir.join("pid"), pid.to_string());
+        let (pipe, stdin) = match feed {
+            Some((pipe, spool)) => (
+                Some(pipe),
+                Some(Arc::new(Stdin {
+                    spool,
+                    state: Mutex::new(StdinState::default()),
+                    cv: Condvar::new(),
+                })),
+            ),
+            None => (None, None),
+        };
         let job = Arc::new(Job {
             pid,
             done: Arc::new(AtomicBool::new(false)),
+            fed: AtomicBool::new(stdin.is_none()),
+            stdin,
+            spool_max: SPOOL_MAX,
             dir,
             spool,
             state: Mutex::new(State {
@@ -336,6 +473,9 @@ impl Job {
             }),
             cv: Condvar::new(),
         });
+        if let (Some(pipe), Some(stdin)) = (pipe, job.stdin.clone()) {
+            std::thread::spawn(move || stdin.write_to(pipe));
+        }
         for (s, r) in [(0, Some(out_r)), (1, err_r)] {
             let Some(r) = r else { continue };
             let job = job.clone();
@@ -347,6 +487,10 @@ impl Job {
                 let code = procs::wait_exit(pid);
                 procs::terminate_rest(pid, GRACE);
                 job.done.store(true, Ordering::SeqCst);
+                // Nothing reads stdin any more, so its end doesn't matter.
+                if let Some(stdin) = &job.stdin {
+                    stdin.close();
+                }
                 let _ = fs::write(job.dir.join("status"), code.to_string());
                 job.state.lock().unwrap().exit = Some(code);
                 job.cv.notify_all();
@@ -357,14 +501,36 @@ impl Job {
     }
 
     /// (stdout length, stderr length, exit code) so far.
-    /// Why the command's output is incomplete, if some of it couldn't be spooled.
+    /// Why the command's input or output is incomplete, if some of it couldn't be spooled.
     pub fn lost(&self) -> Option<String> {
-        let st = self.state.lock().unwrap();
-        let why = st.lost_why.as_ref()?;
-        Some(format!(
-            "the command's output is incomplete: {} bytes of stdout and {} of stderr couldn't be written to the container's spool ({why})",
-            st.lost[0], st.lost[1]
-        ))
+        let mut lost = Vec::new();
+        {
+            let st = self.state.lock().unwrap();
+            if let Some(why) = &st.lost_why {
+                lost.push(format!(
+                    "the command's output is incomplete: {} bytes of stdout and {} of stderr couldn't be written to the container's spool ({why})",
+                    st.lost[0], st.lost[1]
+                ));
+            }
+        }
+        if let Some(stdin) = &self.stdin {
+            let st = stdin.state.lock().unwrap();
+            if let Some(why) = &st.lost_why {
+                lost.push(format!(
+                    "the command's stdin is incomplete: {} bytes of it couldn't be passed through the container's spool ({why})",
+                    st.lost
+                ));
+            }
+        }
+        (!lost.is_empty()).then(|| lost.join("; "))
+    }
+
+    /// Whether the command still reads a stdin whose input hasn't all arrived.
+    pub fn stdin_open(&self) -> bool {
+        self.stdin.as_ref().is_some_and(|stdin| {
+            let st = stdin.state.lock().unwrap();
+            !st.ended && !st.closed
+        })
     }
 
     pub fn status(&self) -> (u64, u64, Option<i32>) {
@@ -389,7 +555,7 @@ impl Job {
                     st.lost[s] += n as u64;
                     continue;
                 }
-                while st.len[s].saturating_sub(st.delivered[s]) > SPOOL_CAP {
+                while st.len[s].saturating_sub(st.delivered[s]) > self.spool_max {
                     st = self.cv.wait(st).unwrap();
                 }
             }
@@ -414,9 +580,16 @@ impl Job {
         self.state.lock().unwrap().gen == gen
     }
 
-    /// Attach a `run`: its connection and its stdout and stderr, from the given offsets. A previous
-    /// attachment stops and its `run` is told to go.
-    pub fn attach(self: &Arc<Self>, conn: OwnedFd, out: OwnedFd, err: OwnedFd, from: (u64, u64)) {
+    /// Attach a `run`: its connection, its stdin (fed to the command if it's the first), and its
+    /// stdout and stderr, from the given offsets. A previous attachment stops and its `run` is told
+    /// to go.
+    pub fn attach(self: &Arc<Self>, conn: OwnedFd, stdin: OwnedFd, out: OwnedFd, err: OwnedFd, from: (u64, u64)) {
+        if let Some(feed) = self.stdin.clone() {
+            if !self.fed.swap(true, Ordering::SeqCst) {
+                let spool_max = self.spool_max;
+                std::thread::spawn(move || feed.receive(stdin, spool_max));
+            }
+        }
         let conn = Arc::new(conn);
         let gen = {
             let mut st = self.state.lock().unwrap();

@@ -24,7 +24,6 @@ import { unsafeToRepeat } from "../runtime/replay-safety";
 import type { WorkspaceModuleCallContext, WorkspaceRuntimeValue } from "../runtime/types";
 import {
   attachRemoteExec,
-  isDetachable,
   remoteExec,
   type RemoteExecOptions,
   type RemoteProcess,
@@ -74,12 +73,11 @@ export interface ExecModuleOptions {
    */
   description?: string;
   /**
-   * Let commands outlive a reset of the sandbox's Durable Object, such as a deploy of its Worker:
-   * see `RemoteExecConfig.reattach`. Reattaching goes through a fresh `target(context)` unless the
-   * options name a target of their own. Commands whose stdin is "pipe" or a stream, or a string
-   * over 1 MiB, can't reattach, and run as without it.
+   * How commands outlive a reset of either Durable Object, such as a deploy of its Worker: see
+   * `RemoteExecConfig.reattach`. Reattaching goes through a fresh `target(context)` unless the
+   * options name a target of their own.
    */
-  reattach?: boolean | ReattachOptions;
+  reattach?: ReattachOptions;
 }
 
 /** What `output()` resolves with: the platform's `ExecOutput`, plus remote exec's own reports. */
@@ -113,9 +111,6 @@ export const EXEC_DESCRIPTION = [
 
 const GONE =
   "exec: this command is no longer running here: it was stopped when the run paused, or when the Durable Object restarted.";
-
-/** GONE for a module with reattach, about a command that couldn't have it. */
-const NOT_DETACHABLE = `${GONE} Only a command whose stdin isn't "pipe" or a stream outlives a restart: give it its input as a string, at most 1 MiB, or in a file.`;
 
 /** How many bytes of `stream` code says it has, from a member's info. */
 function deliveredOf(info: CodemodeMemberInfo | undefined, stream: "stdout" | "stderr"): number {
@@ -195,9 +190,9 @@ interface ProcessState {
   readonly stdout: boolean;
   readonly stderr: boolean;
   /**
-   * Set for a command started with `reattach`: a keeper in the container holds it, so a process
-   * rebuilt after a restart picks it up again by `id`. Its `pull` and `cwd` are kept so it pulls
-   * back as it would have. Missing in state from before reattach existed.
+   * A keeper in the container holds the command, so a process rebuilt after a restart picks it up
+   * again by `id`. Its `pull` and `cwd` are kept so it pulls back as it would have. Missing in
+   * state from before every command had a keeper.
    */
   readonly detachable?: {
     readonly pull: readonly string[];
@@ -371,7 +366,7 @@ async function readOutput({ proc, fs, settings, id }: Running): Promise<RemoteEx
   };
 }
 
-/** A detachable command's job id: the call's id, hashed to a short, plain name. */
+/** A command's job id: the call's id, hashed to a short, plain name. */
 async function jobId(callId: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(callId));
   return `j${[...new Uint8Array(digest).slice(0, 16)].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
@@ -380,14 +375,19 @@ async function jobId(callId: string): Promise<string> {
 export function createExecModule(options: ExecModuleOptions): CodemodeModule {
   const settings = outputSettings(options.output);
   const agentPath = options.agentPath ?? DEFAULT_AGENT_PATH;
-  const reattach: ReattachOptions | undefined =
-    options.reattach === true ? {} : options.reattach || undefined;
-  /** exec()'s calls that can't reattach, and so aren't safe to repeat; bad options count as such. */
-  const unsafeUnlessDetachable = ([, rawOptions]: readonly WorkspaceRuntimeValue[]) =>
-    reattach === undefined || !isDetachable(reattach, parseOptions(rawOptions));
+  const reattach = options.reattach ?? {};
+  /**
+   * exec()'s calls with a stream as stdin, which aren't safe to repeat: a replay answers the
+   * stream's chunks from the journal and sends them nowhere, so a command started again would
+   * never get them. Bad options count as such.
+   */
+  const streamsStdin = ([, rawOptions]: readonly WorkspaceRuntimeValue[]) =>
+    parseOptions(rawOptions).stdin instanceof ReadableStream;
   // The commands this module is running, by id, while the scopes that started them last. A
   // process rebuilt in a later scope, or after a restart, finds nothing here.
   const running = new Map<string, Running>();
+  // The commands their scopes let go of, here: they were killed, and mustn't be reattached to.
+  const released = new Set<string>();
   let installed: Promise<unknown> | undefined;
 
   const target = async (context: WorkspaceModuleCallContext): Promise<ExecTarget> => {
@@ -408,8 +408,8 @@ export function createExecModule(options: ExecModuleOptions): CodemodeModule {
 
   const Process = module.define("Process", (state: ProcessState) => {
     /**
-     * The command, from this module's memory or, for a detachable one rebuilt after the Durable
-     * Object restarted, by reattaching to its keeper. `info` says how much of each stream code
+     * The command, from this module's memory or, for one rebuilt after the Durable Object
+     * restarted, by reattaching to its keeper. `info` says how much of each stream code
      * already has (a replayed run gets those bytes from its journal), so the streams carry on
      * from there; a method, which has no info, reattaches from the start.
      */
@@ -419,8 +419,7 @@ export function createExecModule(options: ExecModuleOptions): CodemodeModule {
     ): Promise<Running> => {
       const entry = running.get(state.id);
       if (entry !== undefined) return entry;
-      if (reattach === undefined) throw new Error(GONE);
-      if (state.detachable === undefined) throw new Error(NOT_DETACHABLE);
+      if (state.detachable === undefined || released.has(state.id)) throw new Error(GONE);
       const pending = attaching.get(state.id);
       if (pending !== undefined) return pending;
       const detachable = state.detachable;
@@ -507,7 +506,9 @@ export function createExecModule(options: ExecModuleOptions): CodemodeModule {
       stdin: state.stdin
         ? writable(async (context) => {
             const stream = (await live(context)).proc.stdin;
-            if (stream === undefined) throw new TypeError('exec: stdin isn\'t "pipe"');
+            // Rebuilt after a restart: the command carried on only because its stdin had ended.
+            if (stream === undefined)
+              throw new TypeError("exec: this command's stdin ended before the restart");
             return stream;
           })
         : field(null),
@@ -531,6 +532,7 @@ export function createExecModule(options: ExecModuleOptions): CodemodeModule {
         const entry = running.get(state.id);
         if (entry === undefined) return;
         running.delete(state.id);
+        released.add(state.id);
         if (!entry.exited) entry.proc.abort();
         for (const which of ["stdout", "stderr"] as const) {
           const opened = entry.opened[which];
@@ -547,9 +549,9 @@ export function createExecModule(options: ExecModuleOptions): CodemodeModule {
   });
 
   return module.module({
-    // A command that can't reattach mustn't run twice: an interruption while it starts fails the
-    // run. One that can has an id from the call's alone, so running the call again finds the
-    // keeper the first attempt started, and reattaches to it instead.
+    // A command's id comes from the call's alone, so running the call again finds the keeper the
+    // first attempt started, and reattaches to it instead. Only a stream as stdin can't be sent
+    // again: an interruption while such a command starts fails the run.
     exec: unsafeToRepeat(async ([argv, rawOptions], context) => {
       if (!options.readOnly && context.access !== "read-write")
         throw new Error("codemode:exec requires Workspace write access.");
@@ -579,37 +581,28 @@ export function createExecModule(options: ExecModuleOptions): CodemodeModule {
           ? starting.signal
           : AbortSignal.any([execOptions.signal, starting.signal]);
       const fs = options.fs();
-      // As remoteExec() decides: a command whose stdin is a stream, or "pipe", or too much input,
-      // can't be resumed, so it runs as without reattach.
-      const detachable = reattach !== undefined && isDetachable(reattach, execOptions);
-      const id = detachable
-        ? await jobId(context.callId)
-        : `x${context.callId.replace(/[^A-Za-z0-9]/g, "").slice(-40)}${Math.random().toString(36).slice(2, 8)}`;
+      const id = await jobId(context.callId);
       const run = async () => {
         const config = {
           target: await unlessAborted(target(context), signal),
           fs,
           agentPath,
           id,
-          ...(reattach === undefined
-            ? {}
-            : { reattach: { target: () => options.target(context), ...reattach } }),
+          reattach: { target: () => options.target(context), ...reattach },
           ...(options.workspaceRoot ? { workspaceRoot: options.workspaceRoot } : {}),
           ...(options.containerRoot ? { containerRoot: options.containerRoot } : {}),
           ...(options.limits ? { limits: options.limits } : {}),
         };
         for (let attempt = 1; ; attempt++) {
           try {
-            // `input` is bytes, sent again with each attempt, so unlike a caller's stream it can
-            // retry.
             return await remoteExec(config, args, { ...execOptions, signal });
           } catch (error) {
-            if (!(detachable && error instanceof RemoteExecError && error.code === "exists"))
-              throw error;
+            if (!(error instanceof RemoteExecError && error.code === "exists")) throw error;
           }
           // An earlier attempt of this call got as far as the keeper, and lost the answer (the
           // Durable Object restarted meanwhile, say): carry on with its command. Code has read
-          // nothing. If the command never started, the keeper lets go of the id: start it here.
+          // nothing, and written nothing: one whose stdin was still open is stopped. If the
+          // command never started, the keeper lets go of the id: start it here.
           try {
             return await attachRemoteExec(config, id, {
               stdout: execOptions.stdout ?? "pipe",
@@ -671,17 +664,13 @@ export function createExecModule(options: ExecModuleOptions): CodemodeModule {
         stdin: execOptions.stdin === "pipe",
         stdout: (execOptions.stdout ?? "pipe") === "pipe",
         stderr: (execOptions.stderr ?? "pipe") === "pipe",
-        ...(detachable
-          ? {
-              detachable: {
-                pull: execOptions.pull ?? [],
-                cwd: execOptions.cwd ?? null,
-                ...(execOptions.signal === undefined ? {} : { signal: execOptions.signal }),
-              },
-            }
-          : {}),
+        detachable: {
+          pull: execOptions.pull ?? [],
+          cwd: execOptions.cwd ?? null,
+          ...(execOptions.signal === undefined ? {} : { signal: execOptions.signal }),
+        },
       });
-    }, unsafeUnlessDetachable),
+    }, streamsStdin),
   });
 }
 

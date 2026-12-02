@@ -8,7 +8,7 @@
 
 @0xf207ac577c32e5f0;
 
-# 2: Begin.detachMs, Reattach/Reattached (commands that outlive the call's execs), and
+# 2: Begin.retentionMs, Reattach/Reattached (commands that outlive the call's execs), and
 #    RunSpec.stdin and mergeStderr for them.
 const protocolVersion :UInt16 = 2;
 
@@ -41,9 +41,11 @@ struct RunSpec {
   cwd  @1 :Text;
   env  @2 :List(EnvVar);    # added to the image's environment
   user @3 :Text;            # "uid:gid" or ""
-  # With a keeper only (Begin.detachMs > 0), whose command otherwise gets /dev/null as stdin and
-  # its own stderr:
-  stdin       @4 :Data;     # fed to the command, then closed; at most 1 MiB
+  # With a keeper only (Begin.retentionMs > 0), whose command otherwise gets /dev/null as stdin
+  # and its own stderr:
+  stdin       @4 :Bool;     # run's stdin carries the command's, framed: chunks of a u32
+                            # little-endian length and that many bytes, then a 0 length for the
+                            # end. EOF without it is a disconnect, which leaves stdin open.
   mergeStderr @5 :Bool;     # stderr goes to stdout's pipe, so one spool keeps them interleaved
 
   struct EnvVar {
@@ -91,9 +93,9 @@ struct Request {
     lock          @2 :Bool;
     lockTimeoutMs @3 :UInt32;
     protocol      @4 :UInt16;
-    detachMs      @5 :UInt32;  # 0: the command dies with the call (protocol 1). Otherwise a keeper
-                               # owns it, spools its output, and waits this long for a reattach
-                               # after the host goes; the command gets /dev/null as stdin.
+    retentionMs   @5 :UInt32;  # 0: the command dies with the call (protocol 1). Otherwise a keeper
+                               # owns it, spools its output, and keeps it this long for a reattach
+                               # after the host goes.
   }
 
   struct Reattach {
@@ -141,6 +143,8 @@ struct Response {
     exitCode     @5 :Int32;
     stdoutLength @6 :UInt64;  # spooled so far
     stderrLength @7 :UInt64;
+    stdinOpen    @8 :Bool;    # the command's framed stdin hasn't ended: what was in flight when
+                              # the host went is lost, so it can't be carried on exactly
   }
 
   struct Begun {

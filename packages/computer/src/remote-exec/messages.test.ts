@@ -23,7 +23,7 @@ function fromJson(value: unknown, key = ""): unknown {
   if (value && typeof value === "object") {
     return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, fromJson(v, k)]));
   }
-  return ["hash", "data", "token", "stdin"].includes(key) && typeof value === "string"
+  return ["hash", "data", "token"].includes(key) && typeof value === "string"
     ? fromHex(value)
     : value;
 }
