@@ -325,7 +325,8 @@ new CodemodeBackend({
   order. A restart while `exec()` itself runs is safe too: the command's id comes from the call's,
   so running the call again finds the command the first attempt started.
 - **When it can't.** A command whose `stdin` is `"pipe"` or a stream can't resume exactly, and runs
-  as without `reattach`. So does one whose string input is over 1 MiB. A container replaced in the
+  as without `reattach`. So does one whose string input is over 1 MiB. A restart stops it, and the
+  error says why. A container replaced in the
   meantime, such as by a deploy that changes its image, has lost the command, and it fails with
   `gone`.
 

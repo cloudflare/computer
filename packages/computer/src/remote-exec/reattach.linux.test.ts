@@ -245,7 +245,9 @@ describe("reattach", () => {
   });
 
   it("input reaches the command from the keeper, and the command survives a reset", async () => {
-    const lines = Array.from({ length: 20 }, (_, i) => `line ${i + 1}`).map((line) => `${line}\n`).join("");
+    const lines = Array.from({ length: 20 }, (_, i) => `line ${i + 1}`)
+      .map((line) => `${line}\n`)
+      .join("");
     // Echoes its input slowly, so the reset lands while it's still reading.
     const proc = await remoteExec(
       config,
@@ -272,6 +274,19 @@ describe("reattach", () => {
     const proc = await remoteExec(config, ["wc", "-c"], { input: big });
     expect(await finish(proc)).toMatchObject({ stdout: `${big.length}\n`, exitCode: 0 });
     expect(target.execs.every((cmd) => !cmd.includes("--attach"))).toBe(true);
+  });
+
+  it("a streamed stdin isn't detachable, and a reset stops the command saying why", async () => {
+    const proc = await remoteExec(config, ["sh", "-c", "echo up; sleep 30"], { stdin: "pipe" });
+    const out = collect(proc.stdout).catch((e: unknown) => e);
+    await sleep(200);
+    target.reset();
+    const error = await proc.exitCode.catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(RemoteExecError);
+    expect(error).toMatchObject({ code: "gone" });
+    expect(String((error as Error).message)).toMatch(/stdin isn't "pipe" or a stream/);
+    expect(target.execs.every((cmd) => !cmd.includes("--attach"))).toBe(true);
+    await out;
   });
 
   it("a combined stderr is one stream in the order written, through a reset", async () => {

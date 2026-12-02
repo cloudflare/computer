@@ -318,9 +318,17 @@ export async function remoteExec(
       let code: number;
       try {
         code = await run.exitCode;
-      } catch (error) {
+      } catch (caught) {
         // Without the abort, the remote-exec session keeps its root's lock until it times out.
         session.abort();
+        // With reattach, say why this one didn't: it's the caller's choice of stdin.
+        const error =
+          reattach !== undefined && (reattach.isDisconnect ?? isDisconnect)(caught)
+            ? new RemoteExecError(
+                "gone",
+                `exec: the command was stopped when the connection to its container broke: only a command whose stdin isn't "pipe" or a stream outlives a restart (${caught instanceof Error ? caught.message : String(caught)})`,
+              )
+            : caught;
         rejectPulled(error);
         throw error;
       } finally {

@@ -114,6 +114,9 @@ export const EXEC_DESCRIPTION = [
 const GONE =
   "exec: this command is no longer running here: it was stopped when the run paused, or when the Durable Object restarted.";
 
+/** GONE for a module with reattach, about a command that couldn't have it. */
+const NOT_DETACHABLE = `${GONE} Only a command whose stdin isn't "pipe" or a stream outlives a restart: give it its input as a string, at most 1 MiB, or in a file.`;
+
 /** How many bytes of `stream` code says it has, from a member's info. */
 function deliveredOf(info: CodemodeMemberInfo | undefined, stream: "stdout" | "stderr"): number {
   return info?.delivered[stream] ?? 0;
@@ -406,7 +409,8 @@ export function createExecModule(options: ExecModuleOptions): CodemodeModule {
     ): Promise<Running> => {
       const entry = running.get(state.id);
       if (entry !== undefined) return entry;
-      if (state.detachable === undefined || reattach === undefined) throw new Error(GONE);
+      if (reattach === undefined) throw new Error(GONE);
+      if (state.detachable === undefined) throw new Error(NOT_DETACHABLE);
       const pending = attaching.get(state.id);
       if (pending !== undefined) return pending;
       const detachable = state.detachable;
