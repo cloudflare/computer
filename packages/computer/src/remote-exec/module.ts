@@ -274,15 +274,35 @@ function arrayBuffer(bytes: Uint8Array): ArrayBuffer {
   return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
 }
 
-/** Read both pipes to the end, keeping their tails, then wait for the exit and the pull. */
-async function takeOutput(running: Running): Promise<RemoteExecOutput> {
+/**
+ * Read both pipes to the end, keeping their tails, then wait for the exit and the pull. If `signal`
+ * aborts first, because the run was cancelled or the call passed its deadline, nobody is left to
+ * read the output: the command is killed, which skips its pull, and this settles as soon as it has
+ * exited. A bridge that's cancelling a run waits for its calls to settle, so a call that waited for
+ * the command to exit on its own would hold the cancel up for as long as the command ran.
+ */
+async function takeOutput(running: Running, signal: AbortSignal): Promise<RemoteExecOutput> {
   if (running.outputTaken) throw new TypeError("exec: output() can only be called once");
   if (running.streamed)
     throw new TypeError(
       "exec: output() reads stdout and stderr, so it can't be called once either has been read",
     );
   running.outputTaken = true;
-  const { proc, fs, settings, id } = running;
+  const { proc } = running;
+  const kill = () => {
+    if (!running.exited) proc.abort();
+  };
+  if (signal.aborted) kill();
+  else signal.addEventListener("abort", kill, { once: true });
+  try {
+    return await readOutput(running);
+  } finally {
+    signal.removeEventListener("abort", kill);
+  }
+}
+
+/** Both pipes' tails, the exit code and the sync reports, once the command has exited. */
+async function readOutput({ proc, fs, settings, id }: Running): Promise<RemoteExecOutput> {
   const capture = async (
     stream: ReadableStream<Uint8Array> | undefined,
     which: string,
@@ -355,7 +375,7 @@ export function createExecModule(options: ExecModuleOptions): CodemodeModule {
       stderr: state.stderr ? readable(pipe("stderr")) : field(null),
       // After the pull, so its files are in the workspace by then.
       exitCode: promised(() => live().proc.exitCode),
-      output: async () => takeOutput(live()) as never,
+      output: async (_args, context) => takeOutput(live(), context.signal) as never,
       kill: async ([signal]) => {
         const number = signalOf(signal);
         live().proc.kill(number);
