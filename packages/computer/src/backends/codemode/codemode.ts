@@ -30,12 +30,14 @@ import type {
   WorkspaceRuntimeLoader,
   WorkspaceRuntimePendingCall,
   WorkspaceRuntimeExecExit,
+  WorkspaceRuntimeResumedExec,
   WorkspaceRuntimeValue,
 } from "../../runtime/types";
 import { WORKSPACE_ROOT } from "../../workspace-root";
 import { decodeRuntimeFrames, type RuntimeFrame } from "./frames";
 import {
   answerCall,
+  hasAnsweredCall,
   clearResume,
   createResumeTables,
   RESUME_TABLES,
@@ -161,6 +163,25 @@ export interface CodemodeBackendOptions {
    * change in any release.
    */
   onWait?: (call: WorkspaceRuntimePendingCall) => void | Promise<void>;
+  /**
+   * Called when a run that was waiting in `ctx.interrupt()` starts
+   * again, because its last waiting call was answered: through
+   * `respond()`, while it was being released, or before or after a
+   * restart. It's called once the run's isolate has started, before the
+   * run loads its code or makes its next host call, so whatever serves
+   * those calls, such as a session that let go when the run paused, can
+   * come back for them. The run doesn't wait for it, so its next host
+   * call can arrive before a promise this returns settles: what serves
+   * that call has to wait for its own setup. A run that can't start
+   * again fails instead, without a call. It's called at least once for
+   * a run that starts again, and may be called more than once for the
+   * same answers: a restart before the run gets back to the answered
+   * call, including one just before this is called, starts the run
+   * again and calls this again. Treat it as a wake-up, not a count of
+   * resumes. What it throws is logged and otherwise ignored.
+   * Experimental: it may change in any release.
+   */
+  onResumed?: (exec: WorkspaceRuntimeResumedExec) => void | Promise<void>;
   /**
    * Called once a detached exec exits, however it exits, with how it
    * ended. An exec detaches through `runtime.detachExec()`, or the exec
@@ -772,7 +793,12 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
       );
       return;
     }
-    this.#queueRelaunch(record, { ...saved, attempt }, true);
+    // Its last answer may have come before the restart, while it was
+    // being released. It starts again for that answer, so it's resumed,
+    // but still counts as an attempt, so a run that keeps failing before
+    // it gets back to the answered call isn't started forever.
+    const answered = hasAnsweredCall(this.#host.db, this.#backendId, id);
+    this.#queueRelaunch(record, { ...saved, attempt }, true, answered);
   }
 
   #loadResume(record: ExecutionRecord) {
@@ -804,11 +830,13 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
   }
 
   // Queue a run to start again, on the runtime code it started on.
-  // Resuming after an answer isn't an attempt.
+  // Resuming after an answer isn't an attempt. A run that starts again
+  // for its answers is `resumed`, and `onResumed` hears about it.
   #queueRelaunch(
     record: ExecutionRecord,
     saved: NonNullable<ReturnType<typeof loadResume>>,
     counts: boolean,
+    resumed: boolean,
   ) {
     const { start } = saved;
     if (start.version !== JOURNAL_VERSION || start.fingerprint !== this.#fingerprint()) {
@@ -821,7 +849,7 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
     this.#recoveryQueue.push(() => {
       if (record.status !== "running" || record.finalization) return;
       this.#recovering.add(record.id);
-      this.#relaunch(record, saved, counts);
+      this.#relaunch(record, saved, counts, resumed);
     });
   }
 
@@ -980,7 +1008,7 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
     if (record.status !== "running" || record.waiting !== "released") return;
     const saved = this.#loadResume(record);
     if (saved === undefined || saved.waitingSince !== null) return;
-    this.#queueRelaunch(record, saved, false);
+    this.#queueRelaunch(record, saved, false, true);
     this.#drainRecoveries();
   }
 
@@ -1062,6 +1090,7 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
     record: ExecutionRecord,
     { policy, attempt, start, waitedMs }: NonNullable<ReturnType<typeof loadResume>>,
     counts: boolean,
+    resumed: boolean,
   ) {
     const id = record.id;
     const fail = (message: string) => this.#failInterrupted(record, message);
@@ -1102,24 +1131,47 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
           ),
         });
       }
-      void this.#launch(record, {
-        capability: this.#capability(),
-        modules: start.modules,
-        entryName: start.entryName,
-        input: start.input,
-        context: {
-          env: start.env,
-          cwd: start.cwd,
-          stdin: fromBase64(start.stdin),
-          ...(durable === undefined ? {} : { durable }),
+      // Told only once its isolate has started: a run that can't start
+      // again fails instead.
+      const onStarted = resumed ? () => this.#notifyResumed(record) : undefined;
+      void this.#launch(
+        record,
+        {
+          capability: this.#capability(),
+          modules: start.modules,
+          entryName: start.entryName,
+          input: start.input,
+          context: {
+            env: start.env,
+            cwd: start.cwd,
+            stdin: fromBase64(start.stdin),
+            ...(durable === undefined ? {} : { durable }),
+          },
+          timeoutMs: remainingMs,
+          cpuMs: start.cpuMs,
+          journal,
         },
-        timeoutMs: remainingMs,
-        cpuMs: start.cpuMs,
-        journal,
-      });
+        onStarted,
+      );
     } catch (error) {
       fail(error instanceof Error ? error.message : String(error));
     }
+  }
+
+  #notifyResumed(record: ExecutionRecord) {
+    const { onResumed } = this.#options;
+    if (onResumed === undefined) return;
+    const exec: WorkspaceRuntimeResumedExec = {
+      id: record.id,
+      backend: this.#backendId,
+      metadata: this.#metadataOf(record.id),
+    };
+    // After the current call, so the hook can't hold up the run.
+    void Promise.resolve()
+      .then(() => onResumed(exec))
+      .catch((error: unknown) => {
+        console.error({ message: "onResumed failed", id: record.id, error: String(error) });
+      });
   }
 
   // What a run depends on to replay the same way. A run resumes only on
@@ -1376,8 +1428,12 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
       cpuMs: number;
       journal: ExecutionJournal | undefined;
     },
+    // Called once the run's isolate has started: when its runner hands
+    // over its output, which it does before it imports the run's code.
+    onStarted?: () => void,
   ): Promise<void> {
     this.#markRunning(record.id, spec.timeoutMs);
+    let started = onStarted;
     try {
       const execution = record.execution ?? this.#execution(record.id, undefined);
       const bridge = new WorkspaceRuntimeBridge(spec.capability, {
@@ -1392,7 +1448,12 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
         maxTotalResponseBytes: this.#options.maxCapabilityResponseBytes,
         maxStreamBytes: this.#options.maxStreamBytes,
         maxResultBytes: this.#options.maxResultBytes,
-        onAttachOutput: (readable) => this.#pumpFrames(record, readable),
+        onAttachOutput: (readable) => {
+          const once = started;
+          started = undefined;
+          once?.();
+          return this.#pumpFrames(record, readable);
+        },
         execution,
         onWait: (call) => {
           this.#notifyWait(record, call);

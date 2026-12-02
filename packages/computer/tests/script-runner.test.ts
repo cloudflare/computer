@@ -2506,6 +2506,128 @@ describe("interrupts", () => {
     });
   });
 
+  // What onResumed heard about a run, with the session events it had made by then.
+  async function resumes(id: string) {
+    const response = await SELF.fetch(
+      `https://example.test/interrupt-resumes?id=${encodeURIComponent(id)}`,
+    );
+    return (await response.json()) as Array<{
+      exec: { id: string; backend: string; metadata: Record<string, string> };
+      events: string[];
+    }>;
+  }
+
+  it("tells onResumed when its answer starts a released run again", async () => {
+    await start("resume-hook", session, { metadata: { conversation: "c5" } });
+    const call = await waitingCall("resume-hook");
+    // Released: its scope has closed.
+    await vi.waitFor(async () => expect(await sessionEvents("resume-hook")).toContain("closed 1"));
+    expect(await resumes("resume-hook")).toEqual([]);
+    await respond("resume-hook", call.callId, { ok: true });
+    expect(await result("resume-hook")).toMatchObject({ status: "completed" });
+    // Heard before the resumed run made its first call.
+    expect(await resumes("resume-hook")).toEqual([
+      {
+        exec: { id: "resume-hook", backend: "codemode", metadata: { conversation: "c5" } },
+        events: ["start 1", "approve", "close paused 1", "closed 1"],
+      },
+    ]);
+  });
+
+  it("tells onResumed once, when the last of a run's waiting calls is answered", async () => {
+    await start(
+      "resume-last",
+      `
+        import { approveLater } from "codemode:test-host";
+        export default async () => Promise.all([approveLater("one"), approveLater("two")]);
+      `,
+    );
+    const first = await waitingCall("resume-last");
+    const second = await waitingCall("resume-last", first.callId);
+    await respond("resume-last", first.callId, 1);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(await resumes("resume-last")).toEqual([]);
+    await respond("resume-last", second.callId, 2);
+    expect(await result("resume-last")).toMatchObject({ status: "completed", value: [1, 2] });
+    expect(await resumes("resume-last")).toHaveLength(1);
+  });
+
+  it("tells onResumed when the answer arrived while the run was being released", async () => {
+    await start(
+      "resume-early",
+      `
+        import { approve, slowTick } from "codemode:test-host";
+        export default async () => Promise.all([slowTick(500, "early"), approve("x")]);
+      `,
+    );
+    const call = await waitingCall("resume-early");
+    await respond("resume-early", call.callId, { ok: true });
+    expect(await result("resume-early")).toMatchObject({ status: "completed" });
+    expect(await resumes("resume-early")).toHaveLength(1);
+  });
+
+  it("tells onResumed when a run waiting across a restart is answered", async () => {
+    await start("resume-restart", approval);
+    await waitingCall("resume-restart");
+    await SELF.fetch("https://example.test/durable-restart", { method: "POST" });
+    const call = await waitingCall("resume-restart");
+    expect(await resumes("resume-restart")).toEqual([]);
+    await respond("resume-restart", call.callId, { ok: true });
+    expect(await result("resume-restart")).toMatchObject({ status: "completed" });
+    expect(await resumes("resume-restart")).toHaveLength(1);
+  });
+
+  it("tells onResumed nothing when the answered run can't start again", async () => {
+    await start("resume-refused", approval);
+    const call = await waitingCall("resume-refused");
+    await SELF.fetch("https://example.test/refuse-loads?refuse=load");
+    try {
+      await respond("resume-refused", call.callId, { ok: true });
+      const settled = await result("resume-refused");
+      expect(settled.status).toBe("failed");
+      expect(settled.stderr).toContain("The loader refused the run.");
+    } finally {
+      await SELF.fetch("https://example.test/refuse-loads?refuse=");
+    }
+    expect(await resumes("resume-refused")).toEqual([]);
+  });
+
+  it("tells onResumed nothing when the answered run's isolate fails before it runs", async () => {
+    await start("resume-refused-evaluate", approval);
+    const call = await waitingCall("resume-refused-evaluate");
+    await SELF.fetch("https://example.test/refuse-loads?refuse=evaluate");
+    try {
+      await respond("resume-refused-evaluate", call.callId, { ok: true });
+      const settled = await result("resume-refused-evaluate");
+      expect(settled.status).toBe("failed");
+      expect(settled.stderr).toContain("The isolate refused the run.");
+    } finally {
+      await SELF.fetch("https://example.test/refuse-loads?refuse=");
+    }
+    expect(await resumes("resume-refused-evaluate")).toEqual([]);
+  });
+
+  it("tells onResumed when a restart cut short the release its answer arrived during", async () => {
+    await start("resume-restart-releasing", session, { metadata: { holdClose: "1" } });
+    const call = await waitingCall("resume-restart-releasing");
+    // Its scope's close is held, so it's still being released when the answer comes.
+    await vi.waitFor(async () =>
+      expect(await sessionEvents("resume-restart-releasing")).toContain("close paused 1"),
+    );
+    await respond("resume-restart-releasing", call.callId, { ok: true });
+    await SELF.fetch("https://example.test/durable-restart", { method: "POST" });
+    expect(await result("resume-restart-releasing")).toMatchObject({ status: "completed" });
+    expect(await resumes("resume-restart-releasing")).toHaveLength(1);
+  });
+
+  it("tells onResumed nothing about a run killed while it waits", async () => {
+    await start("resume-kill", approval);
+    await waitingCall("resume-kill");
+    await SELF.fetch("https://example.test/runtime-kill?id=resume-kill", { method: "POST" });
+    expect(await result("resume-kill")).toMatchObject({ status: "cancelled" });
+    expect(await resumes("resume-kill")).toEqual([]);
+  });
+
   it("ends the call into its Dynamic Worker once it's released, and resumes with the answer", async () => {
     await start("watch-release", approval, watched("watch-release"));
     const call = await waitingCall("watch-release");
