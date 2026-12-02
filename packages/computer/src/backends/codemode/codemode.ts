@@ -753,7 +753,7 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
         if (row.detached !== 1) return true;
         if (row.kept !== 1) return false;
         this.#host.db.run(
-          `UPDATE workspace_runtime_executions SET kept = 0, finished_at = ?
+          `UPDATE workspace_runtime_executions SET detached = 0, kept = 0, finished_at = ?
            WHERE backend = ? AND id = ?`,
           Date.now(),
           this.#backendId,
@@ -766,8 +766,9 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
         );
         return true;
       }
+      // Its reader gets its result, so it isn't kept either.
       this.#host.db.run(
-        `UPDATE workspace_runtime_executions SET detached = 0 WHERE backend = ? AND id = ?`,
+        `UPDATE workspace_runtime_executions SET detached = 0, kept = 0 WHERE backend = ? AND id = ?`,
         this.#backendId,
         input.id,
       );
@@ -1671,13 +1672,14 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
     assertExecutionId(input.id);
     const record = this.#recordFor(input.id);
     if (!record) throw runtimeError("ENOENT", `no such execution: ${input.id}`);
-    await this.#cancel(record, "Execution cancelled.\n");
-    // Whoever kills a kept run isn't coming back for it.
+    // Whoever kills a kept run isn't coming back for it. Cleared before
+    // it ends, so it never takes the place of a kept run still waiting.
     this.#host.db.run(
       `UPDATE workspace_runtime_executions SET kept = 0 WHERE backend = ? AND id = ?`,
       this.#backendId,
       input.id,
     );
+    await this.#cancel(record, "Execution cancelled.\n");
   }
 
   async disposeExec(input: { id: string }): Promise<void> {

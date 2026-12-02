@@ -530,6 +530,77 @@ describe("CodemodeBackend", () => {
       await expect(runtime.getExec("kept-killed")).rejects.toMatchObject({ code: "ENOENT" });
     });
 
+    // A workspace whose runs each wait for their own release, in the
+    // order they start, and keep at most one kept run.
+    async function oneKeptWorkspace() {
+      const gates: Array<() => void> = [];
+      const load = vi.fn<WorkspaceRuntimeLoader["load"]>(() => {
+        const gate = new Promise<void>((resolve) => gates.push(resolve));
+        return {
+          getEntrypoint() {
+            return {
+              evaluate: async (
+                _input: unknown,
+                host: {
+                  assertResult(value: unknown): Promise<void>;
+                  attachOutput(readable: ReadableStream<Uint8Array>): Promise<void>;
+                },
+              ) => {
+                await gate;
+                await evaluateResult(host, null);
+              },
+            };
+          },
+        };
+      });
+      const exits: WorkspaceRuntimeExecExit[] = [];
+      const workspace = new Workspace({
+        storage: new SQLiteTestStorage(),
+        backends: [
+          new CodemodeBackend({
+            loader: { load },
+            maxRetainedExecutions: 1,
+            onDetachedExit: (exec) => void exits.push(exec),
+          }),
+        ],
+      });
+      await workspace.fs.mkdir("/workspace", { recursive: true });
+      const { runtime } = workspace;
+      // A kept run that has ended, waiting to be taken back.
+      const first = await runtime.exec("export default null", { id: "kept-first" });
+      await runtime.detachExec(first.id, { keepUntilAttached: true });
+      await vi.waitFor(() => expect(gates).toHaveLength(1));
+      gates[0]?.();
+      await vi.waitFor(() => expect(exits).toHaveLength(1));
+      const second = await runtime.exec("export default null", { id: "kept-second" });
+      await runtime.detachExec(second.id, { keepUntilAttached: true });
+      await vi.waitFor(() => expect(gates).toHaveLength(2));
+      return { runtime, second, releaseSecond: () => gates[1]?.() };
+    }
+
+    it("doesn't keep a run taken back while it's still running", async () => {
+      const { runtime, second, releaseSecond } = await oneKeptWorkspace();
+      expect(await runtime.attachExec("kept-second")).toBe(true);
+      releaseSecond();
+      await second.result();
+      // Reading a run drops what retention drops.
+      await runtime.getExec("kept-second");
+      // The run its reader already has takes no place from the one waiting.
+      expect(await runtime.attachExec("kept-first")).toBe(true);
+    });
+
+    it("doesn't let a kept run killed while running push out another", async () => {
+      const { runtime } = await oneKeptWorkspace();
+      await runtime.killExec("kept-second");
+      expect(await runtime.attachExec("kept-first")).toBe(true);
+    });
+
+    it("says a kept run taken back is still the caller's when it's taken back again", async () => {
+      const { runtime } = await oneKeptWorkspace();
+      expect(await runtime.attachExec("kept-first")).toBe(true);
+      expect(await runtime.attachExec("kept-first")).toBe(true);
+    });
+
     it("keeps at most maxRetainedExecutions kept runs, dropping the oldest", async () => {
       const { workspace, exits, release } = await detachedWorkspace(null, true, 8, {
         maxRetainedExecutions: 2,
