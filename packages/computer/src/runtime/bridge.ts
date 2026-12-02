@@ -462,7 +462,14 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
       this.#journal?.diverged(step.message);
       return reject(step.message);
     }
-    if (step?.kind === "live" && step.rerun && isUnsafeToRepeat(this.#hostFunction(name))) {
+    if (
+      step?.kind === "live" &&
+      step.rerun &&
+      !codemodeCall &&
+      // Only a host function's predicate sees its arguments, converted as the function would
+      // receive them: other calls, such as a file write's bytes, aren't host values.
+      isUnsafeToRepeat(this.#hostFunction(name), () => hostArguments(args))
+    ) {
       const message = `The execution was interrupted while ${name.slice("host/".length)} was running, which isn't safe to repeat.`;
       this.#journal?.diverged(message);
       return reject(message);
@@ -877,15 +884,16 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
     if (typeof fn !== "function") {
       throw new Error(`Unknown Workspace host module call ${JSON.stringify(name)}.`);
     }
-    if (rerun && isUnsafeToRepeat(fn)) {
-      const message = `The execution was interrupted while ${name.slice("host/".length)} was running, which isn't safe to repeat.`;
-      this.#journal?.diverged(message);
-      throw new Error(message);
-    }
     // Done before the first await, so the isolate's pushes find their streams.
     const streams: ArgumentStream[] = [];
     const hostArgs = this.#withArguments(args, this.#journal === undefined ? undefined : streams);
     try {
+      // Given the arguments as the function would get them, for a mark that depends on them.
+      if (rerun && isUnsafeToRepeat(fn, hostArgs)) {
+        const message = `The execution was interrupted while ${name.slice("host/".length)} was running, which isn't safe to repeat.`;
+        this.#journal?.diverged(message);
+        throw new Error(message);
+      }
       const value: unknown = await fn.call(
         receiver,
         hostArgs,

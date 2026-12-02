@@ -195,6 +195,14 @@ modules: {
 }
 ```
 
+A second argument narrows the mark to some calls: given the call's arguments, it says whether this
+one is unsafe, and throwing counts as yes. `codemode:exec`'s `exec` uses it, since only commands that
+can't [reattach](./20_remote_exec.md#surviving-restarts) are unsafe to start twice:
+
+```ts
+send: unsafeToRepeat(sendMessage, ([message]) => message.idempotencyKey === undefined),
+```
+
 ### Waiting for an answer
 
 A host module function can pause a replayable run until someone answers, for example to approve an action. Like replay, this is experimental. The code being run just calls the function and gets its result, however long the answer takes:
