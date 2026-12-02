@@ -309,6 +309,8 @@ describe("WorkspaceRuntimeBridge journal", () => {
               await context.interrupt("first"),
               await context.interrupt("second"),
             ],
+            approve: async (_args: unknown, context: WorkspaceModuleCallContext) =>
+              context.interrupt("approve?"),
           },
         ],
       ]),
@@ -415,6 +417,30 @@ describe("WorkspaceRuntimeBridge journal", () => {
     await expect(message(target.call("host/codemode:test.twice", args))).resolves.toContain(
       "ctx.interrupt() can only be called once per host module call.",
     );
+  });
+
+  it("answers a waiting call and a held one once the bridge is cancelled, without journaling either", async () => {
+    const { target, commits } = journaled([
+      { kind: "live", seq: 1, rerun: false },
+      { kind: "live", seq: 2, rerun: false },
+    ]);
+    const settled: string[] = [];
+    const waiting = target.call("host/codemode:test.approve", args);
+    void waiting.then(() => settled.push("waiting"));
+    // Gives the call time to reach ctx.interrupt().
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await target.quiesce();
+    const held = target.call("host/codemode:test.run", args);
+    void held.then(() => settled.push("held"));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    // Released: neither is answered while the isolate may still act on an answer.
+    expect(settled).toEqual([]);
+    await target.cancelAndDrain();
+    // Answered, so the isolate's call into the run ends, but not with an answer the run keeps:
+    // it gets the real one when it resumes.
+    await expect(message(waiting)).resolves.toBe("Workspace execution is being cancelled.");
+    await expect(message(held)).resolves.toBe("Workspace execution is being cancelled.");
+    expect(commits).toEqual([]);
   });
 
   it("passes a stalled replay to the journal", () => {
