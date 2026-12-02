@@ -166,8 +166,8 @@ export interface CodemodeBackendOptions {
   onWait?: (call: WorkspaceRuntimePendingCall) => void | Promise<void>;
   /**
    * Called once a run waiting in `ctx.interrupt()` has paused: its
-   * other host calls have finished, its isolate has stopped, the
-   * streams it left open have been cancelled, the objects it let go of
+   * other host calls have finished, its isolate has stopped and the
+   * call into its Dynamic Worker has returned, the streams it left open have been cancelled, the objects it let go of
    * have been disposed, and its scope has closed with `"paused"`. The
    * backend waits up to `maxHostCallMs` for those; one that takes
    * longer is reported with `console.error` and left to finish, and the
@@ -344,6 +344,9 @@ interface ActiveControl {
   // Settles once the isolate has stopped and been disposed, before the
   // run's completion callbacks start. Never rejects.
   readonly stopped: Promise<void>;
+  // Settles once the call into the Dynamic Worker has returned, which
+  // can be a moment after the isolate is disposed. Never rejects.
+  readonly ended: Promise<void>;
   // Settles once the completion callbacks, which settle the run, are
   // done.
   readonly completion: Promise<void>;
@@ -898,6 +901,7 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
   async #releaseIsolate(record: ExecutionRecord, bridge: WorkspaceRuntimeBridge) {
     record.bridge = undefined;
     record.control?.cancel();
+    const ended = record.control?.ended;
     // Only until the isolate stops: its completion callbacks may be
     // settling this run, and that waits for this release.
     await record.control?.stopped;
@@ -911,7 +915,31 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
     // its host calls drained closes them as it ends.
     const lettingGo = bridge.finishLettingGo();
     if (record.status !== "running" || record.finalization) return lettingGo;
-    await Promise.all([lettingGo, this.#closeInstances(record, "paused")]);
+    await Promise.all([
+      lettingGo,
+      this.#closeInstances(record, "paused"),
+      this.#awaitEnded(record, ended),
+    ]);
+  }
+
+  // Wait up to `maxHostCallMs` for the call into a released run's
+  // Dynamic Worker to return, since an open call keeps the Durable
+  // Object in memory. One that takes longer is reported, and the run
+  // pauses anyway.
+  async #awaitEnded(record: ExecutionRecord, ended: Promise<void> | undefined) {
+    if (ended === undefined) return;
+    const timeoutMs = this.#options.maxHostCallMs;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<true>((resolve) => {
+      timer = setTimeout(() => resolve(true), timeoutMs);
+    });
+    try {
+      if (await Promise.race([ended.then(() => false), late])) {
+        console.error({ message: "Dynamic Worker call did not end", id: record.id, timeoutMs });
+      }
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   // Close what the run's scope holds, all at
@@ -2215,6 +2243,10 @@ function startJavaScriptExecution(options: {
   run.catch(() => undefined);
   return {
     stopped,
+    ended: run.then(
+      () => undefined,
+      () => undefined,
+    ),
     completion,
     cancel() {
       if (cancelled) return;

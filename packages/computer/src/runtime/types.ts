@@ -373,7 +373,8 @@ export interface WorkspaceRuntimePendingCall {
   readonly metadata: WorkspaceExecutionMetadata;
   /**
    * Whether the run has paused to wait: its other calls have finished, its
-   * isolate has stopped, and its scope has closed, so nothing of the run
+   * isolate has stopped, the call into its Dynamic Worker has returned,
+   * and its scope has closed, so nothing of the run
    * is left running. The backend waits for that cleanup up to its host
    * call limit, and cleanup that runs longer is left to finish while the
    * run counts as paused. False while it's still pausing. A run

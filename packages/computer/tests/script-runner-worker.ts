@@ -80,11 +80,12 @@ const durableCalls = new Map<string, number>();
 // Each call onWait was told about.
 const waits: WorkspaceRuntimePendingCall[] = [];
 // Each run onPaused was told about, with the session events and host calls the run had
-// made by then.
+// made by then, and whether each call into its Dynamic Worker had ended.
 const pauses: Array<{
   exec: WorkspaceRuntimePausedExec;
   events: string[];
   calls: Record<string, number>;
+  evaluations: boolean[];
 }> = [];
 
 // Each run onResumed was told about, with the session events the run had made by then.
@@ -489,6 +490,9 @@ function codemodeBackend(
         exec,
         events: sessionEvents.filter((item) => item.id === exec.id).map((item) => item.event),
         calls: Object.fromEntries(durableCalls),
+        evaluations: evaluations
+          .filter((evaluation) => evaluation.run === exec.id)
+          .map((evaluation) => evaluation.ended),
       }),
     onResumed: (exec) =>
       void resumes.push({

@@ -2512,6 +2512,7 @@ describe("interrupts", () => {
     exec: { id: string; backend: string; metadata: Record<string, string>; waiting: Pending[] };
     events: string[];
     calls: Record<string, number>;
+    evaluations: boolean[];
   };
 
   // What onPaused heard about a run, with what the run had done by then.
@@ -2521,6 +2522,20 @@ describe("interrupts", () => {
     );
     return (await response.json()) as Pause[];
   }
+
+  it("tells onPaused once the call into the run's Dynamic Worker has ended", async () => {
+    await start("pause-evaluate", approval, watched("pause-evaluate"));
+    const call = await waitingCall("pause-evaluate");
+    await vi.waitFor(async () => expect(await pauses("pause-evaluate")).toHaveLength(1), {
+      timeout: 2000,
+    });
+    const [pause] = await pauses("pause-evaluate");
+    expect(pause?.evaluations).toEqual([true]);
+    await respond("pause-evaluate", call.callId, { ok: true });
+    expect(await result("pause-evaluate", "codemode-watched")).toMatchObject({
+      status: "completed",
+    });
+  });
 
   it("tells onPaused once a waiting run's other calls have finished and its scope has closed", async () => {
     await start(
