@@ -178,7 +178,7 @@ curl -X POST http://127.0.0.1:8787/c/demo/tool \
   -d '{"callId":"call-1","source":"import { ask } from \"codemode:approval\";\nexport default async () => {\n  const answer = await ask(\"ship it?\");\n  await new Promise((resolve) => setTimeout(resolve, 5000));\n  return `answered: ${answer}`;\n};"}'
 ```
 
-The reply has `"status": "waiting"`, the call in `waiting`, and a `note` that says to make the call again. Answer it through `/c/demo/respond` as above, with `call-1` as the `id`, then make the same call again within five seconds, while the run is still going. The tool finds the run by its `callId`, takes it back with `attachExec()`, and replies with its `result`. A run that ends while no call is following it goes to the backend's `onDetachedExit` instead, and the call made again gets `"status": "ended"`.
+The reply has `"status": "waiting"`, the call in `waiting`, and a `note` that says to make the call again. Answer it through `/c/demo/respond` as above, with `call-1` as the `id`, then make the same call again within five seconds, while the run is still going. The tool finds the run by its `callId`, takes it back with `attachExec()`, and replies with its `result`. A run that ends while no call is following it is kept for the call: the backend's `onDetachedExit` logs that it ended, and the call made again gets its `result` all the same.
 
 A call ID stands for the source it first ran. The same ID with other source gets a 409, and a call made again after its run is no longer kept (the backend keeps the last 100) gets an `error` saying so, rather than running the code again. A result too long to show is saved to a file, and the reply's `path` names it. See [Detaching](../../docs/09_tool_interface.md#detaching).
 

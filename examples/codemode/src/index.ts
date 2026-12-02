@@ -41,8 +41,9 @@ export class ContainerExample extends withWorkspace(ToolCalls, (self) => {
             ask: (args, ctx) => ctx.interrupt({ question: String(args[0]) }),
           },
         },
-        // How a run ended when nothing was reading it, such as one the
-        // /c/<name>/tool route left waiting and never came back to.
+        // Told when a run ends while nothing is reading it. A run the
+        // /c/<name>/tool route left waiting is kept for the call made
+        // again, so for it this only says to make the call.
         onDetachedExit: (exit) =>
           console.log(`run ${exit.id} ended detached with exit code ${exit.exitCode}`),
       }),
@@ -244,7 +245,13 @@ async function handleTool(request: Request, env: Env, name: string): Promise<Res
             return handle;
           }
           try {
-            return await runtime.getExec(callId, { encoding: "utf8" });
+            // The tool's `output`, so the full output is saved to a file
+            // as when it reads the run live.
+            return await runtime.getExec(callId, {
+              encoding: "utf8",
+              backend: options.backend,
+              output: options.output,
+            });
           } catch (error) {
             if ((error as { code?: string }).code !== "ENOENT") throw error;
             throw new Error(`call ${callId} already ran, and its run is no longer kept`);
