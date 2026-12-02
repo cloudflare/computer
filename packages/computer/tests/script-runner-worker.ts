@@ -7,6 +7,7 @@ import type {
   WorkspaceExecutionMetadata,
   WorkspaceRuntimePendingCall,
   WorkspaceRuntimeExecExit,
+  WorkspaceRuntimePausedExec,
   WorkspaceRuntimeResumedExec,
   WorkspaceRuntimeValue,
   WorkspaceStub,
@@ -78,6 +79,15 @@ function fakeContainerBackend(): WorkspaceBackend {
 const durableCalls = new Map<string, number>();
 // Each call onWait was told about.
 const waits: WorkspaceRuntimePendingCall[] = [];
+// Each run onPaused was told about, with the session events and host calls the run had
+// made by then, and whether each call into its Dynamic Worker had ended.
+const pauses: Array<{
+  exec: WorkspaceRuntimePausedExec;
+  events: string[];
+  calls: Record<string, number>;
+  evaluations: boolean[];
+}> = [];
+
 // Each run onResumed was told about, with the session events the run had made by then.
 const resumes: Array<{ exec: WorkspaceRuntimeResumedExec; events: string[] }> = [];
 // Each exit onDetachedExit was handed, as often as it was handed it.
@@ -322,10 +332,84 @@ const StreamProc = streamsModule.define("Proc", ({ id, run }: { id: string; run:
     sessionEvents.push({ id: run, event: `dispose ${id} ${end.reason}` });
   },
 }));
+// Objects that take a moment to let go, as closing a real resource would: a stream whose
+// cancel waits, and an object whose disposal waits. Each start and end of either goes in
+// sessionEvents under the run.
+const lettingGo = async (run: string, what: string) => {
+  sessionEvents.push({ id: run, event: `start ${what}` });
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  sessionEvents.push({ id: run, event: `end ${what}` });
+};
+const SlowStream = streamsModule.define(
+  "SlowStream",
+  ({ id, run }: { id: string; run: string }) => ({
+    stdout: readable(
+      () =>
+        new ReadableStream<Uint8Array>({
+          pull(controller) {
+            controller.enqueue(new TextEncoder().encode("line\n"));
+          },
+          cancel: () => lettingGo(run, `cancel ${id}`),
+        }),
+    ),
+  }),
+);
+const SlowDispose = streamsModule.define(
+  "SlowDispose",
+  ({ id, run }: { id: string; run: string }) => ({
+    name: field(id),
+    [Symbol.asyncDispose]: (end: WorkspaceModuleScopeEnd) =>
+      lettingGo(run, `dispose ${id} ${end.reason}`),
+  }),
+);
+// A scoped context, and a stream whose cancel waits for it to close, as a
+// stream served by a scoped connection would. Each tap close, and each
+// start and end of the stream's cancel, goes in sessionEvents under the run.
+const tapsClosed = new Map<string, { closed: Promise<void>; close: () => void }>();
+streamsModule.context(
+  "tap",
+  async ({ id }) => {
+    let close!: () => void;
+    const closed = new Promise<void>((resolve) => (close = resolve));
+    tapsClosed.set(id, { closed, close });
+    return { id };
+  },
+  {
+    scoped: true,
+    async dispose({ id }, end) {
+      sessionEvents.push({ id, event: `close tap ${end.reason}` });
+      tapsClosed.get(id)?.close();
+    },
+  },
+);
+const TappedStream = streamsModule.define(
+  "TappedStream",
+  ({ id, run }: { id: string; run: string }) => ({
+    stdout: readable(
+      () =>
+        new ReadableStream<Uint8Array>({
+          pull(controller) {
+            controller.enqueue(new TextEncoder().encode("line\n"));
+          },
+          async cancel() {
+            sessionEvents.push({ id: run, event: `start cancel ${id}` });
+            await tapsClosed.get(run)?.closed;
+            sessionEvents.push({ id: run, event: `end cancel ${id}` });
+          },
+        }),
+    ),
+  }),
+);
 const testStreams = streamsModule.module({
   spawn: async ([name], ctx) => {
     countCall(`spawn ${String(name)}`);
     return StreamProc({ id: String(name), run: ctx.execution.id });
+  },
+  slowStream: async ([name], ctx) => SlowStream({ id: String(name), run: ctx.execution.id }),
+  slowDispose: async ([name], ctx) => SlowDispose({ id: String(name), run: ctx.execution.id }),
+  tappedStream: async ([name], ctx) => {
+    await (ctx as unknown as { tap: Promise<unknown> }).tap;
+    return TappedStream({ id: String(name), run: ctx.execution.id });
   },
   // Reads a stream argument to its end, as text.
   upload: async ([stream]) => {
@@ -401,6 +485,15 @@ function codemodeBackend(
     maxStdioBytes: overrides.maxStdioBytes ?? 64,
     maxCapabilityBytes: 1024,
     onWait: (call) => void waits.push(call),
+    onPaused: (exec) =>
+      void pauses.push({
+        exec,
+        events: sessionEvents.filter((item) => item.id === exec.id).map((item) => item.event),
+        calls: Object.fromEntries(durableCalls),
+        evaluations: evaluations
+          .filter((evaluation) => evaluation.run === exec.id)
+          .map((evaluation) => evaluation.ended),
+      }),
     onResumed: (exec) =>
       void resumes.push({
         exec,
@@ -685,6 +778,10 @@ export class HostDO extends DurableObject<Env> {
 
   waits() {
     return waits;
+  }
+
+  pauses(id: string) {
+    return pauses.filter((pause) => pause.exec.id === id);
   }
 
   resumes(id: string) {
@@ -1054,6 +1151,10 @@ export default class extends WorkerEntrypoint<Env> {
             },
           ),
         });
+      }
+
+      if (url.pathname === "/interrupt-pauses") {
+        return Response.json(await stub.pauses(url.searchParams.get("id") ?? ""));
       }
 
       if (url.pathname === "/interrupt-resumes") {

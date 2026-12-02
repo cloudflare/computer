@@ -30,6 +30,7 @@ import type {
   WorkspaceRuntimeLoader,
   WorkspaceRuntimePendingCall,
   WorkspaceRuntimeExecExit,
+  WorkspaceRuntimePausedExec,
   WorkspaceRuntimeResumedExec,
   WorkspaceRuntimeValue,
 } from "../../runtime/types";
@@ -163,6 +164,24 @@ export interface CodemodeBackendOptions {
    * change in any release.
    */
   onWait?: (call: WorkspaceRuntimePendingCall) => void | Promise<void>;
+  /**
+   * Called once a run waiting in `ctx.interrupt()` has paused: its
+   * other host calls have finished, its isolate has stopped and the
+   * call into its Dynamic Worker has returned, the streams it left open have been cancelled, the objects it let go of
+   * have been disposed, and its scope has closed with `"paused"`. The
+   * backend waits up to `maxHostCallMs` for those; one that takes
+   * longer is reported with `console.error` and left to finish, and the
+   * run pauses anyway. Apart from that, from then until it's answered
+   * the run holds nothing open, so whatever serves its host calls can
+   * let go, and its Durable Object can leave memory. A run whose
+   * answers all arrive before it has paused carries straight on, and
+   * this isn't called. It's called at most once per pause, and a crash
+   * in between loses the call, so treat `pending()`, which says whether
+   * each waiting run is paused, as the source of truth. What it throws
+   * is logged and otherwise ignored. Experimental: it may change in any
+   * release.
+   */
+  onPaused?: (exec: WorkspaceRuntimePausedExec) => void | Promise<void>;
   /**
    * Called when a run that was waiting in `ctx.interrupt()` starts
    * again, because its last waiting call was answered: through
@@ -325,6 +344,9 @@ interface ActiveControl {
   // Settles once the isolate has stopped and been disposed, before the
   // run's completion callbacks start. Never rejects.
   readonly stopped: Promise<void>;
+  // Settles once the call into the Dynamic Worker has returned, which
+  // can be a moment after the isolate is disposed. Never rejects.
+  readonly ended: Promise<void>;
   // Settles once the completion callbacks, which settle the run, are
   // done.
   readonly completion: Promise<void>;
@@ -872,23 +894,52 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
     if (record.status !== "running" || record.finalization) return;
     record.waiting = "released";
     this.#markSettled(record.id);
+    this.#notifyPaused(record);
     this.#resumeIfAnswered(record);
   }
 
   async #releaseIsolate(record: ExecutionRecord, bridge: WorkspaceRuntimeBridge) {
     record.bridge = undefined;
     record.control?.cancel();
+    const ended = record.control?.ended;
     // Only until the isolate stops: its completion callbacks may be
     // settling this run, and that waits for this release.
     await record.control?.stopped;
     await bridge.cancelAndDrain().catch(() => undefined);
     record.control = undefined;
     record.journal = undefined;
-    // The instances close before the run counts as released, so an
-    // answer that arrives meanwhile can't resume it under them. A run
-    // that ended while its host calls drained closes them as it ends.
-    if (record.status !== "running" || record.finalization) return;
-    await this.#closeInstances(record, "paused");
+    // What the run let go of finishes, and the instances close, before
+    // the run counts as released, so an answer that arrives meanwhile
+    // can't resume it under them. They go together, since a stream's
+    // cancel may wait for an instance to close. A run that ended while
+    // its host calls drained closes them as it ends.
+    const lettingGo = bridge.finishLettingGo();
+    if (record.status !== "running" || record.finalization) return lettingGo;
+    await Promise.all([
+      lettingGo,
+      this.#closeInstances(record, "paused"),
+      this.#awaitEnded(record, ended),
+    ]);
+  }
+
+  // Wait up to `maxHostCallMs` for the call into a released run's
+  // Dynamic Worker to return, since an open call keeps the Durable
+  // Object in memory. One that takes longer is reported, and the run
+  // pauses anyway.
+  async #awaitEnded(record: ExecutionRecord, ended: Promise<void> | undefined) {
+    if (ended === undefined) return;
+    const timeoutMs = this.#options.maxHostCallMs;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<true>((resolve) => {
+      timer = setTimeout(() => resolve(true), timeoutMs);
+    });
+    try {
+      if (await Promise.race([ended.then(() => false), late])) {
+        console.error({ message: "Dynamic Worker call did not end", id: record.id, timeoutMs });
+      }
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   // Close what the run's scope holds, all at
@@ -969,7 +1020,10 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
     // A run released for an interrupt ends once its released calls and
     // closes are done.
     if (record.releasing !== undefined) await record.releasing;
-    const logged = record.instances?.size ? await this.#closeInstances(record, status) : [];
+    const [logged] = await Promise.all([
+      record.instances?.size ? this.#closeInstances(record, status) : [],
+      record.bridge?.finishLettingGo(),
+    ]);
     const events: TailEvent[] = [
       ...logged.map((value) => ({ name: "stderr" as const, value })),
       ...tail,
@@ -995,12 +1049,41 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
       payload: call.payload as WorkspaceRuntimeValue,
       since: call.since,
       metadata: this.#metadataOf(record.id),
+      // It starts to pause now.
+      paused: false,
     };
     // After the current call, so the hook can't hold up the run's release.
     void Promise.resolve()
       .then(() => onWait(pending))
       .catch((error: unknown) => {
         console.error({ message: "onWait failed", id: record.id, error: String(error) });
+      });
+  }
+
+  // Tell `onPaused` about a run that has just paused, unless
+  // every answer came while it was, and it's about to carry on.
+  #notifyPaused(record: ExecutionRecord) {
+    const { onPaused } = this.#options;
+    if (onPaused === undefined) return;
+    let waiting: WorkspaceRuntimePendingCall[];
+    try {
+      waiting = this.#pendingCalls(record.id);
+    } catch (error) {
+      console.error({ message: "onPaused failed", id: record.id, error: String(error) });
+      return;
+    }
+    if (waiting.length === 0) return;
+    const exec: WorkspaceRuntimePausedExec = {
+      id: record.id,
+      backend: this.#backendId,
+      metadata: this.#metadataOf(record.id),
+      waiting,
+    };
+    // After the current call, so the hook can't hold up the run's resume.
+    void Promise.resolve()
+      .then(() => onPaused(exec))
+      .catch((error: unknown) => {
+        console.error({ message: "onPaused failed", id: record.id, error: String(error) });
       });
   }
 
@@ -1013,13 +1096,25 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
   }
 
   async pending(): Promise<Omit<WorkspaceRuntimePendingCall, "backend">[]> {
-    return waitingCalls(this.#host.db, this.#backendId).map((call) => ({
-      id: call.id,
-      callId: `${call.id}:${call.seq}`,
-      payload: call.payload as WorkspaceRuntimeValue,
-      since: call.since,
-      metadata: this.#metadataOf(call.id),
-    }));
+    return this.#pendingCalls().map(({ backend: _, ...call }) => call);
+  }
+
+  // Every run's waiting calls, or one run's.
+  #pendingCalls(id?: string): WorkspaceRuntimePendingCall[] {
+    return waitingCalls(this.#host.db, this.#backendId, id).map((call) => {
+      // A run waiting across a restart was released, so it's paused, when
+      // the backend connected, and one with no record has nothing running.
+      const waiting = this.#records.get(call.id)?.waiting;
+      return {
+        id: call.id,
+        backend: this.#backendId,
+        callId: `${call.id}:${call.seq}`,
+        payload: call.payload as WorkspaceRuntimeValue,
+        since: call.since,
+        metadata: this.#metadataOf(call.id),
+        paused: waiting === undefined ? !this.#records.has(call.id) : waiting === "released",
+      };
+    });
   }
 
   // A run's metadata. A running record in memory has it with its
@@ -2148,6 +2243,10 @@ function startJavaScriptExecution(options: {
   run.catch(() => undefined);
   return {
     stopped,
+    ended: run.then(
+      () => undefined,
+      () => undefined,
+    ),
     completion,
     cancel() {
       if (cancelled) return;

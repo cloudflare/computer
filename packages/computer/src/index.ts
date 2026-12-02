@@ -122,6 +122,7 @@ export type {
   WorkspaceRuntimeLoader,
   WorkspaceRuntimeOutputOptions,
   WorkspaceRuntimePendingCall,
+  WorkspaceRuntimePausedExec,
   WorkspaceRuntimeResumedExec,
   WorkspaceRuntimeResult,
   WorkspaceRuntimeStatus,

@@ -1915,6 +1915,7 @@ describe("interrupts", () => {
     payload: unknown;
     since: number;
     metadata: Record<string, string>;
+    paused: boolean;
   };
 
   async function start(id: string, source: string, options: Record<string, unknown> = {}) {
@@ -2492,7 +2493,8 @@ describe("interrupts", () => {
     await respond("wait-notify", call.callId, { ok: true });
     expect(await result("wait-notify")).toMatchObject({ status: "completed" });
     const waits = await (await SELF.fetch("https://example.test/interrupt-waits")).json();
-    expect(waits).toEqual([call]);
+    // It had only started to pause when onWait heard about it.
+    expect(waits).toEqual([{ ...call, paused: false }]);
   });
 
   it("can be killed while it waits", async () => {
@@ -2504,6 +2506,215 @@ describe("interrupts", () => {
     await expect(respond("wait-kill", call.callId, { ok: true })).resolves.toMatchObject({
       code: "ENOTWAITING",
     });
+  });
+
+  type Pause = {
+    exec: { id: string; backend: string; metadata: Record<string, string>; waiting: Pending[] };
+    events: string[];
+    calls: Record<string, number>;
+    evaluations: boolean[];
+  };
+
+  // What onPaused heard about a run, with what the run had done by then.
+  async function pauses(id: string): Promise<Pause[]> {
+    const response = await SELF.fetch(
+      `https://example.test/interrupt-pauses?id=${encodeURIComponent(id)}`,
+    );
+    return (await response.json()) as Pause[];
+  }
+
+  it("tells onPaused once the call into the run's Dynamic Worker has ended", async () => {
+    await start("pause-evaluate", approval, watched("pause-evaluate"));
+    const call = await waitingCall("pause-evaluate");
+    await vi.waitFor(async () => expect(await pauses("pause-evaluate")).toHaveLength(1), {
+      timeout: 2000,
+    });
+    const [pause] = await pauses("pause-evaluate");
+    expect(pause?.evaluations).toEqual([true]);
+    await respond("pause-evaluate", call.callId, { ok: true });
+    expect(await result("pause-evaluate", "codemode-watched")).toMatchObject({
+      status: "completed",
+    });
+  });
+
+  it("tells onPaused once a waiting run's other calls have finished and its scope has closed", async () => {
+    await start(
+      "pause-hook",
+      `
+        import { approve, slowTick } from "codemode:test-host";
+        import { use } from "codemode:test-session";
+        export default async () => {
+          await use();
+          return Promise.all([slowTick(300, "slow"), approve("x")]);
+        };
+      `,
+      { metadata: { conversation: "c4" } },
+    );
+    const call = await waitingCall("pause-hook");
+    await vi.waitFor(async () => expect(await pauses("pause-hook")).toHaveLength(1), {
+      timeout: 2000,
+    });
+    const [pause] = await pauses("pause-hook");
+    expect(pause?.exec).toEqual({
+      id: "pause-hook",
+      backend: "codemode",
+      metadata: { conversation: "c4" },
+      waiting: [{ ...call, paused: true }],
+    });
+    // By then the call in flight had finished, and the scope had closed.
+    expect(pause?.calls).toMatchObject({ slow: 1 });
+    expect(pause?.events).toEqual(["start 1", "approve", "close paused 1", "closed 1"]);
+    await respond("pause-hook", call.callId, { ok: true });
+    expect(await result("pause-hook")).toMatchObject({ status: "completed" });
+    expect(await pauses("pause-hook")).toHaveLength(1);
+  });
+
+  it("tells onPaused only once a stream the run left open has finished cancelling", async () => {
+    await start(
+      "pause-stream",
+      `
+        import { approve } from "codemode:test-host";
+        import { slowStream } from "codemode:test-streams";
+        export default async () => {
+          const proc = await slowStream("out");
+          await proc.stdout.getReader().read();
+          return approve("x");
+        };
+      `,
+    );
+    const call = await waitingCall("pause-stream");
+    await vi.waitFor(async () => expect(await pauses("pause-stream")).toHaveLength(1), {
+      timeout: 2000,
+    });
+    const [pause] = await pauses("pause-stream");
+    expect(pause?.events).toEqual(["approve", "start cancel out", "end cancel out"]);
+    expect(await pending("pause-stream")).toMatchObject([{ paused: true }]);
+    await respond("pause-stream", call.callId, { ok: true });
+    expect(await result("pause-stream")).toMatchObject({ status: "completed" });
+  });
+
+  it("closes a paused run's scope while a stream it left open is still cancelling", async () => {
+    await start(
+      "pause-tapped",
+      `
+        import { approve } from "codemode:test-host";
+        import { tappedStream } from "codemode:test-streams";
+        export default async () => {
+          const proc = await tappedStream("out");
+          await proc.stdout.getReader().read();
+          return approve("x");
+        };
+      `,
+    );
+    const call = await waitingCall("pause-tapped");
+    await vi.waitFor(async () => expect(await pauses("pause-tapped")).toHaveLength(1), {
+      timeout: 2000,
+    });
+    const [pause] = await pauses("pause-tapped");
+    expect(pause?.events).toEqual([
+      "approve",
+      "start cancel out",
+      "close tap paused",
+      "end cancel out",
+    ]);
+    await respond("pause-tapped", call.callId, { ok: true });
+    expect(await result("pause-tapped")).toMatchObject({ status: "completed" });
+  });
+
+  it("tells onPaused only once an object the run let go of early has been disposed", async () => {
+    await start(
+      "pause-disposed",
+      `
+        import { approve } from "codemode:test-host";
+        import { slowDispose } from "codemode:test-streams";
+        export default async () => {
+          {
+            using thing = await slowDispose("thing");
+          }
+          return approve("x");
+        };
+      `,
+    );
+    const call = await waitingCall("pause-disposed");
+    await vi.waitFor(async () => expect(await pauses("pause-disposed")).toHaveLength(1), {
+      timeout: 2000,
+    });
+    const [pause] = await pauses("pause-disposed");
+    expect(pause?.events).toEqual([
+      "start dispose thing disposed",
+      "approve",
+      "end dispose thing disposed",
+    ]);
+    await respond("pause-disposed", call.callId, { ok: true });
+    expect(await result("pause-disposed")).toMatchObject({ status: "completed" });
+  });
+
+  it("says in pending() whether a waiting run has paused", async () => {
+    await start("pause-state", session, { metadata: { holdClose: "1" } });
+    const call = await waitingCall("pause-state");
+    // Its scope's close is held, so it hasn't paused yet.
+    await vi.waitFor(async () =>
+      expect(await sessionEvents("pause-state")).toContain("close paused 1"),
+    );
+    expect(call.paused).toBe(false);
+    expect(await pending("pause-state")).toMatchObject([{ callId: call.callId, paused: false }]);
+    expect(await pauses("pause-state")).toEqual([]);
+    await SELF.fetch("https://example.test/session-release?id=pause-state");
+    await vi.waitFor(async () =>
+      expect(await pending("pause-state")).toMatchObject([{ paused: true }]),
+    );
+    expect(await pauses("pause-state")).toHaveLength(1);
+    await respond("pause-state", call.callId, { ok: true });
+    expect(await result("pause-state")).toMatchObject({ status: "completed" });
+  });
+
+  it("says a run waiting across a restart is paused, without telling onPaused again", async () => {
+    await start("pause-restart", approval);
+    await vi.waitFor(async () =>
+      expect(await pending("pause-restart")).toMatchObject([{ paused: true }]),
+    );
+    await SELF.fetch("https://example.test/durable-restart", { method: "POST" });
+    const call = await waitingCall("pause-restart");
+    expect(call.paused).toBe(true);
+    expect(await pauses("pause-restart")).toHaveLength(1);
+    await respond("pause-restart", call.callId, { ok: true });
+    expect(await result("pause-restart")).toMatchObject({ status: "completed" });
+  });
+
+  it("tells onPaused nothing when the answer arrives before the run has paused", async () => {
+    await start(
+      "pause-early",
+      `
+        import { approve, slowTick } from "codemode:test-host";
+        export default async () => Promise.all([slowTick(1000, "early"), approve("x")]);
+      `,
+    );
+    const call = await waitingCall("pause-early");
+    expect(call.paused).toBe(false);
+    await respond("pause-early", call.callId, { ok: true });
+    expect(await result("pause-early")).toMatchObject({ status: "completed" });
+    expect(await pauses("pause-early")).toEqual([]);
+  });
+
+  it("tells onPaused each time a run pauses", async () => {
+    await start(
+      "pause-twice",
+      `
+        import { approve } from "codemode:test-host";
+        export default async () => (await Promise.all([approve("one"), approve("two")])).map((a) => a.v);
+      `,
+    );
+    const first = await waitingCall("pause-twice");
+    await vi.waitFor(async () => expect(await pauses("pause-twice")).toHaveLength(1));
+    await respond("pause-twice", first.callId, { v: "first" });
+    const second = await waitingCall("pause-twice", first.callId);
+    await vi.waitFor(async () => expect(await pauses("pause-twice")).toHaveLength(2));
+    expect((await pauses("pause-twice")).map((pause) => pause.exec.waiting)).toEqual([
+      [{ ...first, paused: true }],
+      [{ ...second, paused: true }],
+    ]);
+    await respond("pause-twice", second.callId, { v: "second" });
+    expect(await result("pause-twice")).toMatchObject({ status: "completed" });
   });
 
   // What onResumed heard about a run, with the session events it had made by then.

@@ -371,6 +371,30 @@ export interface WorkspaceRuntimePendingCall {
   readonly since: number;
   /** The `metadata` the run was started with, or an empty object. */
   readonly metadata: WorkspaceExecutionMetadata;
+  /**
+   * Whether the run has paused to wait: its other calls have finished, its
+   * isolate has stopped, the call into its Dynamic Worker has returned,
+   * and its scope has closed, so nothing of the run
+   * is left running. The backend waits for that cleanup up to its host
+   * call limit, and cleanup that runs longer is left to finish while the
+   * run counts as paused. False while it's still pausing. A run
+   * waiting across a restart is paused.
+   */
+  readonly paused: boolean;
+}
+
+/**
+ * A run that has paused to wait in `ctx.interrupt()`, as a backend's
+ * `onPaused` hears it. Experimental: it may change in any release.
+ */
+export interface WorkspaceRuntimePausedExec {
+  /** The exec that paused. */
+  readonly id: string;
+  readonly backend: string;
+  /** The `metadata` the run was started with, or an empty object. */
+  readonly metadata: WorkspaceExecutionMetadata;
+  /** The run's calls waiting for an answer, as `pending()` lists them. */
+  readonly waiting: readonly WorkspaceRuntimePendingCall[];
 }
 
 /**
