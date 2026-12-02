@@ -155,7 +155,10 @@ const binaries = bundledRemoteExec({ x86_64 });
 ```
 
 Either way, the module checks that the binary speaks its protocol before running anything.
-`remote-exec` keeps its state in `/var/lib/remote-exec` and `/run/remote-exec`.
+`remote-exec` keeps its state in `/var/lib/remote-exec` and `/run/remote-exec`. A Worker that
+carries the binary replaces an older one in the container by itself. An image with the binary
+copied in has to be rebuilt with the new one when the protocol changes, as it did for reattach
+(protocol 2): until then, the module refuses the older binary.
 
 ### 3. Register the module
 
@@ -326,9 +329,12 @@ new CodemodeBackend({
   so running the call again finds the command the first attempt started.
 - **When it can't.** A command whose `stdin` is `"pipe"` or a stream can't resume exactly, and runs
   as without `reattach`. So does one whose string input is over 1 MiB. A restart stops it, and the
-  error says why. A container replaced in the
-  meantime, such as by a deploy that changes its image, has lost the command, and it fails with
-  `gone`.
+  error says why. A container replaced in the meantime, such as by a deploy that changes its image,
+  has lost the command, and it fails with `gone`.
+- **Around the exit.** Two short windows are still open. A restart of the Workspace's Durable
+  Object after the command exits but before the run records its result finds the command gone. A
+  restart of the container's during the pull after the exit fails the pull, which may have
+  written some of the files already.
 
 | `reattach` option | |
 | --- | --- |
@@ -342,8 +348,11 @@ The container must outlast a reset:
 
 - Keep `ExecSandbox`'s `inactivityTimeoutMs` at least `detachMs`. Both default to 10 minutes.
 - `ExecSandbox` holds its snapshot while commands are kept, and remembers its egress route in
-  storage: after a restart it routes the container again for the same egress, and refuses a
-  different one while kept commands still run.
+  storage: after a restart it routes the container again for the same egress, and refuses any
+  other while kept commands still run. Without a saved route, as for a `ContainerExec` with no
+  `routeStore`, it can't tell, so it refuses every egress until they've exited.
+- It asks `remote-exec jobs` which commands are kept, at its `agentPath`, `/usr/local/bin/remote-exec`
+  by default. Give it the same `agentPath` as the module, or it finds no binary and counts none.
 - Run an init as the image's PID 1, such as `tini` or `docker-init`. A keeper that exits becomes a
   zombie until PID 1 reaps it, and `sleep infinity` never does. Zombies hold only a process id,
   and remote-exec ignores them.
