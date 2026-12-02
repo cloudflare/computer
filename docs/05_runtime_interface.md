@@ -194,10 +194,13 @@ if (!(await workspace.runtime.detachExec(exec.id))) {
 
 `detachExec()` returns `false`, and changes nothing, if the exec has already exited. It checks and marks the exec in one step, so every exec ends up either attached, with its result going to whoever reads it, or detached, with its exit going to `onDetachedExit`, never both and never neither. The [`exec` tool](./09_tool_interface.md#detaching) detaches this way when it's built with `detach`. `detachExec()` throws for an exec on a backend that can't detach, and `runtime.backends()` lists which backends can, as `detachable`.
 
+Pass `keepUntilAttached: true` when you'll come back for the run's result, as a host that makes the same tool call again does. The backend then keeps the exec after it exits, with all its output, until `attachExec()` takes it back, and reading it then gives the same result as reading it live. Retention leaves a kept exec alone, but only up to `maxRetainedExecutions` kept execs: past that, the oldest is dropped. `killExec()` and `disposeExec()` drop it too. `onDetachedExit` still hears how it ended, so you know to come back.
+
 `attachExec()` undoes a `detachExec()` call when you come back to read a run you left behind (for example, retrying a tool call after an approval arrives). Like `detachExec()`, it checks and clears the detached mark in one atomic step. Call it before `getExec()`:
 
 - Returns `true` if the run is still active or was never detached. Its exit now goes to your reader instead of `onDetachedExit`.
-- Returns `false` (without changing anything) if the run already exited while detached. Its exit goes to `onDetachedExit`, so do not handle its result twice.
+- Returns `true` for a kept run (`keepUntilAttached`) that already exited. Its result is yours to read, and `onDetachedExit` isn't called for it if it hasn't been already. Retention counts from then.
+- Returns `false` (without changing anything) if the run already exited while detached and wasn't kept. Its exit goes to `onDetachedExit`, so do not handle its result twice.
 
 ```ts
 if (await workspace.runtime.attachExec(id)) {
