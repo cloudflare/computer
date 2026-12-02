@@ -180,7 +180,7 @@ curl -X POST http://127.0.0.1:8787/c/demo/tool \
 
 The reply includes `"status": "waiting"`, the pending call in `waiting`, and a `note` telling the host to repeat the call. Answer the call through `/c/demo/respond` as above, using `call-1` as the `id`. Then repeat the same call within five seconds while the run is still going. The tool finds the run by its `callId`, reattaches with `attachExec()`, and replies with its `result`. If the run ends while no call is watching it, the backend keeps it for that call. `onDetachedExit` logs that the run ended, and repeating the call still returns its `result`.
 
-Each call ID stays bound to the source it first ran. Sending the same ID with different source returns 409. Repeating a call after the backend stops keeping its run returns an `error` instead of running the code again. The backend keeps the last 100 runs, and the example remembers the last 1,000 call IDs. If a result is too long to show, the tool saves it to a file and names that file in the reply's `path`. See [Detaching](../../docs/09_tool_interface.md#detaching).
+Each call ID stays bound to the source it first ran. Sending the same ID with different source returns 409. Repeating a call after the backend stops keeping its run returns an `error` instead of running the code again. The backend keeps the last 100 runs for up to an hour, and apart from them the last 100 runs kept for a call. The example remembers the last 1,000 call IDs; a call older than that whose run is still kept still gets its result. If a result is too long to show, the tool saves it to a file and names that file in the reply's `path`. See [Detaching](../../docs/09_tool_interface.md#detaching).
 
 ## Layout
 

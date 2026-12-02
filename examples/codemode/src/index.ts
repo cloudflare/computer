@@ -64,8 +64,9 @@ export class ContainerExample extends withWorkspace(ToolCalls, (self) => {
             ask: (args, ctx) => ctx.interrupt({ question: String(args[0]) }),
           },
         },
-        // A waiting run has let go of its isolate, and its Durable
-        // Object can leave memory until someone answers.
+        // A waiting run has let go of its isolate. /exec still waits for
+        // its result, so here the Durable Object stays in memory; a host
+        // that let go of the run too, as /tool does, lets it leave.
         onPaused: (exec) => console.log(`run ${exec.id} paused, waiting for an answer`),
         // An answered run starts again. A host that let go of what
         // serves the run's host calls while it waited brings it back here.
@@ -269,9 +270,16 @@ async function handleTool(request: Request, env: Env, name: string): Promise<Res
         // the run it started rather than starting another.
         exec: async (command, options) => {
           if (started === null) {
-            const handle = await runtime.exec(command, { ...options, id: callId });
-            await stub.recordToolCall(callId, digest);
-            return handle;
+            try {
+              const handle = await runtime.exec(command, { ...options, id: callId });
+              await stub.recordToolCall(callId, digest);
+              return handle;
+            } catch (error) {
+              // A call older than the IDs remembered whose run is still
+              // kept: read that run rather than fail.
+              const code = (error as { code?: string }).code;
+              if (code !== "EEXEC_EXISTS" && code !== "EEXEC_BUSY") throw error;
+            }
           }
           try {
             // The tool's `output`, so the full output is saved to a file
