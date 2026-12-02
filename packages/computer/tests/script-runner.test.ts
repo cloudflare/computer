@@ -1950,9 +1950,9 @@ describe("interrupts", () => {
     return (await response.json()) as { ok: boolean; code?: string };
   }
 
-  async function result(id: string) {
+  async function result(id: string, backend = "codemode") {
     const response = await SELF.fetch(
-      `https://example.test/runtime-get?id=${encodeURIComponent(id)}`,
+      `https://example.test/runtime-get?id=${encodeURIComponent(id)}&backend=${backend}`,
     );
     return (await response.json()) as {
       status: string;
@@ -1968,6 +1968,18 @@ describe("interrupts", () => {
       number
     >;
   }
+
+  // The calls the host made into a run's Dynamic Workers, on the watched backend, and whether
+  // each has ended.
+  async function evaluations(id: string) {
+    const response = await SELF.fetch(
+      `https://example.test/evaluations?run=${encodeURIComponent(id)}`,
+    );
+    return ((await response.json()) as Array<{ ended: boolean }>).map((call) => call.ended);
+  }
+
+  // Starts a run on the watched backend, which notes its calls into Dynamic Workers.
+  const watched = (id: string) => ({ backend: "codemode-watched", env: { RUN: id } });
 
   const approval = `
     import { approve, tick } from "codemode:test-host";
@@ -2199,6 +2211,38 @@ describe("interrupts", () => {
       event.startsWith("dispose"),
     );
     expect(disposals).toEqual(["dispose build/main paused", "dispose build/main completed"]);
+  });
+
+  it("doesn't dispose an object again when the released isolate lets go of it", async () => {
+    await start(
+      "objects-using",
+      `
+        import { approve } from "codemode:test-host";
+        import { createJob } from "codemode:test-jobs";
+        export default async function () {
+          const job = await createJob("build");
+          await using run = await job.start("main");
+          await approve("deploy");
+          return await run.wait();
+        }
+      `,
+      watched("objects-using"),
+    );
+    const call = await waitingCall("objects-using");
+    // The released isolate's wait fails, so its `await using` lets go of the object.
+    await vi.waitFor(async () => expect(await evaluations("objects-using")).toEqual([true]), {
+      timeout: 2000,
+    });
+    await respond("objects-using", call.callId, { ok: true });
+    expect(await result("objects-using", "codemode-watched")).toMatchObject({
+      status: "completed",
+      value: { id: "build/main", status: "done" },
+    });
+    // Closed once when the run paused, and once by the resumed run's `await using`.
+    const disposals = (await sessionEvents("objects-using")).filter((event) =>
+      event.startsWith("dispose"),
+    );
+    expect(disposals).toEqual(["dispose build/main paused", "dispose build/main disposed"]);
   });
 
   it("replays a stream read before a wait, and streams the rest live after it", async () => {
@@ -2582,6 +2626,75 @@ describe("interrupts", () => {
     await SELF.fetch("https://example.test/runtime-kill?id=resume-kill", { method: "POST" });
     expect(await result("resume-kill")).toMatchObject({ status: "cancelled" });
     expect(await resumes("resume-kill")).toEqual([]);
+  });
+
+  it("ends the call into its Dynamic Worker once it's released, and resumes with the answer", async () => {
+    await start("watch-release", approval, watched("watch-release"));
+    const call = await waitingCall("watch-release");
+    // Nothing is left open in the object while the run waits.
+    await vi.waitFor(async () => expect(await evaluations("watch-release")).toEqual([true]), {
+      timeout: 2000,
+    });
+    await respond("watch-release", call.callId, { ok: true });
+    expect(await result("watch-release", "codemode-watched")).toMatchObject({
+      status: "completed",
+      stdout: "before 1\nafter true\n",
+      value: { ok: true },
+    });
+    expect(await calls()).toEqual({ a: 1, "ask:deploy": 2, "answered:deploy": 1 });
+    expect(await evaluations("watch-release")).toEqual([true, true]);
+  });
+
+  it("ends the call into its Dynamic Worker when a call reached the host while it was released", async () => {
+    await start(
+      "watch-held",
+      `
+        import { approve } from "codemode:test-host";
+        export default async () => (await Promise.all([approve("one"), approve("two")])).map((a) => a.v);
+      `,
+      watched("watch-held"),
+    );
+    const first = await waitingCall("watch-held");
+    await vi.waitFor(async () => expect(await evaluations("watch-held")).toEqual([true]), {
+      timeout: 2000,
+    });
+    await respond("watch-held", first.callId, { v: "first" });
+    const second = await waitingCall("watch-held", first.callId);
+    await vi.waitFor(async () => expect(await evaluations("watch-held")).toEqual([true, true]), {
+      timeout: 2000,
+    });
+    await respond("watch-held", second.callId, { v: "second" });
+    expect(await result("watch-held", "codemode-watched")).toMatchObject({
+      status: "completed",
+      value: ["first", "second"],
+    });
+    expect(await calls()).toEqual({
+      "ask:one": 2,
+      "answered:one": 1,
+      "ask:two": 2,
+      "answered:two": 1,
+    });
+  });
+
+  it("ends the call into its Dynamic Worker when it's killed while it waits", async () => {
+    await start(
+      "watch-kill",
+      `
+        import { approve, slowTick } from "codemode:test-host";
+        // Killed while slowTick is in flight, so the run hasn't been released yet.
+        export default async () =>
+          Promise.all([slowTick(1000, "slow").catch(() => "stopped"), approve("x")]);
+      `,
+      watched("watch-kill"),
+    );
+    await waitingCall("watch-kill");
+    await SELF.fetch("https://example.test/runtime-kill?id=watch-kill&backend=codemode-watched", {
+      method: "POST",
+    });
+    expect(await result("watch-kill", "codemode-watched")).toMatchObject({ status: "cancelled" });
+    await vi.waitFor(async () => expect(await evaluations("watch-kill")).toEqual([true]), {
+      timeout: 2000,
+    });
   });
 
   it("throws in a run that can't be released", async () => {
