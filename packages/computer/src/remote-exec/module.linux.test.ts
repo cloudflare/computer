@@ -25,6 +25,7 @@ import {
   type RemoteExecOutput,
 } from "./module";
 import { BIN, harness, type Harness, write } from "./testing/harness";
+import { ResettableTarget } from "./testing/resettable";
 
 let h: Harness;
 let calls = 0;
@@ -466,6 +467,54 @@ describe("codemode:exec", () => {
     expect(createExecModule(moduleOptions({ description: "Runs builds." })).description).toBe(
       "Runs builds.",
     );
+  });
+});
+
+describe("codemode:exec with reattach", () => {
+  it("run again for the same call, reattaches to the command its first attempt started", async () => {
+    const context = makeContext();
+    // The first attempt's host goes away for good: its target breaks, and it can't reattach.
+    const dying = new ResettableTarget(h.env);
+    const first = definitionOf({
+      target: () => dying,
+      reattach: { retryMs: 50, target: () => Promise.reject(new Error("the host is gone")) },
+    });
+    const script = "echo ran >> runs.txt; echo hello; sleep 0.5; echo bye; exit 3";
+    const old = asProc(
+      (await first.functions.exec?.(
+        [["sh", "-c", script], null],
+        context,
+      )) as unknown as HostObject,
+      context,
+    );
+    void old.exitCode.catch(() => undefined);
+    dying.reset();
+    // The call runs again, on a new instance, with the same call id.
+    const again = definitionOf({ reattach: true });
+    const proc = asProc(
+      (await again.functions.exec?.(
+        [["sh", "-c", script], null],
+        context,
+      )) as unknown as HostObject,
+      context,
+    );
+    const [stdout, exitCode] = await Promise.all([new Response(proc.stdout).text(), proc.exitCode]);
+    expect({ stdout, exitCode }).toEqual({ stdout: "hello\nbye\n", exitCode: 3 });
+    expect(await fsp.readFile(path.join(h.ctr, "runs.txt"), "utf8")).toBe("ran\n");
+  });
+
+  it("takes a string as stdin and a combined stderr, both detachable", async () => {
+    const proc = await exec(
+      ["sh", "-c", "read x; echo out $x; echo err >&2"],
+      {
+        stdin: "in\n",
+        stderr: "combined",
+      },
+      { module: { reattach: true } },
+    );
+    expect(proc.stderr).toBeNull();
+    expect(await new Response(proc.stdout).text()).toBe("out in\nerr\n");
+    expect(await proc.exitCode).toBe(0);
   });
 });
 

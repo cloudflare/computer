@@ -41,6 +41,28 @@ pub fn ctl_path(id: &str) -> PathBuf {
     run_dir().join(format!("{id}.ctl"))
 }
 
+/// The keeper's pid, while it runs: how a second `Begin` for the same id tells it's taken.
+pub fn keeper_path(id: &str) -> PathBuf {
+    run_dir().join(format!("{id}.keeper"))
+}
+
+/// Whether a keeper for `id` is running: its pidfile names a live remote-exec, not a zombie.
+/// Connecting to its control socket would tell too, but would take the keeper from its host.
+pub fn keeper_alive(id: &str) -> bool {
+    let Ok(pid) = fs::read_to_string(keeper_path(id)) else {
+        return false;
+    };
+    let Ok(stat) = fs::read_to_string(format!("/proc/{}/stat", pid.trim())) else {
+        return false;
+    };
+    // "pid (comm) state ...": comm is the binary's name cut to 15 bytes, "remote-exec" whole.
+    let (Some(open), Some(close)) = (stat.find('('), stat.rfind(')')) else {
+        return false;
+    };
+    let state = stat[close + 1..].split_whitespace().next();
+    stat[open + 1..close].starts_with("remote-exec") && state != Some("Z") && state != Some("X")
+}
+
 pub fn job_dir(id: &str) -> PathBuf {
     state_dir().join("jobs").join(id)
 }
@@ -49,6 +71,15 @@ pub fn job_dir(id: &str) -> PathBuf {
 /// the parent relays `stdin` (with whatever it has buffered already) and exits.
 pub fn split(id: &str, stdin: BufReader<io::Stdin>) -> Res<(UnixListener, UnixStream)> {
     private_dir(&run_dir())?;
+    // Ids may be the host's idempotency key: a host that lost its answer (it restarted while the
+    // command started) begins again with the same one, and must reattach rather than run the
+    // command twice.
+    if keeper_alive(id) {
+        return Err(Error::new(
+            "exists",
+            format!("a keeper already runs job {id}: reattach to it"),
+        ));
+    }
     let path = ctl_path(id);
     let _ = fs::remove_file(&path);
     let listener = UnixListener::bind(&path)?;
@@ -75,7 +106,8 @@ pub fn split(id: &str, stdin: BufReader<io::Stdin>) -> Res<(UnixListener, UnixSt
             let (conn, _) = listener.accept()?;
             Ok((listener, conn))
         }
-        _ => {
+        child => {
+            let _ = fs::write(keeper_path(id), child.to_string());
             drop(listener);
             let code = match UnixStream::connect(&path) {
                 Ok(conn) => relay(conn, stdin),
@@ -197,6 +229,18 @@ struct State {
     run: Option<Arc<OwnedFd>>,
 }
 
+/// The most a command's stdin can carry in its RunSpec.
+pub const MAX_STDIN: usize = 1024 * 1024;
+
+/// How the keeper wires the command's stdio, besides its own stdout pipe.
+#[derive(Default)]
+pub struct KeepIo {
+    /// Written to the command's stdin, which is then closed; empty means /dev/null.
+    pub stdin: Vec<u8>,
+    /// The command's stderr is its stdout pipe: one spool, in the order it wrote them.
+    pub merge_stderr: bool,
+}
+
 pub struct Job {
     pub pid: i32,
     pub done: Arc<AtomicBool>,
@@ -207,11 +251,12 @@ pub struct Job {
 }
 
 impl Job {
-    /// Start the command on our pipes, with /dev/null as stdin. Returns the job and its supervisor,
-    /// which yields the exit code once the command and everything it left behind are gone.
-    pub fn start(id: &str, spec: &procs::Spec) -> Res<(Arc<Job>, JoinHandle<i32>)> {
+    /// Start the command on our pipes, with `io.stdin` (or /dev/null) as stdin. Returns the job and
+    /// its supervisor, which yields the exit code once the command and everything it left behind
+    /// are gone.
+    pub fn start(id: &str, spec: &procs::Spec, io: &KeepIo) -> Res<(Arc<Job>, JoinHandle<i32>)> {
         let dir = job_dir(id);
-        // Ids are random; anything there is a dead keeper's.
+        // split() refused an id a live keeper has, so anything there is a dead keeper's.
         let _ = fs::remove_dir_all(&dir);
         private_dir(&dir)?;
         let open = |name: &str| {
@@ -223,9 +268,28 @@ impl Job {
         };
         let spool = [open("stdout")?, open("stderr")?];
         let (out_r, out_w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC)?;
-        let (err_r, err_w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC)?;
-        let null: OwnedFd = File::open("/dev/null")?.into();
-        let pid = procs::spawn(spec, [null, out_w, err_w])?;
+        // Merged, stderr is stdout's pipe, and the stderr spool stays empty.
+        let (err_r, err_w) = if io.merge_stderr {
+            (None, out_w.try_clone()?)
+        } else {
+            let (r, w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC)?;
+            (Some(r), w)
+        };
+        let (stdin, feed) = if io.stdin.is_empty() {
+            (File::open("/dev/null")?.into(), None)
+        } else {
+            let (r, w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC)?;
+            (r, Some(w))
+        };
+        let pid = procs::spawn(spec, [stdin, out_w, err_w])?;
+        if let Some(w) = feed {
+            // A command that stops reading early closes the pipe: SIGPIPE is ignored, so the
+            // write just fails, and the rest is dropped.
+            let data = io.stdin.clone();
+            std::thread::spawn(move || {
+                let _ = File::from(w).write_all(&data);
+            });
+        }
         let _ = fs::write(dir.join("pid"), pid.to_string());
         let job = Arc::new(Job {
             pid,
@@ -234,7 +298,7 @@ impl Job {
             spool,
             state: Mutex::new(State {
                 len: [0, 0],
-                closed: [false, false],
+                closed: [false, err_r.is_none()],
                 delivered: [0, 0],
                 exit: None,
                 gen: 0,
@@ -242,7 +306,8 @@ impl Job {
             }),
             cv: Condvar::new(),
         });
-        for (s, r) in [(0, out_r), (1, err_r)] {
+        for (s, r) in [(0, Some(out_r)), (1, err_r)] {
+            let Some(r) = r else { continue };
             let job = job.clone();
             std::thread::spawn(move || job.pump(s, File::from(r)));
         }
@@ -479,8 +544,9 @@ pub fn list() -> i32 {
         let name = entry.file_name().to_string_lossy().to_string();
         if let Some(id) = name.strip_suffix(".ctl") {
             // Connecting would supersede the host's connection: a job is one whose command started
-            // and whose keeper hasn't removed it.
-            if job_dir(id).join("pid").exists() {
+            // and whose keeper is still running. One killed outright leaves its files behind, and
+            // mustn't hold the sandbox's snapshots and egress forever.
+            if job_dir(id).join("pid").exists() && keeper_alive(id) {
                 println!("{id}");
             }
         }

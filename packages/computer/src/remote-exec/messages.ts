@@ -35,6 +35,10 @@ export interface RunSpec {
   cwd: string;
   env: Record<string, string>;
   user: string;
+  /** With a keeper only: fed to the command, then closed; at most 1 MiB. */
+  stdin?: Uint8Array;
+  /** With a keeper only: the command's stderr goes to its stdout, in one spool. */
+  mergeStderr?: boolean;
 }
 
 export interface Skipped {
@@ -213,6 +217,10 @@ export function encodeRequest(request: Request): Uint8Array {
         v.value = value;
       }
       spec.user = request.spec.user;
+      const stdin = request.spec.stdin;
+      if (stdin !== undefined && stdin.byteLength > 0)
+        spec._initStdin(stdin.byteLength).copyBuffer(stdin);
+      if (request.spec.mergeStderr) spec.mergeStderr = true;
       setSelection(p._initPull(), request.pull);
       break;
     }

@@ -8,7 +8,8 @@
 
 @0xf207ac577c32e5f0;
 
-# 2: Begin.detachMs, Reattach/Reattached (commands that outlive the call's execs).
+# 2: Begin.detachMs, Reattach/Reattached (commands that outlive the call's execs), and
+#    RunSpec.stdin and mergeStderr for them.
 const protocolVersion :UInt16 = 2;
 
 struct Entry {
@@ -40,6 +41,10 @@ struct RunSpec {
   cwd  @1 :Text;
   env  @2 :List(EnvVar);    # added to the image's environment
   user @3 :Text;            # "uid:gid" or ""
+  # With a keeper only (Begin.detachMs > 0), whose command otherwise gets /dev/null as stdin and
+  # its own stderr:
+  stdin       @4 :Data;     # fed to the command, then closed; at most 1 MiB
+  mergeStderr @5 :Bool;     # stderr goes to stdout's pipe, so one spool keeps them interleaved
 
   struct EnvVar {
     name  @0 :Text;
@@ -146,7 +151,7 @@ struct Response {
   }
 
   struct Error {
-    code    @0 :Text;        # protocol, busy, attach-timeout, spawn, io, limit, gone
+    code    @0 :Text;        # protocol, busy, attach-timeout, spawn, io, limit, gone, exists
     message @1 :Text;
     errno   @2 :Int32;
   }

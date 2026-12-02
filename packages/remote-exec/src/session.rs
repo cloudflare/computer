@@ -64,6 +64,8 @@ struct Session {
     push: Option<Push>,
     token: Option<[u8; 16]>,
     spec: Option<Spec>,
+    /// The keeper's stdio for the command: stdin to feed it, and whether stderr joins stdout.
+    keep_io: keeper::KeepIo,
     baseline: Option<Baseline>,
     running: Option<Running>,
 }
@@ -167,6 +169,7 @@ pub fn main(id: &str, attach: bool) -> i32 {
         push: None,
         token: None,
         spec: None,
+        keep_io: keeper::KeepIo::default(),
         baseline: None,
         running: None,
     };
@@ -260,6 +263,7 @@ impl Session {
         };
         self.cleanup();
         let _ = fs::remove_file(keeper::ctl_path(&self.id));
+        let _ = fs::remove_file(keeper::keeper_path(&self.id));
         if let Some(job) = &self.job {
             job.remove();
         }
@@ -403,8 +407,21 @@ impl Session {
                     env: procs::environment(&procs::image_environ()?, &given)?,
                     user: spec.get_user()?.to_str()?.to_string(),
                 };
+                let keep_io = keeper::KeepIo {
+                    stdin: prepare.get_spec()?.get_stdin()?.to_vec(),
+                    merge_stderr: prepare.get_spec()?.get_merge_stderr(),
+                };
                 if spec.argv.is_empty() {
                     return Err(Error::protocol("argv is empty"));
+                }
+                if self.detach_ms == 0 && (!keep_io.stdin.is_empty() || keep_io.merge_stderr) {
+                    return Err(Error::protocol("stdin and mergeStderr need Begin.detachMs"));
+                }
+                if keep_io.stdin.len() > keeper::MAX_STDIN {
+                    return Err(Error::new(
+                        "limit",
+                        format!("stdin is {} bytes, over {}", keep_io.stdin.len(), keeper::MAX_STDIN),
+                    ));
                 }
                 parse_owner(&spec.user)?;
                 let pull = prepare.get_pull()?;
@@ -416,6 +433,7 @@ impl Session {
                 let token = random_token()?;
                 self.token = Some(token);
                 self.spec = Some(spec);
+                self.keep_io = keep_io;
                 self.respond(|mut r| r.set_prepared(&token))?;
             }
             Which::Reattach(reattach) => {
@@ -520,7 +538,7 @@ impl Session {
             Some(job) => job.clone(),
             None => {
                 let spec = self.spec.as_ref().unwrap();
-                let (job, supervisor) = match Job::start(&self.id, spec) {
+                let (job, supervisor) = match Job::start(&self.id, spec, &self.keep_io) {
                     Ok(x) => x,
                     Err(e) => {
                         let _ = send_to_run(&conn, |mut m| m.set_reject(e.message.as_str()));

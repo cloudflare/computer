@@ -9,7 +9,7 @@ import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { remoteExec, type RemoteExecConfig } from "./exec";
 import { RemoteExecError } from "./session";
-import { alive, eventually, finish, harness, write, type Harness } from "./testing/harness";
+import { alive, BIN, eventually, finish, harness, write, type Harness } from "./testing/harness";
 import { ResettableTarget } from "./testing/resettable";
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -55,6 +55,13 @@ async function collect(
     onText?.(text);
   }
   return text + decoder.decode();
+}
+
+/** What `remote-exec jobs` lists, as ExecSandbox asks before a snapshot. */
+function jobs(): string[] {
+  return execFileSync(BIN, ["jobs"], { env: { ...process.env, ...h.env }, encoding: "utf8" })
+    .split("\n")
+    .filter(Boolean);
 }
 
 function keepers(id: string): number[] {
@@ -158,7 +165,10 @@ describe("reattach", () => {
     const proc = await remoteExec(config, ["sh", "-c", "echo up; sleep 30"]);
     const out = collect(proc.stdout).catch((e: unknown) => e);
     await sleep(200);
+    expect(jobs()).toEqual([proc.id]);
     for (const pid of keepers(proc.id)) process.kill(pid, "SIGKILL");
+    // A keeper killed outright leaves its files, but isn't a job any more.
+    await eventually(() => jobs().length === 0);
     target.reset();
     const error = await proc.exitCode.catch((e: unknown) => e);
     expect(error).toBeInstanceOf(RemoteExecError);
@@ -217,6 +227,70 @@ describe("reattach", () => {
     const proc = await remoteExec(config, ["sh", "-c", "echo out; echo err >&2; exit 4"]);
     expect(await finish(proc)).toMatchObject({ stdout: "out\n", stderr: "err\n", exitCode: 4 });
     await eventually(() => keepers(proc.id).length === 0);
+  });
+
+  it("refuses to start a second command under a live keeper's id, and leaves the first alone", async () => {
+    const first = await remoteExec({ ...config, id: "jsame" }, ["sh", "-c", "sleep 0.5; echo one"]);
+    const error = await remoteExec({ ...config, id: "jsame" }, ["sh", "-c", "echo two"]).catch(
+      (e: unknown) => e,
+    );
+    expect(error).toBeInstanceOf(RemoteExecError);
+    expect(error).toMatchObject({ code: "exists" });
+    expect(await finish(first)).toMatchObject({ stdout: "one\n", exitCode: 0 });
+    // Once the first is done, the id is free again.
+    await eventually(() => keepers("jsame").length === 0);
+    expect(
+      await finish(await remoteExec({ ...config, id: "jsame" }, ["echo", "three"])),
+    ).toMatchObject({ stdout: "three\n", exitCode: 0 });
+  });
+
+  it("input reaches the command from the keeper, and the command survives a reset", async () => {
+    const lines = Array.from({ length: 20 }, (_, i) => `line ${i + 1}`).map((line) => `${line}\n`).join("");
+    // Echoes its input slowly, so the reset lands while it's still reading.
+    const proc = await remoteExec(
+      config,
+      ["sh", "-c", 'while read -r l; do echo "got $l"; sleep 0.05; done; exit 6'],
+      { input: lines },
+    );
+    let reset = false;
+    const [stdout, exitCode] = await Promise.all([
+      collect(proc.stdout, (text) => {
+        if (!reset && text.includes("got line 5\n")) {
+          reset = true;
+          target.reset();
+        }
+      }),
+      proc.exitCode,
+    ]);
+    expect(stdout).toBe(lines.replace(/^/gm, "got ").replace(/got $/, ""));
+    expect(exitCode).toBe(6);
+    expect(target.resets).toBe(1);
+  });
+
+  it("input over MAX_INPUT isn't detachable, and is streamed as before", async () => {
+    const big = "x".repeat(1024 * 1024 + 1);
+    const proc = await remoteExec(config, ["wc", "-c"], { input: big });
+    expect(await finish(proc)).toMatchObject({ stdout: `${big.length}\n`, exitCode: 0 });
+    expect(target.execs.every((cmd) => !cmd.includes("--attach"))).toBe(true);
+  });
+
+  it("a combined stderr is one stream in the order written, through a reset", async () => {
+    const script = "for i in $(seq 1 10); do echo out $i; echo err $i >&2; sleep 0.05; done";
+    const proc = await remoteExec(config, ["sh", "-c", script], { stderr: "combined" });
+    expect(proc.stderr).toBeUndefined();
+    let reset = false;
+    const [stdout, exitCode] = await Promise.all([
+      collect(proc.stdout, (text) => {
+        if (!reset && text.includes("err 3\n")) {
+          reset = true;
+          target.reset();
+        }
+      }),
+      proc.exitCode,
+    ]);
+    const expected = Array.from({ length: 10 }, (_, i) => `out ${i + 1}\nerr ${i + 1}\n`).join("");
+    expect({ stdout, exitCode }).toEqual({ stdout: expected, exitCode: 0 });
+    expect(target.resets).toBe(1);
   });
 
   it("commands with stdin aren't detachable, and run as before", async () => {

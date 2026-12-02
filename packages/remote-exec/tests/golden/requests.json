@@ -105,6 +105,24 @@
     }
   },
   {
+    "name": "prepare-kept",
+    "request": {
+      "type": "prepare",
+      "spec": {
+        "argv": ["sh", "-c", "read x; echo $x"],
+        "cwd": "/workspace",
+        "env": {},
+        "user": "",
+        "stdin": "68690a",
+        "mergeStderr": true
+      },
+      "pull": {
+        "root": "/workspace",
+        "globs": []
+      }
+    }
+  },
+  {
     "name": "await-start",
     "request": {
       "type": "awaitStart"

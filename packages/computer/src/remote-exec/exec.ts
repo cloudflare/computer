@@ -39,8 +39,8 @@ export interface RemoteExecConfig {
    * Let commands outlive the target's calls (protocol 2): a keeper in the container owns the
    * command and spools its output, and when the target's call breaks (the sandbox's Durable Object
    * was reset) remoteExec() reattaches through a fresh `target.exec()` and resumes the streams
-   * where they were. Only for commands without stdin (it can't be resumed) and without
-   * `stderr: "combined"`; others run as before.
+   * where they were. Not for commands whose stdin is a stream or `"pipe"` (it can't be resumed),
+   * or whose `input` is over `MAX_INPUT`: those run as before.
    */
   reattach?: boolean | ReattachOptions;
 }
@@ -54,6 +54,12 @@ export interface RemoteExecOptions {
   cwd?: string;
   env?: Record<string, string>;
   stdin?: ReadableStream<Uint8Array> | "pipe";
+  /**
+   * The command's whole stdin, closed after it; instead of `stdin`. A command that can reattach
+   * gets it from the keeper (at most `MAX_INPUT` bytes), so it survives a reset; others get it
+   * streamed, as `stdin`.
+   */
+  input?: Uint8Array | string;
   stdout?: "pipe" | "ignore";
   stderr?: "pipe" | "ignore" | "combined";
   signal?: AbortSignal;
@@ -142,6 +148,36 @@ function checkUser(user: string | undefined): string {
   return user;
 }
 
+/** The most `input` a command that can reattach takes: the keeper holds it. */
+export const MAX_INPUT = 1024 * 1024;
+
+/** The bytes of `input`. */
+function inputBytes(input: Uint8Array | string | undefined): Uint8Array | undefined {
+  return typeof input === "string" ? new TextEncoder().encode(input) : input;
+}
+
+/** Whether remoteExec() runs this command under a keeper, so it can reattach. */
+export function isDetachable(
+  reattach: RemoteExecConfig["reattach"],
+  options: Pick<RemoteExecOptions, "stdin" | "input">,
+): boolean {
+  return (
+    !!reattach &&
+    options.stdin === undefined &&
+    (inputBytes(options.input)?.byteLength ?? 0) <= MAX_INPUT
+  );
+}
+
+/** A stream of `bytes`, for a command's stdin. */
+function bytesStream(bytes: Uint8Array): ReadableStream<Uint8Array> {
+  return new ReadableStream({
+    start(controller) {
+      if (bytes.byteLength > 0) controller.enqueue(bytes);
+      controller.close();
+    },
+  });
+}
+
 export async function remoteExec(
   config: RemoteExecConfig,
   argv: string[],
@@ -151,6 +187,8 @@ export async function remoteExec(
     throw new TypeError("exec: argv must be a non-empty array of strings");
   }
   if (options.signal?.aborted) throw abortError();
+  if (options.input !== undefined && options.stdin !== undefined)
+    throw new TypeError("exec: pass stdin or input, not both");
   const workspaceRoot = config.workspaceRoot ?? "/workspace";
   const containerRoot = config.containerRoot ?? "/workspace";
   const agentPath = config.agentPath ?? DEFAULT_AGENT_PATH;
@@ -164,8 +202,14 @@ export async function remoteExec(
 
   const reattach: ReattachOptions | undefined =
     config.reattach === true ? {} : config.reattach || undefined;
-  const detachable =
-    reattach !== undefined && options.stdin === undefined && options.stderr !== "combined";
+  const detachable = reattach !== undefined && isDetachable(reattach, options);
+  const input = inputBytes(options.input);
+  // Under a keeper, the command's stdin and its stderr are the keeper's: `run` only carries
+  // what it spooled, and a combined stderr is in stdout's spool already.
+  const runStdin = detachable
+    ? undefined
+    : (options.stdin ?? (input === undefined ? undefined : bytesStream(input)));
+  const runStderr = detachable && options.stderr === "combined" ? "ignore" : options.stderr;
 
   const signal = options.signal;
   // The platform's exec() waits for a container that's still coming up, which can take as long as
@@ -224,6 +268,8 @@ export async function remoteExec(
           cwd,
           env: options.env ?? {},
           user,
+          ...(detachable && input !== undefined ? { stdin: input } : {}),
+          ...(detachable && options.stderr === "combined" ? { mergeStderr: true } : {}),
         },
         pull: { root: containerRoot, globs: pullGlobs },
       },
@@ -233,9 +279,9 @@ export async function remoteExec(
       config.target,
       [agentPath, "run", "--session", id, "--token", hex(token)],
       {
-        ...(options.stdin === undefined ? {} : { stdin: options.stdin }),
+        ...(runStdin === undefined ? {} : { stdin: runStdin }),
         stdout: options.stdout ?? "pipe",
-        stderr: options.stderr ?? "pipe",
+        stderr: runStderr ?? "pipe",
       },
     );
     const { pid } = await session.request({ type: "awaitStart" }, "started");
@@ -344,8 +390,8 @@ export async function remoteExec(
 
 export interface AttachOptions {
   stdout?: "pipe" | "ignore";
-  /** `"combined"` can't be reattached, so it isn't offered. */
-  stderr?: "pipe" | "ignore";
+  /** As the command was started: a combined stderr is in stdout's stream. */
+  stderr?: "pipe" | "ignore" | "combined";
   /** The command's `pull` and `cwd`, so its changes are pulled back as they would have been. */
   pull?: string[];
   cwd?: string;
@@ -376,7 +422,7 @@ export async function attachRemoteExec(
   const reattach: ReattachOptions = config.reattach === true ? {} : config.reattach || {};
   const streams = {
     stdout: options.stdout ?? "pipe",
-    stderr: options.stderr === "ignore" ? "ignore" : "pipe",
+    stderr: options.stderr === "ignore" || options.stderr === "combined" ? "ignore" : "pipe",
   } as const;
   const from = { stdout: options.from?.stdout ?? 0, stderr: options.from?.stderr ?? 0 };
   const first = await reattachJob(
@@ -426,9 +472,10 @@ interface DetachedArgs {
  */
 function detached(args: DetachedArgs): RemoteProcess {
   const { config, id, agentPath, options, reattach, pushed, pullGlobs, limits, lockWaitMs } = args;
+  // A combined stderr is in stdout's spool, so there's no stderr to follow.
   const streams = {
     stdout: options.stdout ?? "pipe",
-    stderr: options.stderr === "ignore" ? "ignore" : "pipe",
+    stderr: options.stderr === "ignore" || options.stderr === "combined" ? "ignore" : "pipe",
   } as const;
   const stdout = streams.stdout === "pipe" ? new Stitch(args.from?.stdout) : undefined;
   const stderr = streams.stderr === "pipe" ? new Stitch(args.from?.stderr) : undefined;

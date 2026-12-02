@@ -9,6 +9,8 @@ export { CA_BUNDLE, CA_ENV, CONTAINERS_CA, TRUST_CA_SCRIPT } from "./egress";
 export {
   remoteExec,
   attachRemoteExec,
+  isDetachable,
+  MAX_INPUT,
   ExecSyncError,
   DEFAULT_AGENT_PATH,
   type AttachOptions,

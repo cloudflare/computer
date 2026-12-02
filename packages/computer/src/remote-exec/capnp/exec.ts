@@ -173,7 +173,7 @@ export class RunSpec extends $.Struct {
   static readonly _capnp = {
     displayName: "RunSpec",
     id: "f1e42d5ef49dc613",
-    size: new $.ObjectSize(0, 4),
+    size: new $.ObjectSize(8, 5),
   };
   static _Env: $.ListCtor<RunSpec_EnvVar>;
   _adoptArgv(value: $.Orphan<$.List<string>>): void {
@@ -224,6 +224,8 @@ export class RunSpec extends $.Struct {
   }
   /**
    * "uid:gid" or ""
+   * With a keeper only (Begin.detachMs > 0), whose command otherwise gets /dev/null as stdin and
+   * its own stderr:
    *
    */
   get user(): string {
@@ -231,6 +233,38 @@ export class RunSpec extends $.Struct {
   }
   set user(value: string) {
     $.utils.setText(3, value, this);
+  }
+  _adoptStdin(value: $.Orphan<$.Data>): void {
+    $.utils.adopt(value, $.utils.getPointer(4, this));
+  }
+  _disownStdin(): $.Orphan<$.Data> {
+    return $.utils.disown(this.stdin);
+  }
+  /**
+   * fed to the command, then closed; at most 1 MiB
+   *
+   */
+  get stdin(): $.Data {
+    return $.utils.getData(4, this);
+  }
+  _hasStdin(): boolean {
+    return !$.utils.isNull($.utils.getPointer(4, this));
+  }
+  _initStdin(length: number): $.Data {
+    return $.utils.initData(4, length, this);
+  }
+  set stdin(value: $.Data) {
+    $.utils.copyFrom(value, $.utils.getPointer(4, this));
+  }
+  /**
+   * stderr goes to stdout's pipe, so one spool keeps them interleaved
+   *
+   */
+  get mergeStderr(): boolean {
+    return $.utils.getBit(0, this);
+  }
+  set mergeStderr(value: boolean) {
+    $.utils.setBit(0, value, this);
   }
   toString(): string {
     return "RunSpec_" + super.toString();
@@ -950,7 +984,7 @@ export class Response_Error extends $.Struct {
     size: new $.ObjectSize(8, 2),
   };
   /**
-   * protocol, busy, attach-timeout, spawn, io, limit, gone
+   * protocol, busy, attach-timeout, spawn, io, limit, gone, exists
    *
    */
   get code(): string {

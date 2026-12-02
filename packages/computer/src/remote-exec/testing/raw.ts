@@ -185,9 +185,17 @@ export function decodeRequest(frame: Uint8Array): Request {
       const env: Record<string, string> = {};
       for (let i = 0; i < p.spec.env.length; i++)
         env[p.spec.env.get(i).name] = p.spec.env.get(i).value;
+      const stdin = p.spec._hasStdin() ? p.spec.stdin.toUint8Array().slice() : undefined;
       return {
         type: "prepare",
-        spec: { argv: list(p.spec.argv), cwd: p.spec.cwd, env, user: p.spec.user },
+        spec: {
+          argv: list(p.spec.argv),
+          cwd: p.spec.cwd,
+          env,
+          user: p.spec.user,
+          ...(stdin?.byteLength ? { stdin } : {}),
+          ...(p.spec.mergeStderr ? { mergeStderr: true } : {}),
+        },
         pull: { root: p.pull.root, globs: list(p.pull.globs) },
       };
     }

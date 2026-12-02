@@ -208,6 +208,7 @@ new CodemodeBackend({
 | `description` | What the model reads about the module, in place of `EXEC_DESCRIPTION`. Build on it to add notes about your containers: `` `${EXEC_DESCRIPTION} Commands time out after 2 minutes.` ``. |
 | `workspaceRoot`, `containerRoot` | The directories that map to each other. Both default to `/workspace`. |
 | `limits` | `maxFileBytes`, `maxSyncBytes` and `maxSyncFiles`. The defaults are 32 MiB, 512 MiB and 50,000. Files over a limit are skipped and reported. |
+| `reattach` | `true`, or options, to let commands outlive a restart of either Durable Object: see [Surviving restarts](#surviving-restarts). |
 
 ## Usage
 
@@ -293,9 +294,58 @@ session ends and the root's lock is freed.
 
 The process works in [replayable runs](./17_isolate_javascript.md#interrupted-executions) too.
 Every call it makes is journaled, so a replay gives the same output and exit code without running
-anything. A command can't run twice safely, so a run interrupted during `exec()` itself fails
-rather than run it again. After a replay, a call the journal doesn't hold finds the command gone, since
-it was stopped when the run paused or the Durable Object restarted, and fails saying so.
+anything. Without `reattach`, a command can't run twice safely, so a run interrupted during
+`exec()` itself fails rather than run it again. After a replay, a call the journal doesn't hold
+finds the command gone, since it was stopped when the run paused or the Durable Object restarted,
+and fails saying so. With `reattach`, it carries on with the command instead: see
+[Surviving restarts](#surviving-restarts).
+
+### Surviving restarts
+
+A command's bytes pass through two Durable Objects: the one that holds the Workspace, and the
+container's. A deploy of either one's Worker resets it, which by default ends the command. With
+`reattach`, it goes on running, and the code reading it doesn't notice:
+
+```ts
+new CodemodeBackend({
+  loader: env.LOADER,
+  onInterrupt: "replay", // so a run outlives a restart of this Durable Object
+  modules: {
+    "codemode:exec": createExecModule({ target, fs, binaries, reattach: true }),
+  },
+});
+```
+
+- **A restart of the container's Durable Object.** The container keeps running, and so does the
+  command: a keeper process in the container owns it and spools its output to disk. The module
+  reconnects through a fresh `target(context)` and carries on reading from where it was.
+- **A restart of the Workspace's Durable Object.** The run replays from its journal, which holds
+  how many bytes of each stream code had read. The first call the journal doesn't hold reconnects
+  to the command, and each stream resumes at its own count, so code sees every byte once and in
+  order. A restart while `exec()` itself runs is safe too: the command's id comes from the call's,
+  so running the call again finds the command the first attempt started.
+- **When it can't.** A command whose `stdin` is `"pipe"` or a stream can't resume exactly, and runs
+  as without `reattach`. So does one whose string input is over 1 MiB. A container replaced in the
+  meantime, such as by a deploy that changes its image, has lost the command, and it fails with
+  `gone`.
+
+| `reattach` option | |
+| --- | --- |
+| `detachMs` | How long the container keeps a command nobody is attached to. Default 10 minutes. |
+| `retryMs` | How long to keep trying to reconnect after a disconnect. Default 2 minutes. |
+| `target()` | The target for each reconnect. Defaults to a fresh `target(context)`. |
+| `isDisconnect(error)` | Which errors mean the call broke and the container may be fine. |
+| `onReattach(event)` | Called before each attempt, with the error and both streams' offsets, for logs. |
+
+The container must outlast a reset:
+
+- Keep `ExecSandbox`'s `inactivityTimeoutMs` at least `detachMs`. Both default to 10 minutes.
+- `ExecSandbox` holds its snapshot while commands are kept, and remembers its egress route in
+  storage: after a restart it routes the container again for the same egress, and refuses a
+  different one while kept commands still run.
+- Run an init as the image's PID 1, such as `tini` or `docker-init`. A keeper that exits becomes a
+  zombie until PID 1 reaps it, and `sleep infinity` never does. Zombies hold only a process id,
+  and remote-exec ignores them.
 
 ### Read-only code
 
@@ -412,6 +462,11 @@ Each command uses two `exec()` calls in the container:
 After the command exits, the session reports what changed and the Worker pulls those files.
 Each command runs in its own session and process group, and anything still running when it exits
 is stopped. If the Worker goes away, the session kills the command.
+
+With `reattach`, the session hands the command to a keeper: a process of its own that outlives the
+`exec()` calls. It spools stdout and stderr under `/var/lib/remote-exec/jobs/<id>/`. Past 64 MiB
+of a stream not yet delivered, the command blocks, as on a full pipe. A reconnecting `remote-exec session --attach` asks for them from byte offsets. If nobody
+attaches for `detachMs`, the keeper ends the command. `remote-exec jobs` lists the commands kept.
 
 You can also call the protocol directly from a Durable Object, without codemode, using
 `remoteExec(config, argv, options)`. It returns a process with raw streams. Call
