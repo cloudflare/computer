@@ -11,9 +11,9 @@
 //! The command writes to the keeper's pipes, not the platform's. A pump per stream appends what it
 //! writes to `<state_dir>/jobs/<id>/{stdout,stderr}` and senders copy the spool, from the offsets
 //! the host asked for, to the descriptors of whichever `remote-exec run` is attached. So output is
-//! never lost while nobody listens, and a reattached host gets it exactly once. Past `SPOOL_MAX`
-//! bytes not yet delivered, the pump stops reading and the command blocks, as it would on a full
-//! pipe.
+//! never lost while nobody listens, and a reattached host gets it exactly once. Past
+//! `spool_max()` bytes not yet delivered, the pump stops reading and the command blocks, as it
+//! would on a full pipe.
 
 use crate::procs;
 use crate::proto::exec_capnp::{response, session_to_run};
@@ -33,7 +33,8 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 const CHUNK: usize = 64 * 1024;
-/// Undelivered bytes per stream before the command is made to wait.
+/// Undelivered bytes per stream before the command is made to wait, unless
+/// `REMOTE_EXEC_SPOOL_MAX_BYTES` says otherwise.
 const SPOOL_MAX: u64 = 64 * 1024 * 1024;
 const GRACE: Duration = Duration::from_secs(2);
 
@@ -144,6 +145,26 @@ pub fn attach(id: &str) -> i32 {
             1
         }
     }
+}
+
+/// `REMOTE_EXEC_SPOOL_MAX_BYTES` from our environment or else the image's (an exec doesn't get
+/// the image's `ENV`), or `SPOOL_MAX`. A value that isn't a positive number is ignored.
+fn spool_max() -> u64 {
+    const NAME: &str = "REMOTE_EXEC_SPOOL_MAX_BYTES";
+    let image = || {
+        let environ = procs::image_environ().ok()?;
+        let prefix = format!("{NAME}=");
+        environ
+            .split(|&b| b == 0)
+            .find_map(|e| e.strip_prefix(prefix.as_bytes()))
+            .and_then(|v| std::str::from_utf8(v).ok().map(String::from))
+    };
+    std::env::var(NAME)
+        .ok()
+        .or_else(image)
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(SPOOL_MAX)
 }
 
 /// Append to a spool. A write that would take it past `REMOTE_EXEC_TEST_SPOOL_MAX` bytes writes
@@ -458,7 +479,7 @@ impl Job {
             done: Arc::new(AtomicBool::new(false)),
             fed: AtomicBool::new(stdin.is_none()),
             stdin,
-            spool_max: SPOOL_MAX,
+            spool_max: spool_max(),
             dir,
             spool,
             state: Mutex::new(State {
@@ -781,4 +802,21 @@ pub fn list() -> i32 {
 
 pub fn gone(message: impl Into<String>) -> Error {
     Error::new("gone", message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_spool_limit_comes_from_the_environment() {
+        // Ours, not the image's: the image's is /proc/1/environ, and other tests point it elsewhere.
+        std::env::set_var("REMOTE_EXEC_SPOOL_MAX_BYTES", "1234");
+        assert_eq!(spool_max(), 1234);
+        for ignored in ["0", "-1", "lots"] {
+            std::env::set_var("REMOTE_EXEC_SPOOL_MAX_BYTES", ignored);
+            assert_eq!(spool_max(), SPOOL_MAX, "{ignored}");
+        }
+        std::env::remove_var("REMOTE_EXEC_SPOOL_MAX_BYTES");
+    }
 }

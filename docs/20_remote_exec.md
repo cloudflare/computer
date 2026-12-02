@@ -353,9 +353,9 @@ The container must outlast a reset:
 
 - Keep `ExecSandbox`'s `inactivityTimeoutMs` at least `retentionMs`. Its default, 10 minutes, is
   longer than the 3 `retentionMs` defaults to.
-- Leave room on disk. The keeper holds up to 64 MiB of each stream that hasn't been delivered:
-  past it, whoever writes waits. What has been delivered stays on disk until the command's session
-  ends.
+- Leave room on disk. `REMOTE_EXEC_SPOOL_MAX_BYTES`, in the image's environment, is how much of a
+  stream the keeper holds that hasn't been delivered, 64 MiB by default: past it, whoever writes
+  waits. What has been delivered stays on disk until the command's session ends.
 - `ExecSandbox` holds its snapshot while commands are kept, and remembers its egress route in
   storage: after a restart it routes the container again for the same egress, and refuses any
   other while kept commands still run. Without a saved route, as for a `ContainerExec` with no
@@ -485,10 +485,10 @@ is stopped.
 The session hands the command to a keeper: a process of its own that outlives the `exec()` calls.
 `run` carries the command's stdin to it, framed, so the keeper can tell its end from a broken call,
 and carries back the command's output. The keeper spools stdin, stdout and stderr under
-`/var/lib/remote-exec/jobs/<id>/`. Past 64 MiB of a stream not yet delivered, its writer waits, as
-on a full pipe. A reconnecting `remote-exec session --attach` asks for the output from byte offsets.
-If nobody attaches for `retentionMs`, the keeper ends the command. `remote-exec jobs` lists the
-commands kept.
+`/var/lib/remote-exec/jobs/<id>/`. Past `REMOTE_EXEC_SPOOL_MAX_BYTES` of a stream not yet delivered,
+its writer waits, as on a full pipe. A reconnecting `remote-exec session --attach` asks for the
+output from byte offsets. If nobody attaches for `retentionMs`, the keeper ends the command.
+`remote-exec jobs` lists the commands kept.
 
 You can also call the protocol directly from a Durable Object, without codemode, using
 `remoteExec(config, argv, options)`. It returns a process with raw streams. Call
