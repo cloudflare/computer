@@ -11,7 +11,7 @@ import type {
 } from "../../runtime/types";
 import { defineExec, type ExecWorkspaceLike } from "../../tools/common/exec";
 import { Workspace } from "../../workspace";
-import { runtimeCode, CodemodeBackend } from "./codemode";
+import { runtimeCode, CodemodeBackend, type CodemodeBackendOptions } from "./codemode";
 import { ExecutionJournal, fingerprint, loadResume, type ResumeStart, saveResume } from "./journal";
 
 function throwingLoader(message: string) {
@@ -31,8 +31,15 @@ async function evaluateResult(
     attachOutput(readable: ReadableStream<Uint8Array>): Promise<void>;
   },
   value: unknown,
+  stdout?: string,
 ): Promise<void> {
   const frames: string[] = [];
+  if (stdout !== undefined) {
+    const bytes = new TextEncoder().encode(stdout);
+    let binary = "";
+    for (const byte of bytes) binary += String.fromCharCode(byte);
+    frames.push(JSON.stringify({ name: "stdout", b64: btoa(binary) }));
+  }
   try {
     await host.assertResult(value);
     frames.push(JSON.stringify({ name: "exit", code: 0, result: value }));
@@ -239,9 +246,10 @@ describe("CodemodeBackend", () => {
   });
 
   describe("detaching", () => {
-    // A loader whose runs return `value` once `release` is called, so a
-    // test can act while the run is still going.
-    function gatedLoader(value: unknown) {
+    // A loader whose runs print `stdout`, if given, and return `value`
+    // once `release` is called, so a test can act while the run is still
+    // going.
+    function gatedLoader(value: unknown, stdout?: string) {
       let release!: () => void;
       const gate = new Promise<void>((resolve) => (release = resolve));
       const load = vi.fn<WorkspaceRuntimeLoader["load"]>(() => ({
@@ -255,7 +263,7 @@ describe("CodemodeBackend", () => {
               },
             ) => {
               await gate;
-              await evaluateResult(host, value);
+              await evaluateResult(host, value, stdout);
             },
           };
         },
@@ -267,10 +275,12 @@ describe("CodemodeBackend", () => {
       value: unknown,
       detachable = true,
       maxExecutionSubscribers = 8,
+      overrides: Partial<CodemodeBackendOptions> & { stdout?: string } = {},
     ) {
       const storage = new SQLiteTestStorage();
       const exits: WorkspaceRuntimeExecExit[] = [];
-      const { load, release } = gatedLoader(value);
+      const { stdout, ...options } = overrides;
+      const { load, release } = gatedLoader(value, stdout);
       const workspace = new Workspace({
         storage,
         backends: [
@@ -278,8 +288,10 @@ describe("CodemodeBackend", () => {
             loader: { load },
             maxExecutionSubscribers,
             ...(detachable ? { onDetachedExit: (exec) => void exits.push(exec) } : {}),
+            ...options,
           }),
         ],
+        output: { dir: "/workspace/.output" },
       });
       await workspace.fs.mkdir("/workspace", { recursive: true });
       const savedExits = () =>
@@ -438,6 +450,149 @@ describe("CodemodeBackend", () => {
       await vi.waitFor(() =>
         expect(exits).toMatchObject([{ id: handle.id, result: { answer: 7 } }]),
       );
+    });
+
+    // Finished runs, enough to push any run retention would drop out.
+    async function runOthers(workspace: Workspace, count: number) {
+      for (let index = 0; index < count; index += 1) {
+        const other = await workspace.runtime.exec("export default null");
+        await other.result();
+      }
+    }
+
+    it("keeps a run detached to be kept, past retention, until it's taken back", async () => {
+      const { workspace, exits, release } = await detachedWorkspace({ answer: 42 }, true, 8, {
+        maxRetainedExecutions: 1,
+        retentionMs: 1,
+      });
+      const { runtime } = workspace;
+      const handle = await runtime.exec("export default null", { id: "kept" });
+      expect(await runtime.detachExec(handle.id, { keepUntilAttached: true })).toBe(true);
+      release();
+      // Still told, so the host knows to come back for it.
+      await vi.waitFor(() => expect(exits).toMatchObject([{ id: "kept", result: { answer: 42 } }]));
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      await runOthers(workspace, 3);
+
+      // As the exec tool does: the handle first, then the run taken back.
+      const again = await runtime.getExec("kept");
+      expect(await runtime.attachExec("kept")).toBe(true);
+      expect(await again.result()).toMatchObject({ exitCode: 0, value: { answer: 42 } });
+      // Taken back, it's kept no longer than any other run.
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      await runOthers(workspace, 1);
+      await expect(runtime.getExec("kept")).rejects.toMatchObject({ code: "ENOENT" });
+    });
+
+    it("doesn't tell onDetachedExit about a kept run taken back before it heard", async () => {
+      const storage = new SQLiteTestStorage();
+      const exits: WorkspaceRuntimeExecExit[] = [];
+      let away = true;
+      const { load, release } = gatedLoader(null);
+      const workspace = new Workspace({
+        storage,
+        backends: [
+          new CodemodeBackend({
+            loader: { load },
+            onDetachedExit: (exec) => {
+              if (away) throw new Error("the app is away");
+              exits.push(exec);
+            },
+          }),
+        ],
+      });
+      await workspace.fs.mkdir("/workspace", { recursive: true });
+      const handle = await workspace.runtime.exec("export default null", { id: "kept-early" });
+      await workspace.runtime.detachExec(handle.id, { keepUntilAttached: true });
+      release();
+      await handle.result();
+
+      expect(await workspace.runtime.attachExec("kept-early")).toBe(true);
+      away = false;
+      await workspace.runtime.recover();
+      expect(exits).toEqual([]);
+    });
+
+    it("stops keeping a kept run once it's killed", async () => {
+      const { workspace, exits, release } = await detachedWorkspace(null, true, 8, {
+        maxRetainedExecutions: 1,
+        retentionMs: 1,
+      });
+      const { runtime } = workspace;
+      const handle = await runtime.exec("export default null", { id: "kept-killed" });
+      await runtime.detachExec(handle.id, { keepUntilAttached: true });
+      release();
+      await vi.waitFor(() => expect(exits).toHaveLength(1));
+
+      await runtime.killExec("kept-killed");
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      await runOthers(workspace, 1);
+      await expect(runtime.getExec("kept-killed")).rejects.toMatchObject({ code: "ENOENT" });
+    });
+
+    it("keeps at most maxRetainedExecutions kept runs, dropping the oldest", async () => {
+      const { workspace, exits, release } = await detachedWorkspace(null, true, 8, {
+        maxRetainedExecutions: 2,
+      });
+      const { runtime } = workspace;
+      const handles = [];
+      for (const id of ["kept-1", "kept-2", "kept-3"]) {
+        const handle = await runtime.exec("export default null", { id });
+        expect(await runtime.detachExec(handle.id, { keepUntilAttached: true })).toBe(true);
+        handles.push(handle);
+      }
+      release();
+      for (const handle of handles) await handle.result();
+      await vi.waitFor(() => expect(exits).toHaveLength(3));
+      await runOthers(workspace, 2);
+
+      await expect(runtime.getExec("kept-1")).rejects.toMatchObject({ code: "ENOENT" });
+      expect(await runtime.attachExec("kept-2")).toBe(true);
+      expect(await runtime.attachExec("kept-3")).toBe(true);
+    });
+
+    it("gives a same-call exec tool a kept run's whole result, as reading it live would", async () => {
+      const printed = `${"line of output\n".repeat(10_000)}done\n`;
+      const { workspace, exits, release } = await detachedWorkspace({ answer: 42 }, true, 8, {
+        maxRetainedExecutions: 1,
+        retentionMs: 1,
+        stdout: printed,
+      });
+      const { runtime } = workspace;
+      const handle = await runtime.exec("export default null", { id: "kept-tool" });
+      expect(await runtime.detachExec(handle.id, { keepUntilAttached: true })).toBe(true);
+      release();
+      await vi.waitFor(() => expect(exits).toHaveLength(1));
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      await runOthers(workspace, 2);
+
+      // A host that makes the same call again reads the run it detached.
+      const reattaching: ExecWorkspaceLike = {
+        runtime: {
+          exec: (_command, options) =>
+            runtime.getExec("kept-tool", {
+              encoding: "utf8",
+              backend: options.backend,
+              output: options.output,
+            }),
+          pending: () => runtime.pending(),
+          detachExec: (id, options) => runtime.detachExec(id, options),
+          attachExec: (id, options) => runtime.attachExec(id, options),
+          backends: () => runtime.backends(),
+        },
+      };
+      const tool = defineExec({ workspace: reattaching, detach: { reattach: "same-call" } });
+      let reply: Record<string, unknown> | undefined;
+      for await (const output of tool.execute({ command: "export default null" })) {
+        reply = output as Record<string, unknown>;
+      }
+      expect(reply).toMatchObject({ exitCode: 0, result: { answer: 42 } });
+      expect(reply).not.toHaveProperty("status");
+      const stdout = String(reply?.stdout);
+      expect(stdout).toContain("done\n");
+      const path = /\/workspace\/\.output\/[^\s)]+\.stdout\.log/.exec(stdout)?.[0];
+      expect(path).toBeDefined();
+      expect(await workspace.fs.readFile(path ?? "", "utf8")).toBe(printed);
     });
 
     it("takes back an exec nothing detached without changing anything", async () => {

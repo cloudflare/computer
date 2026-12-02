@@ -86,12 +86,19 @@ export interface ExecWorkspaceLike {
         readonly paused?: boolean;
       }>
     >;
-    detachExec?(id: string, options?: { backend?: string }): Promise<boolean>;
+    // With `reattach: "same-call"`, the tool asks for `keepUntilAttached`,
+    // so a run that ends while the host is away is kept for the call made
+    // again.
+    detachExec?(
+      id: string,
+      options?: { backend?: string; keepUntilAttached?: boolean },
+    ): Promise<boolean>;
     // Take a detached run back, so its exit comes to whoever reads it:
     // false if it exited detached. With detach, the tool takes back
     // each run it reads, when the runtime can, so a run it detached
     // before and reads again, as a host that maps a call to the same run
-    // does, gives its exit to the tool and not to onDetachedExit too.
+    // does, gives its exit to the tool and not to onDetachedExit too. A
+    // kept run that ended comes back whole.
     attachExec?(id: string, options?: { backend?: string }): Promise<boolean>;
     // What each registered backend says about itself: whether it takes
     // structured `input`, and its description for the model. Used to
@@ -141,7 +148,13 @@ export type ExecMetadata =
  * makes the call again for the same run until it has the run's result,
  * as a host whose tool calls can wait for a person does. The model's
  * call then never comes back early, so the tool's description doesn't
- * say it does, and the reply's `note` is for the host.
+ * say it does, and the reply's `note` is for the host. A run that ends
+ * while the host is away is kept until the call comes back
+ * (`keepUntilAttached`), and the call made again gets its result as if
+ * it had read the run live. `onDetachedExit` still hears how it ended,
+ * which tells the host to make the call again. For the full output to
+ * be saved as on a live read, the host's `getExec()` for the call made
+ * again takes the `output` the tool passes to `exec()`.
  * Experimental: it may change in any release.
  */
 export type ExecDetachOptions =
@@ -179,7 +192,8 @@ export interface ExecToolOptions {
    * goes to its backend's `onDetachedExit`, which tells the agent. Needs
    * a backend that can detach, such as a `CodemodeBackend` with
    * `onDetachedExit`. With `reattach: "same-call"`, the host makes the
-   * same call again instead, and the model isn't told about detaching.
+   * same call again instead, and the model isn't told about detaching:
+   * the call made again gets the run's result, even after it ended.
    */
   detach?: ExecDetachOptions;
   // Clock backing the running-snapshot coalescing floor. Defaults to
@@ -212,7 +226,8 @@ export type ExecToolOutput =
       backend: string;
       // The run is still going: it detached, as `ExecToolOptions.detach`
       // asked. Or it ended while detached, so its outcome goes where a
-      // detached run's does.
+      // detached run's does: `ended`, which a `same-call` host never
+      // gets, since its run is kept for it.
       executionId: string;
       status: "waiting" | "running" | "ended";
       stdout: string;
@@ -382,7 +397,7 @@ export function defineExec(options: ExecToolOptions): ExecDefinition {
       const tryDetach = async (reason: DetachReason) => {
         if (inFlight !== undefined || stopped) return;
         inFlight = detachExec
-          .call(runtime, id, { backend })
+          .call(runtime, id, sameCall ? { backend, keepUntilAttached: true } : { backend })
           .catch((error: unknown) => {
             console.error({ message: "exec: detach failed", id, error: String(error) });
             return false;
@@ -474,7 +489,10 @@ export function defineExec(options: ExecToolOptions): ExecDefinition {
 
       // A run this tool, or an earlier call, left detached comes back to
       // the tool, so its exit goes here and not to onDetachedExit as
-      // well. One that ended detached has its exit there already.
+      // well. One that ended detached has its exit there already, unless
+      // it was kept for the same call, which reads it to its end. So
+      // does a same-call host's run that wasn't kept: what it reads is
+      // all the host gets, since onDetachedExit only wakes it.
       if (detachable.has(selectedBackend) && handle.id !== undefined && attachExec !== undefined) {
         const id = handle.id;
         const attached = await attachExec
@@ -483,7 +501,7 @@ export function defineExec(options: ExecToolOptions): ExecDefinition {
             console.error({ message: "exec: attach failed", id, error: String(error) });
             return true;
           });
-        if (!attached) {
+        if (!attached && !sameCall) {
           await stopReading(handle);
           yield {
             ...base,
@@ -491,9 +509,7 @@ export function defineExec(options: ExecToolOptions): ExecDefinition {
             status: "ended",
             stdout: "",
             stderr: "",
-            note: sameCall
-              ? "The run already ended while nothing was waiting on it, so its outcome went to the backend's onDetachedExit."
-              : "The run already ended while nothing was waiting on it. Don't run it again: you'll get a message with its outcome.",
+            note: "The run already ended while nothing was waiting on it. Don't run it again: you'll get a message with its outcome.",
           };
           return;
         }

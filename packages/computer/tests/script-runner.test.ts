@@ -2802,11 +2802,11 @@ describe("interrupts", () => {
     expect(await exited(reply.executionId)).toMatchObject([{ status: "completed" }]);
   });
 
-  async function execReattaching(source: string, id: string) {
+  async function execReattaching(source: string, id: string, sameCall = false) {
     const response = await SELF.fetch("https://example.test/exec-reattaching", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ source, id }),
+      body: JSON.stringify({ source, id, sameCall }),
     });
     expect(response.status, await response.clone().text()).toBe(200);
     return (await response.json()) as Record<string, unknown>;
@@ -2851,6 +2851,20 @@ describe("interrupts", () => {
       status: "ended",
     });
     expect(await exits("reattach-late")).toHaveLength(1);
+  });
+
+  it("gives a same-call exec tool the result of a run that ended while it was away", async () => {
+    expect(await execReattaching(approval, "same-call-late", true)).toMatchObject({
+      status: "waiting",
+    });
+    const call = await waitingCall("same-call-late");
+    await respond("same-call-late", call.callId, { ok: true });
+    // onDetachedExit still hears it, so the host knows to make the call again.
+    expect(await exited("same-call-late")).toMatchObject([{ status: "completed" }]);
+    const reply = await execReattaching(approval, "same-call-late", true);
+    expect(reply).toMatchObject({ exitCode: 0, result: { ok: true } });
+    expect(reply).not.toHaveProperty("status");
+    expect(await exits("same-call-late")).toHaveLength(1);
   });
 
   it("hands onDetachedExit an exit after a restart when the hook missed it", async () => {

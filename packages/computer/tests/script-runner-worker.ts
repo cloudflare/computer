@@ -716,15 +716,20 @@ export class HostDO extends DurableObject<Env> {
 
   // Runs source through the exec tool with `detach`, as run `id`, and
   // reads that run again when it's already there, as a host does that
-  // calls the tool again for a run it left waiting.
-  async execReattaching(source: string, id: string) {
+  // calls the tool again for a run it left waiting. `sameCall` detaches
+  // as a host that makes the same call again does.
+  async execReattaching(source: string, id: string, sameCall = false) {
     const runtime = this.#workspace.runtime;
     const exec = defineExec({
       workspace: {
         runtime: {
           exec: async (command, options) => {
             try {
-              return await runtime.getExec(id, { backend: REPLAY_BACKEND, encoding: "utf8" });
+              return await runtime.getExec(id, {
+                backend: REPLAY_BACKEND,
+                encoding: "utf8",
+                output: options.output,
+              });
             } catch (error) {
               if ((error as { code?: string }).code !== "ENOENT") throw error;
               return runtime.exec(command, { ...options, backend: REPLAY_BACKEND, id });
@@ -737,7 +742,7 @@ export class HostDO extends DurableObject<Env> {
         },
       },
       backends: { [REPLAY_BACKEND]: {} },
-      detach: true,
+      detach: sameCall ? { reattach: "same-call" } : true,
     });
     let reply: ExecToolOutput | undefined;
     for await (const snapshot of exec.execute({ command: source })) reply = snapshot;
@@ -1095,8 +1100,10 @@ export default class extends WorkerEntrypoint<Env> {
       }
 
       if (url.pathname === "/exec-reattaching") {
-        const body = (await request.json()) as { source: string; id: string };
-        return Response.json(await stub.execReattaching(body.source, body.id));
+        const body = (await request.json()) as { source: string; id: string; sameCall?: boolean };
+        return Response.json(
+          await stub.execReattaching(body.source, body.id, body.sameCall === true),
+        );
       }
 
       if (url.pathname === "/exits") {

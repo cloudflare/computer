@@ -222,6 +222,8 @@ function runningWorkspace(
     killed: 0,
     ended: false,
     detached: [] as string[],
+    // The options each detachExec() call passed.
+    detachOptions: [] as Array<Record<string, unknown> | undefined>,
     detachDelay: undefined as Promise<void> | undefined,
     waiting: [] as Array<{
       id: string;
@@ -274,7 +276,8 @@ function runningWorkspace(
         });
       },
       pending: async () => state.waiting,
-      async detachExec(id) {
+      async detachExec(id, options) {
+        state.detachOptions.push(options);
         const going = !state.ended;
         await state.detachDelay;
         if (going) state.detached.push(id);
@@ -549,17 +552,37 @@ describe("defineExec detach", () => {
     expect(state.detached).toEqual(["run-1"]);
   });
 
-  it("replies that a run which ended detached sent its outcome to onDetachedExit, for a same-call host", async () => {
+  it("reads a run that ended detached to its end, for a same-call host", async () => {
     const { workspace, state } = runningWorkspace();
     state.attachable = false;
     const exec = defineExec({ workspace, detach: { reattach: "same-call" } });
+    const output = last(exec.execute({ command: "refund()" }));
+    await vi.waitFor(() => expect(state.attached).toEqual(["run-1"]));
+    state.finish(0);
 
-    const reply = await last(exec.execute({ command: "refund()" }));
-    expect(reply).toMatchObject({
-      status: "ended",
-      note: expect.stringContaining("onDetachedExit"),
-    });
-    expect(reply).not.toHaveProperty("note", expect.stringContaining("Don't run it again"));
+    const reply = await output;
+    expect(reply).toMatchObject({ exitCode: 0, stdout: "asking\n" });
+    expect(reply).not.toHaveProperty("status");
+  });
+
+  it("asks the runtime to keep a same-call run until the call comes back", async () => {
+    const { workspace, state } = runningWorkspace();
+    const exec = defineExec({ workspace, detach: { reattach: "same-call" } });
+    const output = last(exec.execute({ command: "refund()" }));
+    state.waiting = [{ id: "run-1", callId: "run-1:2", payload: null, paused: true }];
+
+    expect(await output).toMatchObject({ status: "waiting" });
+    expect(state.detachOptions).toEqual([{ backend: "codemode", keepUntilAttached: true }]);
+  });
+
+  it("doesn't ask the runtime to keep a run it detaches for good", async () => {
+    const { workspace, state } = runningWorkspace();
+    const exec = defineExec({ workspace, detach: true });
+    const output = last(exec.execute({ command: "refund()" }));
+    state.waiting = [{ id: "run-1", callId: "run-1:2", payload: null, paused: true }];
+
+    expect(await output).toMatchObject({ status: "waiting" });
+    expect(state.detachOptions).toEqual([{ backend: "codemode" }]);
   });
 
   it("refuses a reattach mode it doesn't know", () => {

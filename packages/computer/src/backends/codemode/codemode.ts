@@ -188,6 +188,11 @@ export interface CodemodeBackendOptions {
    * it ended, so this is where the outcome goes back to whoever started
    * it. Without this, the backend's execs can't detach.
    *
+   * An exec detached with `keepUntilAttached`, as the exec tool's
+   * `reattach: "same-call"` does, is kept, and whoever comes back to it
+   * reads its whole result, so for it this is a wake-up: it says to come
+   * back. It isn't called for one taken back before it was.
+   *
    * The backend saves the exit in the same transaction that records
    * it, and deletes it once this returns. If this throws, or the object
    * restarts first, it's called again when the backend next connects or
@@ -252,9 +257,17 @@ export interface CodemodeBackendOptions {
   maxDirectoryEntries?: number;
   /** Maximum live replay subscribers per execution. Defaults to 8. */
   maxExecutionSubscribers?: number;
-  /** Completed execution retention window. Defaults to 60 minutes. */
+  /**
+   * Completed execution retention window. Defaults to 60 minutes. A run
+   * detached with `keepUntilAttached` is kept past it until it's taken
+   * back.
+   */
   retentionMs?: number;
-  /** Maximum completed executions retained per backend. Defaults to 100. */
+  /**
+   * Maximum completed executions retained per backend. Defaults to 100.
+   * Runs kept with `keepUntilAttached` have a limit of their own, the
+   * same size: past it, the oldest kept run is dropped.
+   */
   maxRetainedExecutions?: number;
   compatibilityDate?: string;
   compatibilityFlags?: string[];
@@ -610,6 +623,10 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
       "detached",
       "INTEGER NOT NULL DEFAULT 0",
     );
+    // Set for a detached run kept, once it ends, until `attachExec()`
+    // takes it back, so whoever comes back reads its whole result.
+    // Retention leaves it alone meanwhile, up to a limit of its own.
+    addColumnIfMissing(host, "workspace_runtime_executions", "kept", "INTEGER NOT NULL DEFAULT 0");
     host.db.run(
       `UPDATE workspace_runtime_executions
        SET finished_at = ?
@@ -654,8 +671,9 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
 
   // Mark the run detached, unless it has already ended. One transaction,
   // so the run can't end between the check and the mark: either its
-  // exit goes to `onDetachedExit`, or the caller reads its result.
-  async detachExec(input: { id: string }): Promise<boolean> {
+  // exit goes to `onDetachedExit`, or the caller reads its result. A run
+  // detached with `keepUntilAttached` is kept once it ends, too.
+  async detachExec(input: { id: string; keepUntilAttached?: boolean }): Promise<boolean> {
     assertExecutionId(input.id);
     if (this.#options.onDetachedExit === undefined) {
       throw new Error(`Backend ${this.#backendId} can't detach execs without onDetachedExit.`);
@@ -673,7 +691,8 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
       );
       if (row?.status !== "running") return false;
       this.#host.db.run(
-        `UPDATE workspace_runtime_executions SET detached = 1 WHERE backend = ? AND id = ?`,
+        `UPDATE workspace_runtime_executions SET detached = 1, kept = ? WHERE backend = ? AND id = ?`,
+        input.keepUntilAttached === true ? 1 : 0,
         this.#backendId,
         input.id,
       );
@@ -686,7 +705,9 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
   // check and the change: true means its exit goes to whoever reads it,
   // false that it went, or goes, to `onDetachedExit`. A run that was
   // never detached has nothing to take back, and its exit goes to its
-  // readers.
+  // readers. A kept run that ended is taken back whole: its result is
+  // the reader's, `onDetachedExit` isn't told if it hasn't been yet, and
+  // retention counts from now.
   async attachExec(input: { id: string }): Promise<boolean> {
     assertExecutionId(input.id);
     if (this.#options.onDetachedExit === undefined) {
@@ -697,13 +718,30 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
       throw runtimeError("ENOENT", `no such execution: ${input.id}`);
     }
     return this.#host.db.transactionSync(() => {
-      const row = this.#host.db.one<{ status: string; detached: number }>(
-        `SELECT status, detached FROM workspace_runtime_executions WHERE backend = ? AND id = ?`,
+      const row = this.#host.db.one<{ status: string; detached: number; kept: number }>(
+        `SELECT status, detached, kept FROM workspace_runtime_executions
+         WHERE backend = ? AND id = ?`,
         this.#backendId,
         input.id,
       );
       if (row === undefined) throw runtimeError("ENOENT", `no such execution: ${input.id}`);
-      if (row.status !== "running" || record.status !== "running") return row.detached !== 1;
+      if (row.status !== "running" || record.status !== "running") {
+        if (row.detached !== 1) return true;
+        if (row.kept !== 1) return false;
+        this.#host.db.run(
+          `UPDATE workspace_runtime_executions SET kept = 0, finished_at = ?
+           WHERE backend = ? AND id = ?`,
+          Date.now(),
+          this.#backendId,
+          input.id,
+        );
+        this.#host.db.run(
+          `DELETE FROM workspace_runtime_detached_exits WHERE backend = ? AND execution_id = ?`,
+          this.#backendId,
+          input.id,
+        );
+        return true;
+      }
       this.#host.db.run(
         `UPDATE workspace_runtime_executions SET detached = 0 WHERE backend = ? AND id = ?`,
         this.#backendId,
@@ -1545,6 +1583,12 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
     const record = this.#recordFor(input.id);
     if (!record) throw runtimeError("ENOENT", `no such execution: ${input.id}`);
     await this.#cancel(record, "Execution cancelled.\n");
+    // Whoever kills a kept run isn't coming back for it.
+    this.#host.db.run(
+      `UPDATE workspace_runtime_executions SET kept = 0 WHERE backend = ? AND id = ?`,
+      this.#backendId,
+      input.id,
+    );
   }
 
   async disposeExec(input: { id: string }): Promise<void> {
@@ -1999,11 +2043,13 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
   #prune() {
     const cutoff = Date.now() - this.#options.retentionMs;
     this.#host.db.transactionSync(() => {
+      // Kept runs wait for whoever comes back for them, up to a limit of
+      // their own below.
       this.#host.db.run(
         `DELETE FROM workspace_runtime_events
          WHERE backend = ? AND execution_id IN (
            SELECT id FROM workspace_runtime_executions
-           WHERE backend = ? AND status != 'running' AND finished_at < ?
+           WHERE backend = ? AND status != 'running' AND kept = 0 AND finished_at < ?
          )`,
         this.#backendId,
         this.#backendId,
@@ -2011,7 +2057,7 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
       );
       this.#host.db.run(
         `DELETE FROM workspace_runtime_executions
-         WHERE backend = ? AND status != 'running' AND finished_at < ?`,
+         WHERE backend = ? AND status != 'running' AND kept = 0 AND finished_at < ?`,
         this.#backendId,
         cutoff,
       );
@@ -2027,13 +2073,18 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
           this.#backendId,
         );
       }
-      const excess = this.#host.db.all<{ id: string }>(
-        `SELECT id FROM workspace_runtime_executions
-         WHERE backend = ? AND status != 'running'
-         ORDER BY finished_at DESC, created_at DESC, rowid DESC
-         LIMIT -1 OFFSET ?`,
-        this.#backendId,
-        this.#options.maxRetainedExecutions,
+      // As many finished runs as the backend retains, and as many kept
+      // ones besides.
+      const excess = [0, 1].flatMap((kept) =>
+        this.#host.db.all<{ id: string }>(
+          `SELECT id FROM workspace_runtime_executions
+           WHERE backend = ? AND status != 'running' AND kept = ?
+           ORDER BY finished_at DESC, created_at DESC, rowid DESC
+           LIMIT -1 OFFSET ?`,
+          this.#backendId,
+          kept,
+          this.#options.maxRetainedExecutions,
+        ),
       );
       for (const { id } of excess) {
         this.#host.db.run(
