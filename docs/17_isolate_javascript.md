@@ -652,13 +652,13 @@ Each call is a host call of its own, journaled and replayed like any method: `@c
 
 ##### Value iterators
 
-`iterator({ start, next, close })` makes a method that returns an async iterator of values in code, such as a listing's pages. Its state is explicit, so a run can pick it up from the journal:
+`iterable({ start, next, close })` makes a method that returns an async iterator of values in code, such as a listing's pages. Its state is explicit, so a run can pick it up from the journal:
 
 ```ts
-import { iterator } from "@cloudflare/computer";
+import { iterable } from "@cloudflare/computer";
 
 const pages = (name, tool) =>
-  iterator({
+  iterable({
     start: ([args]) => ({ args, cursor: null }),
     next: async ({ args, cursor }, ctx) => {
       if (cursor === undefined) return { done: true };

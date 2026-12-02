@@ -4,7 +4,7 @@
 import {
   callable,
   createCodemodeModule,
-  iterator,
+  iterable,
   type WorkspaceModuleCallContext,
   type WorkspaceRuntimeValue,
 } from "@cloudflare/computer";
@@ -141,7 +141,7 @@ export const Resources = agent.define("Resources", () => ({
       return { resources };
     },
     // One page per step, from the cursor the state carries.
-    pages: iterator<{ cursor: string | null; done: boolean }, Json>({
+    pages: iterable<{ cursor: string | null; done: boolean }, Json>({
       start: ([params]) => ({
         cursor: isObject(params) && typeof params.cursor === "string" ? params.cursor : null,
         done: false,
@@ -189,7 +189,7 @@ export const Skills = agent.define("Skills", () => ({
     return { name: skill.name, description: skill.description, files: Object.keys(skill.files) };
   },
   // Each of a skill's files, one per step, as `{ path, text }`.
-  files: iterator<{ name: string; index: number }, Json>({
+  files: iterable<{ name: string; index: number }, Json>({
     start: ([name]) => ({ name: findSkill(name).name, index: 0 }),
     next({ name, index }) {
       const paths = Object.keys(findSkill(name).files);

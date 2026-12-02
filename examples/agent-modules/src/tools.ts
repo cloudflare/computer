@@ -7,7 +7,7 @@ import {
   createCodemodeModule,
   fallback,
   field,
-  iterator,
+  iterable,
   type WorkspaceModuleCallContext,
   type WorkspaceRuntimeValue,
 } from "@cloudflare/computer";
@@ -187,7 +187,7 @@ export function closesFor(run: string) {
 }
 
 function pages(name: string, tool: string) {
-  return iterator<PageState, Json>({
+  return iterable<PageState, Json>({
     start: ([args]) => ({ args: argumentsOf(name, tool, args), read: 0, approved: false }),
     async next(state, ctx) {
       if (state.args === null) return { done: true };

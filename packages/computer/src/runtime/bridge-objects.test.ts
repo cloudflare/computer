@@ -22,7 +22,7 @@ import {
   createCodemodeModule,
   fallback,
   field,
-  iterator,
+  iterable,
   type WorkspaceModuleScopeEnd,
 } from "./codemode-module";
 import { unsafeToRepeat } from "./replay-safety";
@@ -661,7 +661,7 @@ function pagesModule(options: { slowMs?: number } = {}) {
   const events: string[] = [];
   const tools = createCodemodeModule();
   const pages = (tool: string) =>
-    iterator<{ cursor: number; size: number }, { cursor: number; items: string[] }>({
+    iterable<{ cursor: number; size: number }, { cursor: number; items: string[] }>({
       start: ([args]) => ({
         cursor: 0,
         size: Number((args as { size?: number } | null)?.size ?? 2),
@@ -851,7 +851,7 @@ describe("WorkspaceRuntimeBridge value iterators", () => {
   it("refuses a next that doesn't answer with a value and a state", async () => {
     const tools = createCodemodeModule();
     const Bad = tools.define("Bad", () => ({
-      items: iterator({ start: () => null, next: async () => "nope" as never }),
+      items: iterable({ start: () => null, next: async () => "nope" as never }),
     }));
     const { bridge } = setup(tools.module({ bad: Bad({}) }));
     const ref = "host/codemode:tools#export-bad:0";
@@ -869,7 +869,7 @@ describe("WorkspaceRuntimeBridge iterators that aren't safe to repeat", () => {
   function queueModule(reads: number[], hang: { now: boolean }) {
     const tools = createCodemodeModule();
     const Queue = tools.define("Queue", () => ({
-      messages: iterator<{ n: number }, number>({
+      messages: iterable<{ n: number }, number>({
         start: () => ({ n: 0 }),
         next: unsafeToRepeat(async ({ n }: { n: number }) => {
           reads.push(n);
@@ -944,7 +944,7 @@ describe("WorkspaceRuntimeBridge iterators that ask a person", () => {
   function gatedModule() {
     const tools = createCodemodeModule();
     const Gated = tools.define("Gated", () => ({
-      pages: iterator<{ n: number }, unknown>({
+      pages: iterable<{ n: number }, unknown>({
         start: () => ({ n: 0 }),
         next: async ({ n }, ctx) => {
           await new Promise((resolve) => setTimeout(resolve, 300));

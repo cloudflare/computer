@@ -18,7 +18,7 @@ import {
   createCodemodeModule,
   fallback,
   field,
-  iterator,
+  iterable,
   promised,
   readable,
   unsafeToRepeat,
@@ -500,7 +500,7 @@ const TestServer = objectsModule.define("Server", ({ name }: { name: string }) =
           return { all: tool, args: [...args] };
         },
         // Three pages, each read counted, and a close counted with the cursor it stopped at.
-        pages: iterator<{ cursor: number }, { cursor: number; tool: string }>({
+        pages: iterable<{ cursor: number }, { cursor: number; tool: string }>({
           start: () => ({ cursor: 0 }),
           next: async ({ cursor }) => {
             if (cursor >= 3) return { done: true };
@@ -523,7 +523,7 @@ const TestCatalog = objectsModule.define("Catalog", () => ({
 }));
 // An iterator whose state holds what only the host should see.
 const TestPager = objectsModule.define("Pager", () => ({
-  items: iterator<{ cursor: number; token: string }, number>({
+  items: iterable<{ cursor: number; token: string }, number>({
     start: () => ({ cursor: 0, token: "host-only" }),
     next: async ({ cursor, token }) =>
       cursor >= 2 ? { done: true } : { value: cursor, state: { cursor: cursor + 1, token } },
@@ -609,7 +609,7 @@ const AgentServer = agentToolsModule.define("Server", ({ name }: { name: string 
           countCall(`agent all ${name}.${tool}`);
           return { items: [1, 2, 3, 4, 5, 6] };
         },
-        pages: iterator<{ page: number }, { page: number; items: number[] }>({
+        pages: iterable<{ page: number }, { page: number; items: number[] }>({
           start: () => ({ page: 0 }),
           next: async ({ page }) => {
             if (page >= 3) return { done: true };

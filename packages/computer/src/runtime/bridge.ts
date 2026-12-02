@@ -2301,7 +2301,7 @@ function callTarget(
   return { fn: methodOf(member, slash === -1 ? "" : path.slice(slash + 1)), args };
 }
 
-type IteratorMember = Extract<CodemodeMember, { next: unknown }>;
+type IterableMember = Extract<CodemodeMember, { next: unknown }>;
 
 // The iterator at a path, and the arguments `start` takes.
 function iteratorTarget(
@@ -2309,7 +2309,7 @@ function iteratorTarget(
   receiver: Readonly<Record<string, unknown>>,
   path: string,
   args: unknown[],
-): { iterator: IteratorMember; args: unknown[] } {
+): { iterator: IterableMember; args: unknown[] } {
   const slash = path.indexOf("/");
   const head = slash === -1 ? path : path.slice(0, slash);
   let member: unknown;
@@ -2333,7 +2333,7 @@ function iteratorTarget(
       `Codemode object ${JSON.stringify(ref)} has no iterator ${JSON.stringify(path)}.`,
     );
   }
-  return { iterator: member as IteratorMember, args: rest };
+  return { iterator: member as IterableMember, args: rest };
 }
 
 // A read's ctx.interrupt(): answered with what a resumed call brought, or made in the @next call

@@ -28,7 +28,7 @@ Everything below is a feature of `createCodemodeModule()`; see
 | `import … from "agent"` | the root module, named the backend's `scheme` | [`backend.ts`](src/backend.ts) |
 | `resources`, `skills` | exported objects | [`agent.ts`](src/agent.ts) |
 | `resources.list(…)`, `resources.list.all()` | a `callable()` member with a method | [`agent.ts`](src/agent.ts) |
-| `resources.list.pages()`, `skills.files(name)` | `iterator()`s: a callable's, and a member | [`agent.ts`](src/agent.ts) |
+| `resources.list.pages()`, `skills.files(name)` | `iterable()`s: a callable's, and a member | [`agent.ts`](src/agent.ts) |
 | `github`, `jira`, `edge`, `ci` | exported objects of one kind, `Server` | [`tools.ts`](src/tools.ts) |
 | `github.<any tool>(args)` | the `fallback` member, a callable | [`tools.ts`](src/tools.ts) |
 | `.raw`, `.all`, `.pages` | the callable's methods and iterator | [`tools.ts`](src/tools.ts) |

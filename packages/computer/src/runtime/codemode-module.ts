@@ -104,7 +104,7 @@ const MEMBER = Symbol.for("@cloudflare/computer/codemode-member");
 /**
  * An object member that isn't a plain method: a value, a promise, a stream, or a method with
  * methods of its own. Make one with `field()`, `promised()`, `readable()`, `writable()` or
- * `callable()`, or a method that returns an async iterator, made with `iterator()`.
+ * `callable()`, or a method that returns an async iterator, made with `iterable()`.
  */
 export type CodemodeMember =
   | { readonly [MEMBER]: "field"; readonly value: unknown }
@@ -125,17 +125,17 @@ export type CodemodeMember =
       ) => WritableStream<Uint8Array> | Promise<WritableStream<Uint8Array>>;
     }
   | CodemodeCallableMember
-  | CodemodeIteratorMember;
+  | CodemodeIterableMember;
 
 /** A member made by `callable()`. */
 export interface CodemodeCallableMember {
   readonly [MEMBER]: "callable";
   readonly call: WorkspaceModuleFunction;
-  readonly members: Readonly<Record<string, WorkspaceModuleFunction | CodemodeIteratorMember>>;
+  readonly members: Readonly<Record<string, WorkspaceModuleFunction | CodemodeIterableMember>>;
 }
 
-/** A member made by `iterator()`. */
-export type CodemodeIteratorMember = { readonly [MEMBER]: "iterator" } & CodemodeIterator<
+/** A member made by `iterable()`. */
+export type CodemodeIterableMember = { readonly [MEMBER]: "iterator" } & CodemodeIterable<
   unknown,
   unknown
 >;
@@ -147,7 +147,7 @@ export type CodemodeIteratorMember = { readonly [MEMBER]: "iterator" } & Codemod
  * state can be, and is all the iterator keeps: the journal holds the one each step gives, and a
  * run that carries on live after a restart calls `next` with the last one journaled.
  */
-export interface CodemodeIterator<State, Value> {
+export interface CodemodeIterable<State, Value> {
   start(
     args: readonly WorkspaceRuntimeValue[],
     ctx: WorkspaceModuleCallContext,
@@ -223,7 +223,7 @@ export function writable(
  */
 export function callable(
   call: WorkspaceModuleFunction,
-  members: Readonly<Record<string, WorkspaceModuleFunction | CodemodeIteratorMember>> = {},
+  members: Readonly<Record<string, WorkspaceModuleFunction | CodemodeIterableMember>> = {},
 ): CodemodeCallableMember {
   if (typeof call !== "function") throw new TypeError("callable() takes a function.");
   for (const [name, member] of Object.entries(members)) {
@@ -239,7 +239,7 @@ export function callable(
     }
     if (typeof member !== "function" && codemodeMemberKind(member) !== "iterator") {
       throw new TypeError(
-        `callable()'s member ${JSON.stringify(name)} must be a method or an iterator().`,
+        `callable()'s member ${JSON.stringify(name)} must be a method or an iterable().`,
       );
     }
   }
@@ -256,14 +256,14 @@ export function callable(
  * a host call of its own for each value, and `close` if the loop stops early. A call that would
  * wait for its value past its deadline answers to say so, and the isolate asks again.
  */
-export function iterator<State, Value>(
-  definition: CodemodeIterator<State, Value>,
-): CodemodeIteratorMember {
+export function iterable<State, Value>(
+  definition: CodemodeIterable<State, Value>,
+): CodemodeIterableMember {
   if (typeof definition?.start !== "function" || typeof definition.next !== "function") {
-    throw new TypeError("iterator() takes start and next functions.");
+    throw new TypeError("iterable() takes start and next functions.");
   }
   if (definition.close !== undefined && typeof definition.close !== "function") {
-    throw new TypeError("An iterator()'s close must be a function.");
+    throw new TypeError("An iterable()'s close must be a function.");
   }
   // Bound to the definition, keeping an unsafeToRepeat() mark, which the bridge checks before
   // it runs a step again.
@@ -276,7 +276,7 @@ export function iterator<State, Value>(
     start: bind(definition.start),
     next: bind(definition.next),
     ...(definition.close === undefined ? {} : { close: bind(definition.close) }),
-  }) as unknown as CodemodeIteratorMember;
+  }) as unknown as CodemodeIterableMember;
 }
 
 /** The member a value is, or undefined for a method or anything else. */
@@ -297,7 +297,7 @@ export function codemodeMemberKind(value: unknown): CodemodeMemberKind | undefin
  * The members of an object a codemode module defines: methods, called as `(args, ctx)`; fields,
  * promises and streams made with `field()`, `promised()`, `readable()` and `writable()`; methods
  * with methods of their own, made with `callable()`; and methods that return async iterators,
- * made with `iterator()`. Its `fallback` answers any other key.
+ * made with `iterable()`. Its `fallback` answers any other key.
  */
 export type CodemodeObjectMethods = Readonly<
   Record<string, WorkspaceModuleFunction | CodemodeMember>
@@ -308,11 +308,11 @@ export type CodemodeObjectMethods = Readonly<
 
 /**
  * An object's fallback: the member for a key the object doesn't otherwise have, a method or a
- * `callable()`, or a method that returns an async iterator, made with `iterator()`.
+ * `callable()`, or a method that returns an async iterator, made with `iterable()`.
  */
 export type CodemodeFallback = (
   key: string,
-) => WorkspaceModuleFunction | CodemodeCallableMember | CodemodeIteratorMember;
+) => WorkspaceModuleFunction | CodemodeCallableMember | CodemodeIterableMember;
 
 /**
  * What a codemode module exports: functions, called as `(args, ctx)`, objects made by the same
@@ -370,7 +370,7 @@ export interface CodemodeModuleBuilder {
    * Define a kind of object the module can return. The builder makes an
    * object of methods from its state, and may add fields, promises,
    * streams, callables and iterators with `field()`, `promised()`,
-   * `readable()`, `writable()`, `callable()` and `iterator()`, and a
+   * `readable()`, `writable()`, `callable()` and `iterable()`, and a
    * `fallback` for any other key. The state must be something a
    * replayable run carries, and must be enough to make the object again.
    */

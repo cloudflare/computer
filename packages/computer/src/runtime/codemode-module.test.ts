@@ -8,7 +8,7 @@ import {
   codemodeObjectInfo,
   createCodemodeModule,
   isCodemodeModule,
-  iterator,
+  iterable,
 } from "./codemode-module";
 import { isUnsafeToRepeat, unsafeToRepeat } from "./replay-safety";
 
@@ -292,15 +292,15 @@ describe("createCodemodeModule", () => {
     });
   });
 
-  describe("iterator", () => {
+  describe("iterable", () => {
     it("makes a member, which a callable can hold beside its methods", () => {
-      const pages = iterator({ start: () => 0, next: async () => ({ done: true }) });
+      const pages = iterable({ start: () => 0, next: async () => ({ done: true }) });
       expect(codemodeMemberKind(pages)).toBe("iterator");
       expect(codemodeMemberKind(callable(async () => null, { pages }))).toBe("callable");
     });
 
     it("keeps an unsafeToRepeat() mark on its steps", () => {
-      const pages = iterator({
+      const pages = iterable({
         start: unsafeToRepeat(async () => 0) as never,
         next: unsafeToRepeat(async () => ({ done: true as const })) as never,
         close: async () => undefined,
@@ -313,9 +313,9 @@ describe("createCodemodeModule", () => {
     });
 
     it("refuses a definition without start and next functions", () => {
-      expect(() => iterator({ start: () => 0 } as never)).toThrow(/start and next functions/);
+      expect(() => iterable({ start: () => 0 } as never)).toThrow(/start and next functions/);
       expect(() =>
-        iterator({ start: () => 0, next: async () => ({ done: true }), close: 1 as never }),
+        iterable({ start: () => 0, next: async () => ({ done: true }), close: 1 as never }),
       ).toThrow(/close must be a function/);
     });
   });
