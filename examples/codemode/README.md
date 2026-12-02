@@ -154,7 +154,7 @@ curl -X POST http://127.0.0.1:8787/c/demo/exec \
   -d '{"source":"import { ask } from \"codemode:approval\";\nexport default async () => `answered: ${await ask(\"ship it?\")}`;"}'
 ```
 
-The backend releases the run's isolate while it waits. In another terminal, list the waiting call and answer it:
+The backend releases the run's isolate while it waits, and its `onPaused` hook logs the pause in the `wrangler dev` output. In another terminal, list the waiting call and answer it:
 
 ```sh
 curl http://127.0.0.1:8787/c/demo/pending

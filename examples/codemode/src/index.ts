@@ -27,6 +27,9 @@ export class ContainerExample extends withWorkspace(class extends DurableObject<
             ask: (args, ctx) => ctx.interrupt({ question: String(args[0]) }),
           },
         },
+        // A waiting run has let go of its isolate, and its Durable
+        // Object can leave memory until someone answers.
+        onPaused: (exec) => console.log(`run ${exec.id} paused, waiting for an answer`),
         // An answered run starts again. A host that let go of what
         // serves the run's host calls while it waited brings it back here.
         onResumed: (exec) => console.log(`run ${exec.id} resumed after its answers`),
