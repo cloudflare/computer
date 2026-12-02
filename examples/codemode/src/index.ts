@@ -9,8 +9,45 @@ import {
   withWorkspace,
 } from "@cloudflare/computer";
 import { CodemodeBackend } from "@cloudflare/computer/backends/codemode";
+import { defineExec, type ExecToolOutput } from "@cloudflare/computer/tools/core";
 
-export class ContainerExample extends withWorkspace(class extends DurableObject<Env> {}, (self) => {
+// The exec tool calls this object has started, by call ID, each with a
+// digest of its source. Kept after the call's run is gone, so a call made
+// again late finds that its run ended rather than starting it over. Only
+// the last MAX_TOOL_CALLS are kept, ten times the runs the backend keeps.
+const MAX_TOOL_CALLS = 1000;
+
+class ToolCalls extends DurableObject<Env> {
+  #table() {
+    this.ctx.storage.sql.exec(
+      "CREATE TABLE IF NOT EXISTS example_tool_calls (call_id TEXT PRIMARY KEY, digest TEXT NOT NULL)",
+    );
+  }
+
+  async toolCallSource(callId: string): Promise<string | null> {
+    this.#table();
+    const [row] = this.ctx.storage.sql
+      .exec<{ digest: string }>("SELECT digest FROM example_tool_calls WHERE call_id = ?", callId)
+      .toArray();
+    return row?.digest ?? null;
+  }
+
+  async recordToolCall(callId: string, digest: string): Promise<void> {
+    this.#table();
+    this.ctx.storage.sql.exec(
+      "INSERT OR REPLACE INTO example_tool_calls (call_id, digest) VALUES (?, ?)",
+      callId,
+      digest,
+    );
+    this.ctx.storage.sql.exec(
+      `DELETE FROM example_tool_calls WHERE rowid NOT IN
+         (SELECT rowid FROM example_tool_calls ORDER BY rowid DESC LIMIT ?)`,
+      MAX_TOOL_CALLS,
+    );
+  }
+}
+
+export class ContainerExample extends withWorkspace(ToolCalls, (self) => {
   const { ctx, env } = self as unknown as { ctx: DurableObjectState; env: Env };
   return {
     storage: ctx.storage,
@@ -27,12 +64,18 @@ export class ContainerExample extends withWorkspace(class extends DurableObject<
             ask: (args, ctx) => ctx.interrupt({ question: String(args[0]) }),
           },
         },
-        // A waiting run has let go of its isolate, and its Durable
-        // Object can leave memory until someone answers.
+        // A waiting run has let go of its isolate. /exec still waits for
+        // its result, so here the Durable Object stays in memory; a host
+        // that let go of the run too, as /tool does, lets it leave.
         onPaused: (exec) => console.log(`run ${exec.id} paused, waiting for an answer`),
         // An answered run starts again. A host that let go of what
         // serves the run's host calls while it waited brings it back here.
         onResumed: (exec) => console.log(`run ${exec.id} resumed after its answers`),
+        // Told when a run ends while nothing is reading it. A run the
+        // /c/<name>/tool route left waiting is kept for the call made
+        // again, so for it this only says to make the call.
+        onDetachedExit: (exit) =>
+          console.log(`run ${exit.id} ended detached with exit code ${exit.exitCode}`),
       }),
     ],
     mounts: {
@@ -43,6 +86,11 @@ export class ContainerExample extends withWorkspace(class extends DurableObject<
     },
   };
 }) {}
+
+interface ToolRequest {
+  callId?: string;
+  source?: string;
+}
 
 interface RespondRequest {
   id?: string;
@@ -91,6 +139,9 @@ export default {
     const respondMatch = url.pathname.match(/^\/c\/([^/]+)\/respond\/?$/);
     if (respondMatch) return handleRespond(request, env, respondMatch[1]);
 
+    const toolMatch = url.pathname.match(/^\/c\/([^/]+)\/tool\/?$/);
+    if (toolMatch) return handleTool(request, env, toolMatch[1]);
+
     if (url.pathname === "/" || url.pathname === "") {
       return new Response(
         [
@@ -101,6 +152,7 @@ export default {
           "  POST /c/<name>/exec                      run an ECMAScript module (JSON result)",
           "  GET  /c/<name>/pending                   list calls waiting for an answer",
           "  POST /c/<name>/respond                   answer one: { id, callId, answer }",
+          "  POST /c/<name>/tool                      run source as the exec tool: { callId, source }",
           "",
         ].join("\n"),
         { headers: { "content-type": "text/plain" } },
@@ -181,6 +233,87 @@ async function handleExec(request: Request, env: Env, name: string): Promise<Res
   } catch (error) {
     return errorJSON(error, 500);
   }
+}
+
+// The exec tool, as a host that keeps an agent's tool call open while
+// its code waits for an answer would run it. A run that waits comes back
+// with a `status` of "waiting", and the same call made again, with the
+// same `callId` and source, takes the run back and follows it, until it
+// ends. The call ID stands for that source: a call that reuses it for
+// other source is refused, and one made again after its run is gone
+// says so rather than running the code a second time.
+async function handleTool(request: Request, env: Env, name: string): Promise<Response> {
+  if (request.method !== "POST") {
+    return new Response("method not allowed", { status: 405, headers: { allow: "POST" } });
+  }
+  let body: ToolRequest;
+  try {
+    body = (await request.json()) as ToolRequest;
+  } catch {
+    return errorJSON(new Error("invalid JSON body"), 400);
+  }
+  const { callId, source } = body;
+  if (typeof callId !== "string" || typeof source !== "string") {
+    return errorJSON(new Error("must provide callId and source"), 400);
+  }
+  const stub = env.ContainerExample.get(env.ContainerExample.idFromName(name));
+  const digest = await sourceDigest(source);
+  const started = await stub.toolCallSource(callId);
+  if (started !== null && started !== digest) {
+    return errorJSON(new Error(`call ${callId} already ran other source`), 409);
+  }
+  const { runtime } = await getWorkspace(stub as unknown as Parameters<typeof getWorkspace>[0]);
+  const exec = defineExec({
+    workspace: {
+      runtime: {
+        // The tool call's run is named for it, so the call made again reads
+        // the run it started rather than starting another.
+        exec: async (command, options) => {
+          if (started === null) {
+            try {
+              const handle = await runtime.exec(command, { ...options, id: callId });
+              await stub.recordToolCall(callId, digest);
+              return handle;
+            } catch (error) {
+              // A call older than the IDs remembered whose run is still
+              // kept: read that run rather than fail.
+              const code = (error as { code?: string }).code;
+              if (code !== "EEXEC_EXISTS" && code !== "EEXEC_BUSY") throw error;
+            }
+          }
+          try {
+            // The tool's `output`, so the full output is saved to a file
+            // as when it reads the run live.
+            return await runtime.getExec(callId, {
+              encoding: "utf8",
+              backend: options.backend,
+              output: options.output,
+            });
+          } catch (error) {
+            if ((error as { code?: string }).code !== "ENOENT") throw error;
+            throw new Error(`call ${callId} already ran, and its run is no longer kept`);
+          }
+        },
+        pending: () => runtime.pending(),
+        detachExec: (id, options) => runtime.detachExec(id, options),
+        attachExec: (id, options) => runtime.attachExec(id, options),
+        // A result too long to show is saved to a file the reply names.
+        saveResult: (name, content) => runtime.saveResult(name, content),
+        backends: () => runtime.backends(),
+      },
+    },
+    detach: { reattach: "same-call" },
+  });
+  let reply: ExecToolOutput | undefined;
+  for await (const snapshot of exec.execute({ command: source }, { toolCallId: callId })) {
+    reply = snapshot;
+  }
+  return Response.json(reply ?? null);
+}
+
+async function sourceDigest(source: string): Promise<string> {
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(source));
+  return [...new Uint8Array(bytes)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 async function handlePending(env: Env, name: string): Promise<Response> {

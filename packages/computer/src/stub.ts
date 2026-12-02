@@ -70,6 +70,7 @@ import type { GitCliInput, GitCliResult } from "./git/index";
 import { withSpan } from "./observe";
 import type { WorkspaceBackendInfo, WorkspaceRuntimeSaveResult } from "./runtime/runtime";
 import type {
+  WorkspaceRuntimeDetachOptions,
   WorkspaceRuntimeEvent,
   WorkspaceRuntimeExecHandle,
   WorkspaceRuntimeExecOptions,
@@ -478,8 +479,12 @@ export class WorkspaceRuntimeStub extends RpcTarget {
     return this.#ws.runtime.disposeExec(id, options);
   }
 
-  detachExec(id: string, options: { backend?: string } = {}): Promise<boolean> {
+  detachExec(id: string, options: WorkspaceRuntimeDetachOptions = {}): Promise<boolean> {
     return this.#ws.runtime.detachExec(id, options);
+  }
+
+  attachExec(id: string, options: { backend?: string } = {}): Promise<boolean> {
+    return this.#ws.runtime.attachExec(id, options);
   }
 
   // Plain data both ways, so nothing here needs disposing.

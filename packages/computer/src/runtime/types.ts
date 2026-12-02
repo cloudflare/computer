@@ -398,6 +398,26 @@ export interface WorkspaceRuntimePausedExec {
 }
 
 /**
+ * Options for `runtime.detachExec()`. Experimental: they may change in
+ * any release.
+ */
+export interface WorkspaceRuntimeDetachOptions {
+  /** The backend the exec runs on. Defaults to the default backend. */
+  readonly backend?: string;
+  /**
+   * Keep the exec, with all its output and its result, after it exits,
+   * until `attachExec()` takes it back, so whoever comes back to it reads
+   * its result as if it had read it live. Its exit still goes to
+   * `onDetachedExit`, which tells the caller to come back. A kept exec
+   * doesn't count against the backend's retention. It's dropped once
+   * it has been taken back and retention drops it, once `killExec()` or
+   * `disposeExec()` is called on it, or once more kept execs than the
+   * backend retains have exited after it.
+   */
+  readonly keepUntilAttached?: boolean;
+}
+
+/**
  * A run that starts again once its calls waiting in `ctx.interrupt()`
  * are answered, as a backend's `onResumed` hears it. Experimental: it
  * may change in any release.
@@ -465,7 +485,11 @@ export interface WorkspaceModuleBackendHandle {
   recover?(): Promise<void>;
   // Note that nothing waits on the exec any more, so its exit goes to
   // the backend's `onDetachedExit`. False if it has already exited.
-  detachExec?(input: { id: string }): Promise<boolean>;
+  // `keepUntilAttached` keeps it once it exits, until it's taken back.
+  detachExec?(input: { id: string; keepUntilAttached?: boolean }): Promise<boolean>;
+  // Take a detached exec back, so its exit goes to whoever reads it. False
+  // if it exited detached, so its exit goes to `onDetachedExit`.
+  attachExec?(input: { id: string }): Promise<boolean>;
   // Calls waiting for an answer, and answering one.
   pending?(): Promise<Omit<WorkspaceRuntimePendingCall, "backend">[]>;
   respond?(input: { id: string; callId: string; answer: WorkspaceRuntimeValue }): Promise<void>;

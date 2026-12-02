@@ -3030,6 +3030,93 @@ describe("interrupts", () => {
     ]);
   });
 
+  it("lets the exec tool detach from a run only once it has paused", async () => {
+    const response = await SELF.fetch("https://example.test/exec-detached", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        source: `
+          import { approve, slowTick } from "codemode:test-host";
+          export default async () => Promise.all([slowTick(500, "slow-detach"), approve("x")]);
+        `,
+        metadata: {},
+      }),
+    });
+    const reply = (await response.json()) as { executionId: string; status: string };
+    expect(reply).toMatchObject({ status: "waiting" });
+    // The call in flight when the run started waiting had finished.
+    expect(await calls()).toMatchObject({ "slow-detach": 1 });
+    const call = await waitingCall(reply.executionId);
+    expect(call.paused).toBe(true);
+    await respond(reply.executionId, call.callId, { ok: true });
+    expect(await exited(reply.executionId)).toMatchObject([{ status: "completed" }]);
+  });
+
+  async function execReattaching(source: string, id: string, sameCall = false) {
+    const response = await SELF.fetch("https://example.test/exec-reattaching", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ source, id, sameCall }),
+    });
+    expect(response.status, await response.clone().text()).toBe(200);
+    return (await response.json()) as Record<string, unknown>;
+  }
+
+  // Goes on for a while after its answer, so the tool can come back before it ends.
+  const approvalThenWork = `
+    import { approve, wait } from "codemode:test-host";
+    export default async function () {
+      const answer = await approve("deploy");
+      await wait(500, "after-answer");
+      return answer;
+    }
+  `;
+
+  it("lets the exec tool come back to a paused run again and again", async () => {
+    // More times than a run has readers: each one lets go as it detaches.
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      expect(await execReattaching(approvalThenWork, "reattach")).toMatchObject({
+        executionId: "reattach",
+        status: "waiting",
+      });
+    }
+    const call = await waitingCall("reattach");
+    await respond("reattach", call.callId, { ok: true });
+    expect(await execReattaching(approvalThenWork, "reattach")).toMatchObject({
+      exitCode: 0,
+      result: { ok: true },
+    });
+    // The tool took the run back, so onDetachedExit doesn't hear it too.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(await exits("reattach")).toEqual([]);
+  });
+
+  it("hands onDetachedExit a run that ended while the exec tool was away, and not the tool", async () => {
+    expect(await execReattaching(approval, "reattach-late")).toMatchObject({ status: "waiting" });
+    const call = await waitingCall("reattach-late");
+    await respond("reattach-late", call.callId, { ok: true });
+    expect(await exited("reattach-late")).toMatchObject([{ status: "completed" }]);
+    expect(await execReattaching(approval, "reattach-late")).toMatchObject({
+      executionId: "reattach-late",
+      status: "ended",
+    });
+    expect(await exits("reattach-late")).toHaveLength(1);
+  });
+
+  it("gives a same-call exec tool the result of a run that ended while it was away", async () => {
+    expect(await execReattaching(approval, "same-call-late", true)).toMatchObject({
+      status: "waiting",
+    });
+    const call = await waitingCall("same-call-late");
+    await respond("same-call-late", call.callId, { ok: true });
+    // onDetachedExit still hears it, so the host knows to make the call again.
+    expect(await exited("same-call-late")).toMatchObject([{ status: "completed" }]);
+    const reply = await execReattaching(approval, "same-call-late", true);
+    expect(reply).toMatchObject({ exitCode: 0, result: { ok: true } });
+    expect(reply).not.toHaveProperty("status");
+    expect(await exits("same-call-late")).toHaveLength(1);
+  });
+
   it("hands onDetachedExit an exit after a restart when the hook missed it", async () => {
     await SELF.fetch("https://example.test/refuse-exit?id=exit-restart", { method: "POST" });
     await start("exit-restart", approval);

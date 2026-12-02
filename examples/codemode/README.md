@@ -101,6 +101,8 @@ POST /c/<name>/exec                    { source, input?, cwd?, env?, stdin? }
                                        → JSON { status, exitCode, stdout, stderr, value }
 GET  /c/<name>/pending                 JSON list of calls waiting for an answer
 POST /c/<name>/respond                 { id, callId, answer } answers one
+POST /c/<name>/tool                    { callId, source } runs source as the exec tool
+                                       → the tool's last reply
 ```
 
 ## Run it locally
@@ -165,6 +167,20 @@ curl -X POST http://127.0.0.1:8787/c/demo/respond \
 ```
 
 The run starts again from the top. This time `ask()` returns `"yes"`, and the first request returns `"value": "answered: yes"`. The backend's `onResumed` hook logs the resume in the `wrangler dev` output. See [Waiting for an answer](../../docs/17_isolate_javascript.md#waiting-for-an-answer).
+
+## Making the same tool call again
+
+An agent's host cannot always keep a request open while a person decides. `/c/<name>/tool` runs source through the `exec` tool with `detach: { reattach: "same-call" }`. That models a host that keeps the agent's tool call open and repeats it later. A run that waits returns right away:
+
+```sh
+curl -X POST http://127.0.0.1:8787/c/demo/tool \
+  -H 'content-type: application/json' \
+  -d '{"callId":"call-1","source":"import { ask } from \"codemode:approval\";\nexport default async () => {\n  const answer = await ask(\"ship it?\");\n  await new Promise((resolve) => setTimeout(resolve, 5000));\n  return `answered: ${answer}`;\n};"}'
+```
+
+The reply includes `"status": "waiting"`, the pending call in `waiting`, and a `note` telling the host to repeat the call. Answer the call through `/c/demo/respond` as above, using `call-1` as the `id`. Then repeat the same call within five seconds while the run is still going. The tool finds the run by its `callId`, reattaches with `attachExec()`, and replies with its `result`. If the run ends while no call is watching it, the backend keeps it for that call. `onDetachedExit` logs that the run ended, and repeating the call still returns its `result`.
+
+Each call ID stays bound to the source it first ran. Sending the same ID with different source returns 409. Repeating a call after the backend stops keeping its run returns an `error` instead of running the code again. The backend keeps the last 100 runs for up to an hour, and apart from them the last 100 runs kept for a call. The example remembers the last 1,000 call IDs; a call older than that whose run is still kept still gets its result. If a result is too long to show, the tool saves it to a file and names that file in the reply's `path`. See [Detaching](../../docs/09_tool_interface.md#detaching).
 
 ## Layout
 
