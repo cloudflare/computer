@@ -425,6 +425,17 @@ export function createExecModule(options: ExecModuleOptions): CodemodeModule {
         error.name = "AbortError";
         throw error;
       }
+      // Until it has started, the command is this call's: when the call is aborted, because the
+      // run was cancelled or the call passed its deadline, the start is given up, as an abort of
+      // code's own signal gives it up. Once it has started, its Process is what stops it.
+      const starting = new AbortController();
+      const giveUp = () => starting.abort(context.signal.reason);
+      if (context.signal.aborted) giveUp();
+      else context.signal.addEventListener("abort", giveUp, { once: true });
+      const signal =
+        execOptions.signal === undefined
+          ? starting.signal
+          : AbortSignal.any([execOptions.signal, starting.signal]);
       const fs = options.fs();
       const id = `x${context.callId.replace(/[^A-Za-z0-9]/g, "").slice(-40)}${Math.random().toString(36).slice(2, 8)}`;
       const run = async () =>
@@ -440,26 +451,35 @@ export function createExecModule(options: ExecModuleOptions): CodemodeModule {
           },
           args,
           // A string's stream is made for each attempt, so unlike a caller's stream it can retry.
-          stdinText === undefined ? execOptions : { ...execOptions, stdin: textStream(stdinText) },
+          stdinText === undefined
+            ? { ...execOptions, signal }
+            : { ...execOptions, signal, stdin: textStream(stdinText) },
         );
+      const start = async (): Promise<RemoteProcess> => {
+        try {
+          return await run();
+        } catch (error) {
+          // A container replaced since the last install (a fresh image, a lost snapshot) no longer
+          // has the binary: forget that it was installed and try once more. Errors about the call
+          // itself (a bad option, a command that can't start, an abort) aren't retried. A stream
+          // passed as stdin can only be read once, so neither is a call that took one.
+          if (
+            error instanceof TypeError ||
+            (error instanceof Error && error.name === "AbortError") ||
+            (error instanceof RemoteExecError && error.code !== "session") ||
+            execOptions.stdin instanceof ReadableStream
+          ) {
+            throw error;
+          }
+          installed = undefined;
+          return await run();
+        }
+      };
       let proc: RemoteProcess;
       try {
-        proc = await run();
-      } catch (error) {
-        // A container replaced since the last install (a fresh image, a lost snapshot) no longer
-        // has the binary: forget that it was installed and try once more. Errors about the call
-        // itself (a bad option, a command that can't start, an abort) aren't retried. A stream
-        // passed as stdin can only be read once, so neither is a call that took one.
-        if (
-          error instanceof TypeError ||
-          (error instanceof Error && error.name === "AbortError") ||
-          (error instanceof RemoteExecError && error.code !== "session") ||
-          execOptions.stdin instanceof ReadableStream
-        ) {
-          throw error;
-        }
-        installed = undefined;
-        proc = await run();
+        proc = await start();
+      } finally {
+        context.signal.removeEventListener("abort", giveUp);
       }
       const entry: Running = {
         proc,
