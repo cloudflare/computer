@@ -502,13 +502,13 @@ describe("codemode object members", () => {
     );
   });
 
-  it("tells a stream and a promise opened after a restart how much code already read", async () => {
+  it("tells a stream and a promise opened after a restart how much code read and cancelled", async () => {
     const memory = memoryJournal();
     const seen: unknown[] = [];
     const module = createCodemodeModule();
     const Job = module.define("Job", () => ({
       stdout: readable((_ctx, info) => {
-        seen.push(["stdout", info.delivered]);
+        seen.push(["stdout", info.delivered, info.cancelled]);
         return new ReadableStream<Uint8Array>({
           start: (c) => {
             c.enqueue(encoder.encode("rest"));
@@ -517,7 +517,7 @@ describe("codemode object members", () => {
         });
       }),
       exitCode: promised((_ctx, info) => {
-        seen.push(["exitCode", info.delivered]);
+        seen.push(["exitCode", info.delivered, info.cancelled]);
         return 0;
       }),
     }));
@@ -537,13 +537,16 @@ describe("codemode object members", () => {
     const response = await bridge.call("host/codemode:job.start", []);
     const ref = "objects" in response ? response.objects?.[0]?.ref : undefined;
     // The isolate sends what it has read from each stream, here 87 bytes of stdout and none of
-    // stderr before a restart, and a lying count isn't passed on.
-    const counts = { stdout: 87, stderr: 0, bogus: -1, half: 1.5 };
-    await bridge.call(`host/${ref}.@read:stdout`, [counts]);
-    await bridge.call(`host/${ref}.@await:exitCode`, [counts]);
+    // stderr before a restart, and that it cancelled stderr; a lying count or name isn't passed on.
+    const info = {
+      delivered: { stdout: 87, stderr: 0, bogus: -1, half: 1.5 },
+      cancelled: ["stderr", 7, "stderr"],
+    };
+    await bridge.call(`host/${ref}.@read:stdout`, [info]);
+    await bridge.call(`host/${ref}.@await:exitCode`, [info]);
     expect(seen).toEqual([
-      ["stdout", { stdout: 87, stderr: 0 }],
-      ["exitCode", { stdout: 87, stderr: 0 }],
+      ["stdout", { stdout: 87, stderr: 0 }, ["stderr"]],
+      ["exitCode", { stdout: 87, stderr: 0 }, ["stderr"]],
     ]);
   });
 

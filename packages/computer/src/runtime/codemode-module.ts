@@ -84,6 +84,8 @@ const MEMBER = Symbol.for("@cloudflare/computer/codemode-member");
  */
 export interface CodemodeMemberInfo {
   readonly delivered: Readonly<Record<string, number>>;
+  /** The `readable()` members code has cancelled: it reads no more of them. */
+  readonly cancelled: readonly string[];
 }
 
 /**
@@ -239,6 +241,9 @@ export interface CodemodeModuleBuilder {
    * object of methods from its state, and may add fields, promises and
    * streams with `field()`, `promised()`, `readable()` and `writable()`.
    * The state must be JSON, and must be enough to make the object again.
+   * It may also hold an `AbortSignal` the module was given as an argument:
+   * an object made again after a restart gets that signal back, which the
+   * replayed run's code aborts.
    */
   define<State, Methods extends CodemodeObjectMethods>(
     kind: string,

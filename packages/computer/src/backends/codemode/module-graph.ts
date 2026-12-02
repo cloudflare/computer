@@ -724,8 +724,10 @@ function capabilitiesModule(maxCapabilityBytes: number) {
       // Bytes code has received from each readable member, sent with every call that may open
       // one, so a host rebuilding this object after a restart knows where each stream resumes.
       // Replaying gives code the same bytes again, so the counts, and the calls, are the same.
+      // Streams code cancelled go with them, so such a host knows nobody reads those any more.
       const received = Object.create(null);
-      const delivered = () => ({ ...received });
+      const cancelled = [];
+      const delivered = () => ({ delivered: { ...received }, cancelled: [...cancelled] });
       const member = (key, kind) => {
         if (made.has(key)) return made.get(key);
         let value;
@@ -743,10 +745,11 @@ function capabilitiesModule(maxCapabilityBytes: number) {
                 controller.enqueue(answer.chunk);
               }
             },
-            cancel: (reason) =>
-              released !== undefined
-                ? undefined
-                : call(namespace, "@cancel:" + key, [reason === undefined ? null : String(reason), delivered()]).then(() => undefined, () => undefined),
+            cancel: (reason) => {
+              if (released !== undefined) return undefined;
+              if (!cancelled.includes(key)) cancelled.push(key);
+              return call(namespace, "@cancel:" + key, [reason === undefined ? null : String(reason), delivered()]).then(() => undefined, () => undefined);
+            },
           }, { highWaterMark: 0 }); // Read from the host only as code reads.
         } else if (kind === "writable") {
           const again = (answer) => answer?.again === true;

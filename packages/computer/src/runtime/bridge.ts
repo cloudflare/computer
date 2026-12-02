@@ -127,13 +127,26 @@ type MemberState =
 // can have.
 function memberInfo(value: unknown): CodemodeMemberInfo {
   const delivered: Record<string, number> = Object.create(null) as Record<string, number>;
-  if (value !== null && typeof value === "object" && !Array.isArray(value)) {
-    for (const [name, bytes] of Object.entries(value as Record<string, unknown>)) {
+  const cancelled: string[] = [];
+  const info =
+    value !== null && typeof value === "object" && !Array.isArray(value)
+      ? (value as { delivered?: unknown; cancelled?: unknown })
+      : {};
+  const counts = info.delivered;
+  if (counts !== null && typeof counts === "object" && !Array.isArray(counts)) {
+    for (const [name, bytes] of Object.entries(counts as Record<string, unknown>)) {
       if (typeof bytes === "number" && Number.isSafeInteger(bytes) && bytes >= 0)
         delivered[name] = bytes;
     }
   }
-  return Object.freeze({ delivered: Object.freeze(delivered) });
+  if (Array.isArray(info.cancelled)) {
+    for (const name of info.cancelled as unknown[])
+      if (typeof name === "string" && !cancelled.includes(name)) cancelled.push(name);
+  }
+  return Object.freeze({
+    delivered: Object.freeze(delivered),
+    cancelled: Object.freeze(cancelled),
+  });
 }
 
 // What a member's promise or stream failed with, as an error to throw.
@@ -229,6 +242,8 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
   readonly #argumentStreams = new Map<string, ArgumentStream>();
   // Signal arguments, by id. Made by whichever comes first: the call that takes it, or its abort.
   readonly #argumentSignals = new Map<string, AbortController>();
+  // Each argument signal's id, so an object's state can keep one across a restart.
+  readonly #signalIds = new WeakMap<AbortSignal, string>();
   readonly #maxStreamBytes: number;
   #streamBytes = 0;
   readonly #hostModules: ReadonlyMap<string, WorkspaceModuleFunctions>;
@@ -447,6 +462,15 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
     // Codemode calls carry richer values and errors.
     const codemodeCall = this.#codemodeModuleOf(name) !== undefined;
     if (step?.kind === "replay") {
+      // An abort only aborts this bridge's own signal, and an object rebuilt from its state may
+      // hold that signal, so it's done again.
+      if (name === "signal.abort") {
+        try {
+          this.#abortSignal(args);
+        } catch {
+          // Its answer is the journal's either way.
+        }
+      }
       // The first attempt counted this response, and the replay repeats
       // that attempt, so it counts again. The budget error wasn't counted.
       if (!isFetch && step.response.uncounted !== true) {
@@ -1161,6 +1185,7 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
     if (controller === undefined) {
       controller = new AbortController();
       this.#argumentSignals.set(id, controller);
+      this.#signalIds.set(controller.signal, id);
     }
     return controller;
   }
@@ -1273,9 +1298,40 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
         `Codemode object ${JSON.stringify(ref)} is a ${JSON.stringify(known.kind)}, which its module no longer defines.`,
       );
     }
-    const object = build(known.state);
+    const object = build(this.#signalsIn(known.state));
     this.#adopt(ref, object);
     return object;
+  }
+
+  // An object's state as it's kept: each signal argument it holds as a marker of its id.
+  #signalsOut(state: unknown): unknown {
+    if (state instanceof AbortSignal) {
+      const id = this.#signalIds.get(state);
+      return id === undefined ? state : { [CODEMODE_SIGNAL_MARKER]: id };
+    }
+    if (Array.isArray(state)) return state.map((item) => this.#signalsOut(item));
+    if (state === null || typeof state !== "object") return state;
+    const prototype = Object.getPrototypeOf(state) as unknown;
+    if (prototype !== Object.prototype && prototype !== null) return state;
+    return Object.fromEntries(
+      Object.entries(state).map(([key, value]) => [key, this.#signalsOut(value)]),
+    );
+  }
+
+  // An object's kept state, with each signal marker the signal of that id: the same one the
+  // object first got, or after a restart the one the replayed run's aborts now reach.
+  #signalsIn(state: unknown): unknown {
+    if (Array.isArray(state)) return state.map((item) => this.#signalsIn(item));
+    if (state === null || typeof state !== "object") return state;
+    const prototype = Object.getPrototypeOf(state) as unknown;
+    if (prototype !== Object.prototype && prototype !== null) return state;
+    const keys = Object.keys(state);
+    const id = (state as Record<string, unknown>)[CODEMODE_SIGNAL_MARKER];
+    if (keys.length === 1 && keys[0] === CODEMODE_SIGNAL_MARKER && typeof id === "string")
+      return this.#argumentSignal(id).signal;
+    return Object.fromEntries(
+      Object.entries(state).map(([key, value]) => [key, this.#signalsIn(value)]),
+    );
   }
 
   #adopt(ref: string, object: object) {
@@ -1338,7 +1394,7 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
           throw new Error(`${specifier} returned an object from another module.`);
         }
         const ref = `${specifier}#${refBase}:${objects.length}`;
-        const state = snapshotState(info.kind, info.state ?? null);
+        const state = snapshotState(info.kind, this.#signalsOut(info.state ?? null));
         const descriptor: {
           ref: string;
           kind: string;
