@@ -40,6 +40,37 @@ function fakeProcess(
   };
 }
 
+/** The commands `remote-exec jobs` lists in every fake container: kept across a restart. */
+let keptJobs: string[] = [];
+beforeEach(() => {
+  keptJobs = [];
+});
+
+/** `remote-exec jobs`, answered from `keptJobs`; undefined for any other command. */
+function jobs(cmd: string[]): FakeProcess | undefined {
+  if (cmd[1] !== "jobs") return undefined;
+  // A stream made here rather than a Blob's, so reading it needs no I/O and fake timers suffice.
+  const text = new TextEncoder().encode(keptJobs.map((id) => `${id}\n`).join(""));
+  const stdout = new ReadableStream<Uint8Array>({
+    start(controller) {
+      if (text.byteLength > 0) controller.enqueue(text);
+      controller.close();
+    },
+  });
+  return fakeProcess({ stdout });
+}
+
+/** A Durable Object's storage, enough for the kept route. */
+function fakeStorage() {
+  const map = new Map<string, unknown>();
+  return {
+    map,
+    get: async (key: string) => map.get(key),
+    put: async (key: string, value: unknown) => void map.set(key, value),
+    delete: async (key: string) => map.delete(key),
+  };
+}
+
 describe("ProcessHandle", () => {
   it("passes the process through, with missing streams as null (undefined breaks RPC)", async () => {
     const p = fakeProcess({ exitCode: Promise.resolve(3) });
@@ -78,6 +109,8 @@ function fakeContainer(running: boolean) {
       log.push(`timeout ${ms}`);
     },
     exec: async (cmd: string[], options?: unknown) => {
+      const listed = jobs(cmd);
+      if (listed) return listed;
       log.push(`exec ${cmd.join(" ")} ${JSON.stringify(options)}`);
       return fakeProcess();
     },
@@ -99,6 +132,8 @@ function interceptingContainer(
       log.push(`intercept https ${addr} ${(binding as unknown as { name: string }).name}`);
     },
     exec: async (cmd: string[], options?: unknown) => {
+      const listed = jobs(cmd);
+      if (listed) return listed;
       const script = cmd[2] === TRUST_CA_SCRIPT;
       if (!script) execOptions.push(options);
       log.push(script ? `trust ${JSON.stringify(options)}` : `exec ${cmd.join(" ")}`);
@@ -379,6 +414,8 @@ function snapshottingContainer() {
     monitor: () => new Promise<void>(() => undefined),
     exec: async (cmd: string[]) => {
       if (inProgress) throw new Error("cannot exec: a snapshot is in progress");
+      const listed = jobs(cmd);
+      if (listed) return listed;
       const name = cmd.join(" ");
       log.push(`exec ${name}`);
       return fakeProcess({ exitCode: new Promise<number>((r) => exits.set(name, r)) });
@@ -462,6 +499,23 @@ describe("ContainerExec snapshots", () => {
     expect(c.log).toEqual(["exec a", "snapshot", "snapshot done"]);
   });
 
+  it("waits for commands kept across a restart before snapshotting", async () => {
+    const c = snapshottingContainer();
+    const target = snapshotted(c);
+    await target.exec(["a"]);
+    c.exit("a");
+    keptJobs = ["x1"];
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(c.log).toEqual(["exec a"]);
+    // Tried again after another debounce, and taken once the kept command is gone.
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(c.log).toEqual(["exec a"]);
+    keptJobs = [];
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(c.log).toEqual(["exec a", "snapshot"]);
+    c.finishSnapshot();
+  });
+
   it("defaults to a 10 second debounce", async () => {
     const c = snapshottingContainer();
     const target = snapshotted(c, "default");
@@ -499,7 +553,7 @@ describe("ContainerExec snapshots", () => {
     let enter!: () => void;
     const exec = c.container.exec;
     c.container.exec = async (cmd) => {
-      await new Promise<void>((r) => (enter = r));
+      if (cmd[0] === "slow") await new Promise<void>((r) => (enter = r));
       return exec(cmd);
     };
     const slow = target.exec(["slow"]);
@@ -619,7 +673,11 @@ describe("ContainerExec snapshots", () => {
 
   it("ExecSandbox snapshots through a subclass's snapshot() after its debounce, and not without one", async () => {
     const c = snapshottingContainer();
-    const ctx = { container: c.container, blockConcurrencyWhile: async (f: () => unknown) => f() };
+    const ctx = {
+      container: c.container,
+      storage: fakeStorage(),
+      blockConcurrencyWhile: async (f: () => unknown) => f(),
+    };
     class Snapshotting extends ExecSandbox {
       protected startOptions() {
         return undefined;
@@ -689,7 +747,7 @@ describe("ContainerExec egress isolation", () => {
     const exec = container.exec;
     container.exec = async (cmd: string[], options?: unknown) => {
       const p = await exec(cmd, options);
-      if (cmd[2] === TRUST_CA_SCRIPT) return p;
+      if (cmd[2] === TRUST_CA_SCRIPT || cmd[1] === "jobs") return p;
       return { ...p, exitCode: new Promise<number>((r) => exits.set(cmd.join(" "), () => r(0))) };
     };
     const exit = async (name: string) => {
@@ -735,6 +793,44 @@ describe("ContainerExec egress isolation", () => {
     await exit("a");
     await target.exec(["b"], undefined, { name: "bob" });
     expect(intercepts(log).at(-1)).toBe("intercept http outbound for bob");
+  });
+
+  it("after a restart, keeps a different egress off while commands kept from before run", async () => {
+    const { container, log, exit } = routed();
+    const storage = fakeStorage();
+    const store = {
+      load: async () => storage.map.get("route") as string | undefined,
+      save: async (route: string | undefined) => void storage.map.set("route", route),
+    };
+    const make = () =>
+      new ContainerExec<Egress>({
+        container: () => container as never,
+        startOptions: () => ({}),
+        outbound: (egress) =>
+          egress === undefined ? undefined : ({ name: `outbound for ${egress.name}` } as never),
+        routeStore: store,
+      });
+    await make().exec(["a"], undefined, { name: "alice" });
+    // The Durable Object restarts with the container, and a command of alice's, still running.
+    keptJobs = ["x1"];
+    const after = make();
+    await expect(after.exec(["b"], undefined, { name: "bob" })).rejects.toThrow(
+      /routed for a different egress, and 1 command\(s\) kept across a restart are still running/,
+    );
+    expect(log).not.toContain("exec b");
+    // alice's own commands, such as the kept one reattaching, still get in.
+    await after.exec(["c"], undefined, { name: "alice" });
+    expect(log).toContain("exec c");
+    await exit("c");
+    // And so does bob, once nothing is kept.
+    await expect(after.exec(["d"], undefined, { name: "bob" })).rejects.toThrow(/kept across/);
+    keptJobs = [];
+    await after.exec(["d"], undefined, { name: "bob" });
+    expect(intercepts(log).at(-1)).toBe("intercept http outbound for bob");
+    expect(JSON.parse(storage.map.get("route") as string)).toEqual({
+      kind: "egress",
+      key: plainEgressKey({ name: "bob" }),
+    });
   });
 
   it("doesn't let two first commands route one container two ways", async () => {
@@ -819,6 +915,7 @@ describe("executor", () => {
       blocked,
       ctx: {
         container,
+        storage: fakeStorage(),
         blockConcurrencyWhile: (f: () => Promise<unknown>) => {
           const p = f();
           blocked.push(p);
@@ -877,7 +974,11 @@ describe("ExecSandbox hooks defined as fields", () => {
     vi.useFakeTimers();
     try {
       const { container, log } = interceptingContainer();
-      const ctx = { container, blockConcurrencyWhile: async (f: () => unknown) => f() };
+      const ctx = {
+        container,
+        storage: fakeStorage(),
+        blockConcurrencyWhile: async (f: () => unknown) => f(),
+      };
       class Fielded extends ExecSandbox<Record<string, never>, Egress> {
         protected startOptions() {
           return { enableInternet: true };
