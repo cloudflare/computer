@@ -196,14 +196,8 @@ const NOT_PLAIN = Symbol("not plain");
 /** What the running container's network is routed for. */
 type Route = { kind: "none" } | { kind: "egress"; key: string | undefined };
 
-/**
- * Whether `b` is known to be another egress than the route `a`: both keyed, and not the same.
- * Unkeyed egresses can't be told apart, so they're treated as before kept commands existed.
- */
-function differs(a: Route | undefined, b: Route): boolean {
-  if (a?.kind !== "egress" || a.key === undefined) return false;
-  return b.kind !== "egress" || (b.key !== undefined && b.key !== a.key);
-}
+/** A container routed nobody knows how: no route is the same as it. */
+const UNKNOWN_ROUTE: Route = { kind: "egress", key: undefined };
 
 /** Whether a command wanting `b` can use a container routed as `a`. An unknown key matches nothing. */
 function sameRoute(a: Route, b: Route): boolean {
@@ -424,9 +418,10 @@ export class ContainerExec<Egress = undefined> implements ExecTarget {
         throw new Error(
           `this container's network is routed for a different egress, and ${this.#users} command(s) using it are still running: wait for them to exit, or give each egress its own container`,
         );
-      } else if (differs(this.#route ?? this.#restored, wanted)) {
+      } else if (!sameRoute(this.#route ?? this.#restored ?? UNKNOWN_ROUTE, wanted)) {
         // Nothing of ours runs, but commands kept across a restart of either Durable Object may:
-        // they'd send requests through the new egress. Re-route only once they're gone.
+        // they'd send requests through the new egress. Unless the container is known to be routed
+        // for this same egress, re-route only once they're gone.
         setUp = this.#keptJobs(container).then((kept) => {
           if (kept > 0)
             throw new Error(

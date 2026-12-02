@@ -795,6 +795,28 @@ describe("ContainerExec egress isolation", () => {
     expect(intercepts(log).at(-1)).toBe("intercept http outbound for bob");
   });
 
+  it("after a restart with no route saved, keeps any egress off while kept commands run", async () => {
+    const { container, log } = routed();
+    const make = () =>
+      new ContainerExec<Egress>({
+        container: () => container as never,
+        startOptions: () => ({}),
+        outbound: (egress) =>
+          egress === undefined ? undefined : ({ name: `outbound for ${egress.name}` } as never),
+      });
+    await make().exec(["a"], undefined, { name: "alice" });
+    // A new instance with no store doesn't know how the container is routed, so it can't tell
+    // that bob's egress is another: the kept command could be alice's.
+    keptJobs = ["x1"];
+    const after = make();
+    await expect(after.exec(["b"], undefined, { name: "bob" })).rejects.toThrow(/kept across/);
+    await expect(after.exec(["c"], undefined, { name: "alice" })).rejects.toThrow(/kept across/);
+    expect(log).not.toContain("exec b");
+    keptJobs = [];
+    await after.exec(["b"], undefined, { name: "bob" });
+    expect(intercepts(log).at(-1)).toBe("intercept http outbound for bob");
+  });
+
   it("after a restart, keeps a different egress off while commands kept from before run", async () => {
     const { container, log, exit } = routed();
     const storage = fakeStorage();
