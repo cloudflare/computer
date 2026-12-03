@@ -165,6 +165,37 @@ describe("WorkspaceRuntimeBridge exported objects", () => {
     expect(events).toEqual(["ping github"]);
   });
 
+  it("starts every run with an exported object's state as the backend described it", async () => {
+    const tools = createCodemodeModule();
+    const Counter = tools.define("Counter", (state: { count: number }) => ({
+      bump: async () => ++state.count,
+    }));
+    const definition = codemodeModuleDefinition(tools.module({ counter: Counter({ count: 0 }) }));
+    if (definition === undefined) throw new Error("not a codemode module");
+    // One backend's modules, shared by each run's bridge.
+    const codemodeModules = new Map([
+      [
+        "codemode:tools",
+        {
+          definition,
+          connection: new Map<string, unknown>(),
+          exports: codemodeExports("codemode:tools", definition),
+        },
+      ],
+    ]);
+    const run = (id: string) =>
+      new WorkspaceRuntimeBridge({ access: "read-write" } as WorkspaceRuntimeCapability, {
+        codemodeModules,
+        execution: { id, metadata: {} },
+      });
+    const bump = "host/codemode:tools#export-counter:0.bump";
+
+    const first = run("exec-1");
+    expect(result(await first.call(bump, []))).toBe(1);
+    expect(result(await first.call(bump, []))).toBe(2);
+    expect(result(await run("exec-2").call(bump, []))).toBe(1);
+  });
+
   it("keeps an exported object when code disposes it", async () => {
     const { bridge } = setup(toolsModule().module);
     await bridge.release("codemode:tools#export-github:0");

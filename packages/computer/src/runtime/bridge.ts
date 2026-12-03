@@ -129,6 +129,16 @@ export function exportedObjectStates(
   return states;
 }
 
+// A copy of an exported object's state for one run. State that can't be cloned, such as one
+// holding a function, is shared between runs.
+function copyState(state: unknown): unknown {
+  try {
+    return structuredClone(state);
+  } catch {
+    return state;
+  }
+}
+
 /** What the isolate sees of a descriptor: everything but the state. */
 export function isolateDescriptor({
   state: _state,
@@ -449,7 +459,8 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
         ),
       );
     for (const [ref, { kind, state }] of exported) {
-      this.#known.set(ref, { kind, state });
+      // A copy, so a method that changes its object's state changes it for this run alone.
+      this.#known.set(ref, { kind, state: copyState(state) });
       this.#exported.add(ref);
     }
     this.#scopedContext = integrations.scopedContext;
