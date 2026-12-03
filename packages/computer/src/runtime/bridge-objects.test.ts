@@ -975,6 +975,70 @@ describe("WorkspaceRuntimeBridge iterators that aren't safe to repeat", () => {
     expect(reads).toEqual([0]);
   });
 
+  it("refuses to run an unsafe next() again that was still running after its call answered again", async () => {
+    const reads: number[] = [];
+    const tools = createCodemodeModule();
+    const Queue = tools.define("Queue", () => ({
+      messages: iterable<{ n: number }, number>({
+        start: () => ({ n: 0 }),
+        next: unsafeToRepeat(async ({ n }: { n: number }) => {
+          reads.push(n);
+          await new Promise((resolve) => setTimeout(resolve, 300));
+          return { value: n, state: { n: n + 1 } };
+        }) as never,
+      }),
+    }));
+    const module = tools.module({ queue: Queue({}) });
+    const memory = memoryJournal();
+    const first = setup(module, { journal: memory.journal, maxCallDurationMs: 200 }).bridge;
+    const { iterator: id } = result(await first.call(`${QUEUE}.@iter:messages`, [])) as {
+      iterator: string;
+    };
+    // The step outlasts its call, which answers "not yet". The run is released before the
+    // isolate asks again, as when another call pauses it, so no later @next is journaled.
+    expect(result(await first.call(`${QUEUE}.@next:messages`, [id]))).toEqual({ again: true });
+    await first.cancelAndDrain();
+    memory.restart();
+    const second = setup(module, { journal: memory.journal, maxCallDurationMs: 200 }).bridge;
+    result(await second.call(`${QUEUE}.@iter:messages`, []));
+    expect(result(await second.call(`${QUEUE}.@next:messages`, [id]))).toEqual({ again: true });
+    expect(errorOf(await second.call(`${QUEUE}.@next:messages`, [id]))).toBe(
+      "The execution was interrupted while codemode:tools#export-queue:0.@next:messages was running, which isn't safe to repeat.",
+    );
+    expect(reads).toEqual([0]);
+  });
+
+  it("runs an unsafe next() again after one that answered again, then failed", async () => {
+    const reads: number[] = [];
+    const tools = createCodemodeModule();
+    const Queue = tools.define("Queue", () => ({
+      messages: iterable<{ n: number }, number>({
+        start: () => ({ n: 0 }),
+        next: unsafeToRepeat(async ({ n }: { n: number }) => {
+          reads.push(n);
+          await new Promise((resolve) => setTimeout(resolve, 300));
+          if (reads.length === 1) throw new Error("busy");
+          return { value: n, state: { n: n + 1 } };
+        }) as never,
+      }),
+    }));
+    const { bridge } = setup(tools.module({ queue: Queue({}) }), {
+      journal: memoryJournal().journal,
+      maxCallDurationMs: 200,
+    });
+    const { iterator: id } = result(await bridge.call(`${QUEUE}.@iter:messages`, [])) as {
+      iterator: string;
+    };
+    expect(result(await bridge.call(`${QUEUE}.@next:messages`, [id]))).toEqual({ again: true });
+    expect(errorOf(await bridge.call(`${QUEUE}.@next:messages`, [id]))).toBe("busy");
+    let answer = result(await bridge.call(`${QUEUE}.@next:messages`, [id]));
+    while ((answer as { again?: boolean }).again === true) {
+      answer = result(await bridge.call(`${QUEUE}.@next:messages`, [id]));
+    }
+    expect(answer).toEqual({ value: 0 });
+    expect(reads).toEqual([0, 0]);
+  });
+
   it("runs an unsafe next() as usual when it wasn't interrupted", async () => {
     const reads: number[] = [];
     const memory = memoryJournal();

@@ -229,6 +229,9 @@ interface IteratorEntry {
   done: boolean;
   // A next() still running when the last call had to answer, while the object is live.
   pending?: Promise<IteratorStep>;
+  // The last @next answered "not yet" while its read ran on. A resumed run has lost that read
+  // and would run it again, so a next() marked unsafeToRepeat() fails instead.
+  unfinished?: boolean;
   // The @next call waiting for the pending read now, which a read's ctx.interrupt() waits in.
   waiting?: WorkspaceModuleCallContext;
   // A read's interrupt made between two calls, sent once the next one starts waiting.
@@ -1191,8 +1194,8 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
   ): Promise<CodemodeResult> {
     const plain = (value: unknown) => new CodemodeResult(value, []);
     // A step that was running when the run was interrupted runs again, unless it's marked.
-    const refuseRerun = (step: unknown) => {
-      if (!rerun || !isUnsafeToRepeat(step)) return;
+    const refuseRerun = (step: unknown, repeating = rerun) => {
+      if (!repeating || !isUnsafeToRepeat(step)) return;
       const message = `The execution was interrupted while ${ref}.@${op}:${path} was running, which isn't safe to repeat.`;
       this.#journal?.diverged(message);
       throw new Error(message);
@@ -1233,7 +1236,7 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
     if (entry.pending === undefined) {
       // Read with the state the last answer gave, journaled or live.
       const { next: read } = iterator();
-      refuseRerun(read);
+      refuseRerun(read, rerun || entry.unfinished === true);
       const { state } = entry;
       // Set before the scoped contexts are added: spreading their getters would start them all.
       const ctx = this.#memberContext(specifier, runtime, {
@@ -1269,8 +1272,14 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
   // iterator's first state, a step's next state, or that it's done.
   #noteIterator(name: string, args: readonly unknown[], response: BridgeResponse) {
     const op = memberOp(name);
-    if (op === undefined || !ITERATOR_OPS.has(op.op) || !("result" in response)) return;
-    const result = response.result as { iterator?: unknown; done?: unknown };
+    if (op === undefined || !ITERATOR_OPS.has(op.op)) return;
+    if (!("result" in response)) {
+      // A read that failed has finished, so the next one is a new read.
+      const failed = typeof args[0] === "string" ? this.#iterators.get(args[0]) : undefined;
+      if (op.op === "next" && failed !== undefined) failed.unfinished = false;
+      return;
+    }
+    const result = response.result as { iterator?: unknown; done?: unknown; again?: unknown };
     if (op.op === "iter") {
       const ref = moduleSpecifier(name);
       if (ref === undefined || typeof result?.iterator !== "string") return;
@@ -1288,6 +1297,7 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
     const id = args[0];
     const entry = typeof id === "string" ? this.#iterators.get(id) : undefined;
     if (entry === undefined) return;
+    entry.unfinished = op.op === "next" && result?.again === true;
     if (op.op === "return" || result?.done === true) {
       entry.done = true;
       entry.pending = undefined;
