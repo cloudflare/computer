@@ -263,6 +263,7 @@ describe("what the host sends", () => {
     it(`an abort while the session answers ${during} ends it and never starts the command`, async () => {
       await write(ws, { "a.txt": "a" });
       const controller = new AbortController();
+      const after: unknown[] = [];
       const target = new FakeSessionTarget(async (s) => {
         for (;;) {
           const r = await s.next();
@@ -270,7 +271,7 @@ describe("what the host sends", () => {
           if (r.type === during) {
             // Waiting for the lock, mid-push, preparing: the caller gives up.
             controller.abort();
-            await s.next();
+            after.push(await s.next(), await s.next());
             return;
           }
           if (r.type === "begin")
@@ -293,6 +294,8 @@ describe("what the host sends", () => {
         remoteExec(config(target), ["touch", "ran"], { push: ["**"], signal: controller.signal }),
       ).rejects.toMatchObject({ name: "AbortError" });
       await target.sessionDone;
+      // A keeper takes stdin closing alone as a detach, so the host closes the session first.
+      expect(after).toMatchObject([{ type: "close" }, undefined]);
       expect(target.stdinClosed).toBe(true);
       expect(target.commands.some((c) => c[1] === "run")).toBe(false);
       expect(target.requests.some((r) => r.type === "awaitStart")).toBe(false);
@@ -384,6 +387,42 @@ describe("validating the call before anything starts", () => {
 });
 
 describe("a session that misbehaves", () => {
+  it("an abort while awaitStart is answered fails at once, and hears the session out", async () => {
+    // The command may have started: Close has to reach the keeper, through a relay that dies if
+    // what it writes back has nowhere to go, and the keeper's answers must not fail either.
+    const controller = new AbortController();
+    let rejected = false;
+    const after: unknown[] = [];
+    const target = new FakeSessionTarget(async (s) => {
+      for (;;) {
+        const r = await s.next();
+        if (r === undefined) return;
+        if (r.type === "begin")
+          await s.send({ type: "begun", protocol: 2, version: "f", arch: "x86_64", lockWaitMs: 0 });
+        else if (r.type === "prepare")
+          await s.send({ type: "prepared", token: new Uint8Array(16).fill(7) });
+        else if (r.type === "awaitStart") {
+          controller.abort();
+          for (let i = 0; i < 200 && !rejected; i++)
+            await new Promise((resolve) => setTimeout(resolve, 5));
+          after.push(rejected);
+          after.push(await s.send({ type: "started", pid: 1 }).then(() => "sent", String));
+          after.push(await s.next());
+          after.push(await s.send({ type: "closed" }).then(() => "sent", String));
+          after.push(await s.next());
+          return;
+        }
+      }
+    });
+    const exec = remoteExec(config(target), ["true"], { signal: controller.signal });
+    exec.catch(() => {
+      rejected = true;
+    });
+    await expect(exec).rejects.toMatchObject({ name: "AbortError" });
+    await target.sessionDone;
+    expect(after).toMatchObject([true, "sent", { type: "close" }, "sent", undefined]);
+  });
+
   it("an error reply rejects exec() with its code, and the session is closed", async () => {
     const target = new FakeSessionTarget(async (s) => {
       await s.next();
@@ -393,7 +432,9 @@ describe("a session that misbehaves", () => {
         message: "another call holds the lock",
         errno: 0,
       });
-      await s.next(); // the host closes stdin
+      // The host closes the session, then its stdin.
+      expect(await s.next()).toMatchObject({ type: "close" });
+      expect(await s.next()).toBeUndefined();
     });
     await expect(remoteExec(config(target), ["true"], { push: ["**"] })).rejects.toMatchObject({
       name: "RemoteExecError",

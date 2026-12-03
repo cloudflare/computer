@@ -257,11 +257,13 @@ export async function remoteExec(
   };
   // One listener for the whole call. Before the command starts (waiting for the lock, pushing,
   // preparing), an abort ends the session, which fails the step in progress and never starts the
-  // command; after, it SIGKILLs everything the command started and skips pull.
+  // command; after, it SIGKILLs everything the command started and skips pull. Ending it takes a
+  // Close: to a keeper, stdin closing alone means the host detached, and a command that started
+  // in the meantime, while awaitStart was on its way, would carry on with nobody attached.
   const onAbort = () => {
     aborted = true;
     if (started) signalCommand(9);
-    else session.abort();
+    else session.terminate();
   };
   signal?.addEventListener("abort", onAbort, { once: true });
   if (signal?.aborted) onAbort();
@@ -317,7 +319,7 @@ export async function remoteExec(
       },
     );
     const { pid } = await session.request({ type: "awaitStart" }, "started");
-    // An abort that landed while the session answered has ended it already.
+    // An abort that landed while the session answered has ended it already, command and all.
     if (aborted) throw abortError();
     started = true;
 
@@ -338,7 +340,8 @@ export async function remoteExec(
     });
   } catch (error) {
     if (!started) {
-      session.abort();
+      // Close, not just stdin: the keeper would keep a command that started.
+      session.terminate();
       signal?.removeEventListener("abort", onAbort);
       // Whatever the step in progress failed with, the reason is the abort.
       if (aborted) throw abortError();

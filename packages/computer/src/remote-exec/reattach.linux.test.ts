@@ -9,6 +9,7 @@ import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { remoteExec, type RemoteExecConfig } from "./exec";
 import { RemoteExecError } from "./session";
+import type { ExecTarget } from "./target";
 import { alive, BIN, eventually, finish, harness, write, type Harness } from "./testing/harness";
 import { ResettableTarget } from "./testing/resettable";
 
@@ -225,6 +226,51 @@ describe("reattach", () => {
     const proc = await remoteExec(config, ["sh", "-c", "echo out; echo err >&2; exit 4"]);
     expect(await finish(proc)).toMatchObject({ stdout: "out\n", stderr: "err\n", exitCode: 4 });
     await eventually(() => keepers(proc.id).length === 0);
+  });
+
+  it("an abort after the command started, before awaitStart's answer, still kills it", async () => {
+    // Once run is up, the session's answers arrive late, so the command starts well before
+    // remoteExec() hears that it has: an abort then lands while it still thinks it's starting.
+    let late = false;
+    const slow: ExecTarget = {
+      exec: async (cmd, options) => {
+        const p = await target.exec(cmd, options);
+        if (cmd[1] === "run") late = true;
+        if (cmd[1] !== "session" || !p.stdout) return p;
+        const stdout = p.stdout.pipeThrough(
+          new TransformStream<Uint8Array, Uint8Array>({
+            async transform(chunk, controller) {
+              if (late) await sleep(1_000);
+              controller.enqueue(chunk);
+            },
+          }),
+        );
+        return {
+          pid: p.pid,
+          stdin: p.stdin,
+          stdout,
+          stderr: p.stderr,
+          exitCode: p.exitCode,
+          kill: (signal) => p.kill(signal),
+        };
+      },
+    };
+    const controller = new AbortController();
+    const marker = path.join(h.ctr, "started");
+    const starting = remoteExec(
+      { ...config, target: slow },
+      ["sh", "-c", "echo $$ > started; exec sleep 30"],
+      { signal: controller.signal },
+    );
+    await eventually(
+      async () => (await fsp.readFile(marker, "utf8").catch(() => "")).trim() !== "",
+    );
+    const pid = Number((await fsp.readFile(marker, "utf8")).trim());
+    controller.abort();
+    await expect(starting).rejects.toMatchObject({ name: "AbortError" });
+    // Nobody is left to attach, so nothing may keep it.
+    await eventually(() => !alive(pid), 2_000);
+    await eventually(() => jobs().length === 0, 2_000);
   });
 
   it("refuses to start a second command under a live keeper's id, and leaves the first alone", async () => {
