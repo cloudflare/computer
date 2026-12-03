@@ -1235,12 +1235,13 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
       const { next: read } = iterator();
       refuseRerun(read);
       const { state } = entry;
-      const ctx: WorkspaceModuleCallContext = {
-        ...this.#memberContext(specifier, runtime, context),
+      // Set before the scoped contexts are added: spreading their getters would start them all.
+      const ctx = this.#memberContext(specifier, runtime, {
+        ...context,
         // SAFETY: The answer is whatever the person sent, as ctx.interrupt()'s own is.
         interrupt: ((payload: WorkspaceRuntimeValue) =>
           iteratorInterrupt(entry, payload)) as WorkspaceModuleCallContext["interrupt"],
-      };
+      });
       entry.pending = Promise.resolve()
         .then(() => read(state, ctx))
         .then((step) => iteratorStep(path, step));

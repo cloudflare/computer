@@ -783,6 +783,45 @@ describe("WorkspaceRuntimeBridge value iterators", () => {
     });
   });
 
+  it("starts no scoped context for an iterator step that doesn't read one", async () => {
+    const tools = createCodemodeModule();
+    tools.context("session", () => ({}), { scoped: true });
+    const Feed = tools.define("Feed", () => ({
+      items: iterable<number, number>({
+        start: () => 0,
+        next: async (at) => (at >= 1 ? { done: true } : { value: at, state: at + 1 }),
+      }),
+    }));
+    const definition = codemodeModuleDefinition(tools.module({ feed: Feed({}) }));
+    if (definition === undefined) throw new Error("not a codemode module");
+    const scopedContext = vi.fn<
+      (specifier: string, name: string, signal: AbortSignal) => Promise<unknown>
+    >(async () => ({}));
+    const bridge = new WorkspaceRuntimeBridge(
+      { access: "read-write" } as WorkspaceRuntimeCapability,
+      {
+        codemodeModules: new Map([
+          [
+            "codemode:tools",
+            {
+              definition,
+              connection: new Map<string, unknown>(),
+              exports: codemodeExports("codemode:tools", definition),
+            },
+          ],
+        ]),
+        execution: { id: "exec-1", metadata: {} },
+        scopedContext,
+      },
+    );
+    const feed = "host/codemode:tools#export-feed:0";
+    const { iterator: id } = result(await bridge.call(`${feed}.@iter:items`, [])) as {
+      iterator: string;
+    };
+    expect(result(await bridge.call(`${feed}.@next:items`, [id]))).toMatchObject({ value: 0 });
+    expect(scopedContext).not.toHaveBeenCalled();
+  });
+
   it("closes an iterator code stops early, with its latest state", async () => {
     const { events, module } = pagesModule();
     const { bridge } = setup(module);
