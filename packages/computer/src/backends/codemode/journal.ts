@@ -79,6 +79,12 @@ export interface ResumeStart {
    * adding it left `JOURNAL_VERSION` as it was.
    */
   readonly metadata?: Record<string, string>;
+  /**
+   * The kind and state of each exported codemode object the run's modules describe, by ref,
+   * with `encodeValue()`, so a resume rebuilds the objects its saved modules name. A run saved
+   * before this existed resumes with the backend's own.
+   */
+  readonly exports?: string;
 }
 
 export interface ResumeState {

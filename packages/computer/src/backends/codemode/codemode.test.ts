@@ -3,7 +3,13 @@ import { SQLiteTestStorage } from "@cloudflare/dofs/testing";
 import { describe, expect, it, vi } from "vitest";
 
 import { createGitModule } from "../../modules/git";
-import { createCodemodeModule, type WorkspaceModuleScopeEnd } from "../../runtime/codemode-module";
+import { codemodeError } from "../../runtime/codemode-error";
+import {
+  type CodemodeModule,
+  createCodemodeModule,
+  field,
+  type WorkspaceModuleScopeEnd,
+} from "../../runtime/codemode-module";
 import type {
   WorkspaceModule,
   WorkspaceRuntimeExecExit,
@@ -1564,6 +1570,54 @@ describe("CodemodeBackend", () => {
     expect(backend.description).toContain("- `codemode:plain`: a host module.");
   });
 
+  it("describes a source module by the description it's given", () => {
+    const backend = new CodemodeBackend({
+      loader: throwingLoader("must not load"),
+      modules: {
+        lib: { source: "export const x = 1;", description: "Helpers for dates." },
+        "codemode:facade": { source: "export const y = 1;", description: "The jobs API." },
+        plain: { source: "export const z = 1;" },
+        "codemode:plain": { source: "export const z = 1;" },
+      },
+    });
+
+    expect(backend.description).toContain("- `lib`: Helpers for dates.");
+    expect(backend.description).toContain("- `codemode:facade`: The jobs API.");
+    expect(backend.description).toContain("- `plain`: a bundled library.");
+    expect(backend.description).toContain("- `codemode:plain`: a library the host provides.");
+  });
+
+  it("refuses a source module whose description isn't a string", () => {
+    expect(
+      () =>
+        new CodemodeBackend({
+          loader: throwingLoader("must not load"),
+          modules: { lib: { source: "export const x = 1;", description: 42 as never } },
+        }),
+    ).toThrow('Module "lib" description must be a string.');
+  });
+
+  it("refuses source given with keys other than source and description", () => {
+    expect(
+      () =>
+        new CodemodeBackend({
+          loader: throwingLoader("must not load"),
+          modules: {
+            lib: { source: "export const x = 1;", run: async () => null } as never,
+          },
+        }),
+    ).toThrow('Module "lib" is source, so it can only have "source" and "description", not "run".');
+  });
+
+  it("keeps an object of functions with a source function a host module", () => {
+    const backend = new CodemodeBackend({
+      loader: throwingLoader("must not load"),
+      modules: { "codemode:repo": { source: () => null, description: () => null } },
+    });
+
+    expect(backend.description).toContain("- `codemode:repo`: exports `source`, `description`.");
+  });
+
   it("lists the Node.js built-ins code can import", () => {
     const backend = new CodemodeBackend({ loader: throwingLoader("must not load") });
 
@@ -2515,6 +2569,159 @@ describe("CodemodeBackend", () => {
       );
     });
 
+    it("serves a source module given with a description as it serves source text", async () => {
+      const load = completingLoader();
+      const workspace = new Workspace({
+        storage: new SQLiteTestStorage(),
+        backends: [
+          new CodemodeBackend({
+            loader: { load },
+            modules: {
+              facade: {
+                source: `import { run } from "codemode:echo"; export { run };`,
+                description: "Runs things.",
+              },
+              "codemode:echo": { run: async () => null },
+            },
+          }),
+        ],
+      });
+      await workspace.fs.mkdir("/workspace", { recursive: true });
+
+      const execution = await workspace.runtime.exec(`import "facade"; export default 1;`);
+      await expect(execution.result()).resolves.toMatchObject({ status: "completed" });
+
+      const modules = load.mock.calls[0]?.[0].modules ?? {};
+      expect(source(modules["__modules__/facade"])).toBe(
+        `import { run } from "./codemode:echo"; export { run };`,
+      );
+    });
+
+    describe("error classes", () => {
+      const ToolError = codemodeError("ToolError", { props: ["code"] });
+
+      async function modulesFor(modules: Record<string, WorkspaceModule>, code: string) {
+        const load = completingLoader();
+        const workspace = new Workspace({
+          storage: new SQLiteTestStorage(),
+          backends: [new CodemodeBackend({ loader: { load }, modules })],
+        });
+        await workspace.fs.mkdir("/workspace", { recursive: true });
+        const execution = await workspace.runtime.exec(code);
+        await expect(execution.result()).resolves.toMatchObject({ status: "completed" });
+        return load.mock.calls[0]?.[0].modules ?? {};
+      }
+
+      it("makes a codemode module's error classes in the isolate, not host calls", async () => {
+        const modules = await modulesFor(
+          {
+            "codemode:agent": createCodemodeModule().module({
+              help: async () => "help",
+              ToolError,
+            }),
+          },
+          `import { help, ToolError } from "codemode:agent"; export default 1;`,
+        );
+
+        const agent = source(modules["__modules__/codemode:agent"]) ?? "";
+        expect(agent).toContain(`import { call, errorClass } from "../workspace-capabilities.js";`);
+        expect(agent).toContain(`const fn1 = errorClass("ToolError", ["code"]);`);
+        expect(agent).toContain("export { fn0 as help, fn1 as ToolError };");
+        expect(agent).not.toContain(`"ToolError", args`);
+      });
+
+      it("marks error classes in a codemode module's default description", () => {
+        const backend = new CodemodeBackend({
+          loader: throwingLoader("must not load"),
+          modules: {
+            "codemode:agent": createCodemodeModule().module({ help: async () => null, ToolError }),
+          },
+        });
+        expect(backend.description).toContain(
+          "- `codemode:agent`: exports `help`, `ToolError` (an error class).",
+        );
+      });
+
+      it("makes a host module without error classes as before", async () => {
+        const modules = await modulesFor(
+          {
+            "codemode:echo": { run: async () => null },
+            "codemode:jobs": createCodemodeModule().module({ start: async () => null }),
+          },
+          `import "codemode:echo"; import "codemode:jobs"; export default 1;`,
+        );
+
+        expect(source(modules["__modules__/codemode:echo"])).toBe(`
+    import { call } from "../workspace-capabilities.js";
+    const fn0 = (...args) => call("host/codemode:echo", "run", args);
+    export { fn0 as run };
+  `);
+        expect(source(modules["__modules__/codemode:jobs"])).toBe(`
+    import { call } from "../workspace-capabilities.js";
+    const fn0 = (...args) => call("host/codemode:jobs", "start", args);
+    export { fn0 as start };
+  `);
+      });
+
+      it("accepts one class exported from two modules", () => {
+        expect(
+          () =>
+            new CodemodeBackend({
+              loader: throwingLoader("must not load"),
+              modules: {
+                "codemode:a": createCodemodeModule().module({ a: async () => null, ToolError }),
+                "codemode:b": createCodemodeModule().module({ b: async () => null, ToolError }),
+              },
+            }),
+        ).not.toThrow();
+      });
+
+      it("refuses two error classes with the same name", () => {
+        const Other = codemodeError("ToolError");
+        expect(
+          () =>
+            new CodemodeBackend({
+              loader: throwingLoader("must not load"),
+              modules: {
+                "codemode:a": createCodemodeModule().module({ a: async () => null, ToolError }),
+                "codemode:b": createCodemodeModule().module({ ToolError: Other }),
+              },
+            }),
+        ).toThrow(
+          'Host module "codemode:b" exports an error class named "ToolError", and another module exports a different one. Declare each error class once and export that one.',
+        );
+      });
+
+      it("refuses an error class in an object of functions", () => {
+        expect(
+          () =>
+            new CodemodeBackend({
+              loader: throwingLoader("must not load"),
+              modules: { "codemode:tools": { run: async () => null, ToolError } as never },
+            }),
+        ).toThrow(
+          'Host module "codemode:tools" exports the error class "ToolError". Only a module made with createCodemodeModule() can export one.',
+        );
+      });
+
+      it("refuses an error class from a factory when the backend connects", async () => {
+        const workspace = new Workspace({
+          storage: new SQLiteTestStorage(),
+          backends: [
+            new CodemodeBackend({
+              loader: throwingLoader("must not load"),
+              modules: {
+                "codemode:tools": (() => ({ run: async () => null, ToolError })) as never,
+              },
+            }),
+          ],
+        });
+        await expect(workspace.runtime.exec("export default 1;")).rejects.toThrow(
+          'Host module "codemode:tools" exports the error class "ToolError".',
+        );
+      });
+    });
+
     describe("with a scheme", () => {
       async function workspaceWith(
         load: WorkspaceRuntimeLoader["load"],
@@ -2709,6 +2916,129 @@ describe("CodemodeBackend", () => {
             () => new CodemodeBackend({ loader: throwingLoader("must not load"), scheme }),
           ).not.toThrow();
         }
+      });
+
+      describe("root module", () => {
+        it("serves a codemode module named the scheme itself", async () => {
+          const called: string[] = [];
+          const load = callingLoader(["host/agent.help", "host/agent:tools.run"]);
+          const workspace = await workspaceWith(load, {
+            agent: createCodemodeModule({ description: "The agent's own API." }).module({
+              help: async () => void called.push("help"),
+            }),
+            "agent:tools": { run: async () => void called.push("tools") },
+          });
+
+          const execution = await workspace.runtime.exec(
+            `import { help } from "agent"; import { run } from "agent:tools"; export default [help, run].length;`,
+          );
+          await expect(execution.result()).resolves.toMatchObject({ status: "completed" });
+
+          expect(called).toEqual(["help", "tools"]);
+          const modules = load.mock.calls[0]?.[0].modules ?? {};
+          expect(Object.keys(modules).filter((name) => name.startsWith("__modules__/"))).toEqual([
+            "__modules__/agent:tools",
+            "__modules__/agent",
+          ]);
+          expect(source(modules["workspace/__workspace_entry__.js"])).toBe(
+            `import { help } from "../__modules__/agent"; import { run } from "../__modules__/agent:tools"; export default [help, run].length;`,
+          );
+        });
+
+        it("serves an object of functions or a factory as the root", async () => {
+          for (const root of [
+            { help: async () => "help" },
+            () => ({ help: async () => "help" }),
+          ] as const) {
+            const load = callingLoader(["host/agent.help"]);
+            const workspace = await workspaceWith(load, { agent: root });
+            const execution = await workspace.runtime.exec(
+              `import { help } from "agent"; export default typeof help;`,
+            );
+            await expect(execution.result()).resolves.toMatchObject({ status: "completed" });
+          }
+        });
+
+        it("describes the root module like any other", () => {
+          const backend = new CodemodeBackend({
+            loader: throwingLoader("must not load"),
+            scheme: "agent",
+            modules: {
+              agent: createCodemodeModule({ description: "The agent's own API." }).module({
+                help: async () => null,
+              }),
+            },
+          });
+          expect(backend.description).toContain("- `agent`: The agent's own API.");
+        });
+
+        it("is named codemode under the default scheme", async () => {
+          const load = completingLoader();
+          const workspace = new Workspace({
+            storage: new SQLiteTestStorage(),
+            backends: [
+              new CodemodeBackend({
+                loader: { load },
+                modules: { codemode: { help: async () => null } },
+              }),
+            ],
+          });
+          await workspace.fs.mkdir("/workspace", { recursive: true });
+          const execution = await workspace.runtime.exec(
+            `import { help } from "codemode"; export default typeof help;`,
+          );
+          await expect(execution.result()).resolves.toMatchObject({ status: "completed" });
+          const modules = load.mock.calls[0]?.[0].modules ?? {};
+          expect(Object.keys(modules)).toContain("__modules__/codemode");
+        });
+
+        it("can be imported by source under its scheme", async () => {
+          const load = completingLoader();
+          const workspace = await workspaceWith(load, {
+            agent: { help: async () => null },
+            "agent:facade": `import { help } from "agent"; export const facade = { help };`,
+          });
+          const execution = await workspace.runtime.exec(
+            `import { facade } from "agent:facade"; export default typeof facade.help;`,
+          );
+          await expect(execution.result()).resolves.toMatchObject({ status: "completed" });
+          const modules = load.mock.calls[0]?.[0].modules ?? {};
+          expect(source(modules["__modules__/agent:facade"])).toBe(
+            `import { help } from "./agent"; export const facade = { help };`,
+          );
+        });
+
+        it("refuses source that imports a root module that isn't configured", async () => {
+          const load = vi.fn<WorkspaceRuntimeLoader["load"]>();
+          const workspace = await workspaceWith(load, { lib: `import "agent";` });
+          await expect(workspace.runtime.exec(`import "lib"; export default 1;`)).rejects.toThrow(
+            `Configured module "lib" imports "agent", which is not configured.`,
+          );
+          expect(load).not.toHaveBeenCalled();
+        });
+
+        it("keeps source named the scheme itself a bundled library", () => {
+          const backend = new CodemodeBackend({
+            loader: throwingLoader("must not load"),
+            scheme: "agent",
+            modules: { agent: "export const help = () => null;" },
+          });
+          expect(backend.description).toContain("- `agent`: a bundled library.");
+        });
+
+        it.each(["agent:", "agentx", "agent-tools", "Agent", "agent:a/b"])(
+          "still refuses the host module %j",
+          (specifier) => {
+            expect(
+              () =>
+                new CodemodeBackend({
+                  loader: throwingLoader("must not load"),
+                  scheme: "agent",
+                  modules: { [specifier]: { help: async () => null } },
+                }),
+            ).toThrow(`Host module ${JSON.stringify(specifier)} must use a simple agent:* name`);
+          },
+        );
       });
     });
   });
@@ -2936,6 +3266,87 @@ describe("CodemodeBackend interrupted executions", () => {
     await first.close();
   });
 
+  // v1's Server has a Client in `$`. v2 adds a field before it, and is built with another name.
+  function serverModule(version: 1 | 2, name: string) {
+    const tools = createCodemodeModule();
+    const Client = tools.define("Client", (state: { name: string }) => ({
+      describe: async () => `client of ${state.name}`,
+    }));
+    const Resources = tools.define("Resources", (state: { name: string }) => ({
+      describe: async () => `resources of ${state.name}`,
+    }));
+    const Server = tools.define("Server", (state: { name: string }) =>
+      version === 1
+        ? { $: field(Client(state)) }
+        : { resources: field(Resources(state)), $: field(Client(state)) },
+    );
+    return { "codemode:tools": tools.module({ github: Server({ name }) }) };
+  }
+
+  // A loader whose runs call the `$` of codemode:tools' github, as the source the run started
+  // with describes it, then hang.
+  function describing(seen: unknown[]) {
+    return {
+      load() {
+        return {
+          getEntrypoint() {
+            return {
+              async evaluate(
+                _input: unknown,
+                host: { call(name: string, args: unknown[]): Promise<{ result?: unknown }> },
+              ) {
+                seen.push(
+                  (await host.call("host/codemode:tools#export-github:0/$.describe", [])).result,
+                );
+                await new Promise<void>(() => undefined);
+              },
+            };
+          },
+        };
+      },
+    };
+  }
+
+  async function startOn(storage: SQLiteTestStorage, modules: Record<string, CodemodeModule>) {
+    const workspace = open(storage, { modules });
+    await workspace.fs.mkdir("/workspace", { recursive: true });
+    await workspace.runtime.exec("export default 1", {
+      backend: "codemode",
+      id: "run",
+      onInterrupt: "replay",
+    });
+    return workspace;
+  }
+
+  it("resumes a run with the exported objects it started with, after a deploy changes them", async () => {
+    const storage = new SQLiteTestStorage();
+    const first = await startOn(storage, serverModule(1, "started"));
+    const seen: unknown[] = [];
+    const later = open(storage, { loader: describing(seen), modules: serverModule(2, "deployed") });
+    await later.runtime.recover();
+    await vi.waitFor(() => expect(seen).toHaveLength(1));
+    expect(seen).toEqual(["client of started"]);
+    await later.close();
+    await first.close();
+  });
+
+  it("resumes a run saved without its exported objects with the backend's own", async () => {
+    const storage = new SQLiteTestStorage();
+    const first = await startOn(storage, serverModule(1, "started"));
+    const db = new Database(storage);
+    const saved = loadResume(db, "codemode", "run");
+    if (saved === undefined) throw new Error("expected a saved run");
+    const { exports: _exports, ...start } = saved.start;
+    saveResume(db, "codemode", "run", saved.policy, start as ResumeStart);
+    const seen: unknown[] = [];
+    const later = open(storage, { loader: describing(seen), modules: serverModule(2, "deployed") });
+    await later.runtime.recover();
+    await vi.waitFor(() => expect(seen).toHaveLength(1));
+    expect(seen).toEqual(["client of deployed"]);
+    await later.close();
+    await first.close();
+  });
+
   it("resumes a run saved without metadata, with none", async () => {
     const storage = new SQLiteTestStorage();
     const first = await interrupt(storage);
@@ -2975,7 +3386,7 @@ describe("CodemodeBackend interrupted executions", () => {
     // The code the runtime loads into the isolate changed. If a run that
     // started on the old code could replay differently on the new code,
     // bump REPLAY_VERSION in journal.ts. Either way, update this digest.
-    expect(fingerprint(runtimeCode("main.js", 1024, 1024))).toBe("v1:1zmmwzyxlb327d93nft8z9:58199");
+    expect(fingerprint(runtimeCode("main.js", 1024, 1024))).toBe("v1:1hzu8k6itrx0m95wucw2w0:66488");
   });
 
   it("fails a run when the runtime changed under it", async () => {
@@ -3211,6 +3622,29 @@ describe("CodemodeBackend scoped contexts", () => {
       if (end.reason !== "paused") for (const text of texts) end.log(text);
     });
   }
+
+  it("serves a codemode module made by an older copy of the package", async () => {
+    // What createCodemodeModule() made before modules could export objects and error
+    // classes: the same registered symbols, and a definition without either.
+    const older = {
+      exports: Object.freeze(["run"]),
+      [Symbol.for("@cloudflare/computer/codemode-module")]: true,
+      [Symbol.for("@cloudflare/computer/codemode-module-definition")]: {
+        owner: {},
+        functions: { run: async () => "ran" },
+        kinds: new Map(),
+        contexts: [],
+      },
+    } as unknown as WorkspaceModule;
+    const responses: unknown[] = [];
+    const workspace = open(
+      { calls: ["host/codemode:test.run"], responses },
+      { "codemode:test": older },
+    );
+
+    expect((await (await start(workspace)).result()).exitCode).toBe(0);
+    expect(responses).toEqual([expect.objectContaining({ result: "ran" })]);
+  });
 
   it("keeps what an instance logs whole when it fits the run's output limit", async () => {
     const workspace = open(

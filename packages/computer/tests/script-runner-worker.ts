@@ -13,8 +13,12 @@ import type {
   WorkspaceStub,
 } from "../src/index";
 import {
+  callable,
+  codemodeError,
   createCodemodeModule,
+  fallback,
   field,
+  iterable,
   promised,
   readable,
   unsafeToRepeat,
@@ -288,6 +292,37 @@ const testJobs = jobsModule.module({
   },
 });
 
+// Error classes: two codemode modules export the same ToolError, and each throws it. A plain
+// host module throws it too, and both throw an error that only names itself ToolError.
+const TestToolError = codemodeError("ToolError", { props: ["code", "actionId"] });
+const testAgent = createCodemodeModule().module({
+  failTool: async () => {
+    countCall("agent failTool");
+    throw new TestToolError("owner is required", { code: "failed", actionId: "a1" });
+  },
+  failNamed: async () => {
+    throw Object.assign(new Error("named"), { name: "ToolError", code: "failed" });
+  },
+  ToolError: TestToolError,
+});
+const testTools = createCodemodeModule().module({
+  failTool: async () => {
+    countCall("tools failTool");
+    throw new TestToolError("denied", { code: "denied" });
+  },
+  ToolError: TestToolError,
+});
+
+// The root module, imported as "codemode", whose objects and error class work as any module's.
+const rootModule = createCodemodeModule({ description: "The test root." });
+const RootGreeter = rootModule.define("Greeter", ({ name }: { name: string }) => ({
+  say: async () => `hello ${name}`,
+}));
+const testRoot = rootModule.module({
+  greet: async ([name]) => RootGreeter({ name: String(name) }),
+  ToolError: TestToolError,
+});
+
 // A process-like object for members that aren't methods: `pid` and `name` fields, an
 // `exitCode` promise that settles after a moment, a `stdout` of three chunks, one larger than a
 // call carries, and a `stdin` whose writes go in `streamInputs` by run. Each open and settle is
@@ -430,6 +465,195 @@ const testStreams = streamsModule.module({
   received: async (_args, ctx) => (streamInputs.get(ctx.execution.id) ?? []).join("").length,
 });
 
+// Exported objects: `main` and `other` are Servers, like an MCP host's, with a field, a method,
+// a fallback that answers any tool name, and a Client of their own in `$`. Each call is counted.
+const objectsModule = createCodemodeModule({
+  description: "Test objects: `main` and `other` answer any tool.",
+});
+const TestClient = objectsModule.define("Client", ({ name }: { name: string }) => ({
+  server: field(name),
+  describe: async ([tool]) => {
+    countCall(`describe ${name}`);
+    return `${name} has ${String(tool)}`;
+  },
+}));
+const TestServer = objectsModule.define("Server", ({ name }: { name: string }) => ({
+  name: field(name),
+  $: field(TestClient({ name })),
+  ping: async () => {
+    countCall(`ping ${name}`);
+    return `pong ${name}`;
+  },
+  [fallback]: (tool: string) =>
+    callable(
+      async (args) => {
+        countCall(`tool ${name}.${tool}`);
+        return { tool, args: [...args] };
+      },
+      {
+        raw: async (args) => {
+          countCall(`raw ${name}.${tool}`);
+          return { raw: tool, args: [...args] };
+        },
+        all: async (args) => {
+          countCall(`all ${name}.${tool}`);
+          return { all: tool, args: [...args] };
+        },
+        // Three pages, each read counted, and a close counted with the cursor it stopped at.
+        pages: iterable<{ cursor: number }, { cursor: number; tool: string }>({
+          start: () => ({ cursor: 0 }),
+          next: async ({ cursor }) => {
+            if (cursor >= 3) return { done: true };
+            if (tool === "fails_at_1" && cursor === 1) throw new Error("page 1 is unavailable");
+            countCall(`page ${name}.${tool} ${cursor}`);
+            return { value: { cursor, tool }, state: { cursor: cursor + 1 } };
+          },
+          close: async ({ cursor }) => {
+            countCall(`close ${name}.${tool} ${cursor}`);
+          },
+        }),
+      },
+    ),
+}));
+// A catalog whose `list` returns a page, or with `all` every item. Its `name` is a method,
+// like any other.
+const TestCatalog = objectsModule.define("Catalog", () => ({
+  list: callable(async ([cursor]) => ({ page: cursor ?? "first" }), {
+    all: async () => ["a", "b"],
+    name: async () => "catalog",
+  }),
+}));
+// An iterator whose state holds what only the host should see.
+const TestPager = objectsModule.define("Pager", () => ({
+  items: iterable<{ cursor: number; token: string }, number>({
+    start: () => ({ cursor: 0, token: "host-only" }),
+    next: async ({ cursor, token }) =>
+      cursor >= 2 ? { done: true } : { value: cursor, state: { cursor: cursor + 1, token } },
+  }),
+}));
+// A field whose data has an own "__proto__" key, which must stay a key.
+const TestOdd = objectsModule.define("Odd", () => ({
+  info: field(JSON.parse('{"__proto__": {"admin": true}, "ok": 1}') as unknown),
+}));
+const testObjects = objectsModule.module({
+  main: TestServer({ name: "main" }),
+  other: TestServer({ name: "other" }),
+  plain: async () => "plain",
+  catalog: TestCatalog({}),
+  pager: TestPager({}),
+  odd: TestOdd({}),
+  makeOdd: async () => TestOdd({}),
+  connect: async ([name]) => TestServer({ name: String(name) }),
+});
+
+// The interface codemode modules are meant to build, under scheme "agent": a root module with
+// `help`, `search`, a `resources` object whose `list` is callable, and `ToolError`, and
+// `agent:tools`, whose `github` answers any tool, with `.raw`, `.all` and `.pages`, and has its
+// client as `$`. Every call counts itself, prefixed "agent".
+const AgentToolError = codemodeError("ToolError", { props: ["code", "server", "tool"] });
+const agentCore = createCodemodeModule({
+  description: "The agent: `help()`, `search(words)`, `resources` and `ToolError`.",
+});
+const AgentResources = agentCore.define("Resources", () => ({
+  list: callable(
+    async () => {
+      countCall("agent resources.list");
+      return { items: ["r1"], next: "c1" };
+    },
+    {
+      all: async () => {
+        countCall("agent resources.list.all");
+        return ["r1", "r2"];
+      },
+    },
+  ),
+}));
+const agentRoot = agentCore.module({
+  help: async () => {
+    countCall("agent help");
+    return "Call tools as server.tool(args).";
+  },
+  search: async ([words]) => {
+    countCall("agent search");
+    return [{ server: "github", tool: "list_issues", words: String(words) }];
+  },
+  resources: AgentResources({}),
+  ToolError: AgentToolError,
+});
+const agentToolsModule = createCodemodeModule({ description: "Each MCP server's tools." });
+const AgentClient = agentToolsModule.define("Client", ({ name }: { name: string }) => ({
+  describe: async ([tool]) => {
+    countCall(`agent describe ${name}`);
+    return `${name}.${String(tool)}`;
+  },
+}));
+const AgentServer = agentToolsModule.define("Server", ({ name }: { name: string }) => ({
+  $: field(AgentClient({ name })),
+  [fallback]: (tool: string) =>
+    callable(
+      async ([args]) => {
+        countCall(`agent call ${name}.${tool}`);
+        if (tool === "create_issue") {
+          throw new AgentToolError(`${name}.${tool}: owner is required`, {
+            code: "failed",
+            server: name,
+            tool,
+          });
+        }
+        return { tool, args: args ?? null };
+      },
+      {
+        raw: async () => {
+          countCall(`agent raw ${name}.${tool}`);
+          return { content: [{ type: "text", text: tool }] };
+        },
+        all: async () => {
+          countCall(`agent all ${name}.${tool}`);
+          return { items: [1, 2, 3, 4, 5, 6] };
+        },
+        pages: iterable<{ page: number }, { page: number; items: number[] }>({
+          start: () => ({ page: 0 }),
+          next: async ({ page }) => {
+            if (page >= 3) return { done: true };
+            countCall(`agent page ${name}.${tool} ${page}`);
+            return {
+              value: { page, items: [page * 2 + 1, page * 2 + 2] },
+              state: { page: page + 1 },
+            };
+          },
+          close: async ({ page }) => {
+            countCall(`agent close ${name}.${tool} ${page}`);
+          },
+        }),
+      },
+    ),
+}));
+const agentTools = agentToolsModule.module({ github: AgentServer({ name: "github" }) });
+const AGENT_BACKEND = "agent";
+
+function agentBackend(env: Env) {
+  return new CodemodeBackend({
+    id: AGENT_BACKEND,
+    loader: env.LOADER,
+    scheme: "agent",
+    maxStdioBytes: 4096,
+    onWait: (call) => void waits.push(call),
+    modules: {
+      agent: agentRoot,
+      "agent:tools": agentTools,
+      "agent:host": {
+        async approve(args, ctx) {
+          const action = String(args[0]);
+          countCall(`agent ask:${action}`);
+          const answer = await ctx.interrupt({ kind: "approval", action });
+          countCall(`agent answered:${action}`);
+          return answer;
+        },
+      },
+    },
+  });
+}
+
 // The Worker Loader resolves imports differently under the legacy and
 // the new module registry, so the same backend runs on both.
 const NEW_REGISTRY_BACKEND = "codemode-new-registry";
@@ -515,6 +739,10 @@ function codemodeBackend(
       "codemode:browser": testBrowser,
       "codemode:test-jobs": testJobs,
       "codemode:test-streams": testStreams,
+      "codemode:test-objects": testObjects,
+      "codemode:test-agent": testAgent,
+      codemode: testRoot,
+      "codemode:test-tools": testTools,
       "codemode:test-host": {
         async echo(args) {
           return { args: [...args] };
@@ -564,6 +792,12 @@ function codemodeBackend(
         async invalidResult() {
           // SAFETY: The test hands the bridge a non-JSON value on purpose to check that it rejects it.
           return new Date() as never;
+        },
+        async failTool() {
+          throw new TestToolError("from a host module", { code: "host" });
+        },
+        async failNamed() {
+          throw Object.assign(new Error("named"), { name: "ToolError", code: "failed" });
         },
         async largeError() {
           throw new Error("x".repeat(5000));
@@ -648,6 +882,7 @@ export class HostDO extends DurableObject<Env> {
           loader: watchedLoader(env.LOADER),
           onInterrupt: "replay",
         }),
+        agentBackend(env),
         fakeContainerBackend(),
       ],
     });
@@ -853,13 +1088,15 @@ export class HostDO extends DurableObject<Env> {
     return this.#workspace.runtime.detachExec(id, { backend });
   }
 
-  async respond(id: string, callId: string, value: WorkspaceRuntimeValue) {
+  async respond(id: string, callId: string, value: WorkspaceRuntimeValue, backend?: string) {
     try {
       // Answer on the backend the call waits on, which pending() names.
-      const backend = (await this.#workspace.runtime.pending()).find(
-        (call) => call.id === id && call.callId === callId,
-      )?.backend;
-      await this.#workspace.runtime.respond(id, callId, value, { backend });
+      const target =
+        backend ??
+        (await this.#workspace.runtime.pending()).find(
+          (call) => call.id === id && call.callId === callId,
+        )?.backend;
+      await this.#workspace.runtime.respond(id, callId, value, { backend: target });
       return { ok: true as const };
     } catch (error) {
       return { ok: false as const, code: (error as { code?: string }).code };
@@ -1247,8 +1484,9 @@ export default class extends WorkerEntrypoint<Env> {
           id: string;
           callId: string;
           value: WorkspaceRuntimeValue;
+          backend?: string;
         };
-        return Response.json(await stub.respond(body.id, body.callId, body.value));
+        return Response.json(await stub.respond(body.id, body.callId, body.value, body.backend));
       }
 
       if (url.pathname === "/session-release") {

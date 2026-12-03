@@ -1,7 +1,13 @@
 import type { WorkspaceBackendHost } from "../../backend";
-import { WorkspaceRuntimeBridge } from "../../runtime/bridge";
+import {
+  codemodeExports,
+  exportedObjectStates,
+  isolateDescriptor,
+  WorkspaceRuntimeBridge,
+} from "../../runtime/bridge";
 import type { CodemodeModuleRuntime } from "../../runtime/bridge";
 import { assertRuntimeValue, WorkspaceRuntimeCapability } from "../../runtime/capability";
+import { assertNoErrorClasses, type CodemodeErrorDeclaration } from "../../runtime/codemode-error";
 import {
   type CodemodeContextDefinition,
   codemodeModuleDefinition,
@@ -44,6 +50,8 @@ import {
   RESUME_TABLES,
   ExecutionJournal,
   fingerprint,
+  decodeValue,
+  encodeValue,
   fromBase64,
   INTERRUPT_POLICIES,
   JOURNAL_VERSION,
@@ -105,7 +113,9 @@ export interface CodemodeBackendOptions {
    * provides, without its colon. Defaults to `"codemode"`, for
    * `codemode:git`. With `"agent"`, host modules are `agent:git` and
    * `agent:weather`, code imports them by those names, and the backend's
-   * description lists them so.
+   * description lists them so. One host module can be named the scheme
+   * itself, such as `agent`, which code imports as `import { help } from
+   * "agent"`.
    *
    * A specifier under any other scheme, `codemode:` included, is then an
    * ordinary bare name: a host module can't use it, and an import of one
@@ -548,6 +558,15 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
   readonly #emptyHostModules: ReadonlySet<string>;
   // Every host module's export names, for the module graph.
   readonly #hostModuleExports: ReadonlyMap<string, readonly string[]>;
+  // Codemode modules' exported objects, as the isolate builds them, for the module graph.
+  readonly #hostObjects: ReadonlyMap<string, ReadonlyMap<string, readonly object[]>>;
+  // Every exported object's kind and state, by ref, which a run keeps from its start.
+  readonly #exportedObjects: ReadonlyMap<
+    string,
+    { readonly kind: string; readonly state: unknown }
+  >;
+  // The error classes codemode modules export, which code makes itself.
+  readonly #hostModuleErrors = new Map<string, ReadonlyMap<string, CodemodeErrorDeclaration>>();
   readonly #moduleHost: WorkspaceModuleHost;
   // Codemode modules with their connection context, by specifier.
   readonly #codemodeModules: ReadonlyMap<string, CodemodeModuleRuntime>;
@@ -595,6 +614,7 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
         continue;
       }
       assertHostModuleExports(specifier, built);
+      assertNoErrorClasses(specifier, built);
       functions.set(specifier, built);
     }
     this.#hostModuleFunctions = functions;
@@ -602,6 +622,7 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
     const exports = new Map<string, readonly string[]>();
     for (const [specifier, built] of functions) exports.set(specifier, Object.keys(built));
     const codemode = new Map<string, CodemodeModuleRuntime>();
+    const hostObjects = new Map<string, ReadonlyMap<string, readonly object[]>>();
     for (const [specifier, module] of options.modules.codemode) {
       const definition = codemodeModuleDefinition(module);
       if (definition === undefined) continue;
@@ -614,10 +635,27 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
           (context.create as (host: WorkspaceModuleHost) => unknown)(this.#moduleHost),
         );
       }
-      codemode.set(specifier, { definition, connection });
+      // Described once, from their state, so every run builds the same objects.
+      const exported = codemodeExports(specifier, definition);
+      codemode.set(specifier, { definition, connection, exports: exported });
       exports.set(specifier, module.exports);
+      if (exported.size > 0) {
+        hostObjects.set(
+          specifier,
+          new Map(
+            [...exported].map(([name, descriptors]) => [name, descriptors.map(isolateDescriptor)]),
+          ),
+        );
+      }
+      if (definition.errors.size > 0) this.#hostModuleErrors.set(specifier, definition.errors);
     }
     this.#codemodeModules = codemode;
+    this.#hostObjects = hostObjects;
+    this.#exportedObjects = exportedObjectStates(
+      new Map(
+        [...codemode].map(([specifier, runtime]) => [specifier, runtime.exports ?? new Map()]),
+      ),
+    );
     this.#hostModuleExports = exports;
     host.db.run(`
       CREATE TABLE IF NOT EXISTS workspace_runtime_executions (
@@ -1316,6 +1354,14 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
           timeoutMs: remainingMs,
           cpuMs: start.cpuMs,
           journal,
+          // The objects the saved modules were described, or for a run saved before they were
+          // kept, the backend's own.
+          exportedObjects:
+            start.exports === undefined
+              ? this.#exportedObjects
+              : new Map(
+                  decodeValue(start.exports) as Array<[string, { kind: string; state: unknown }]>,
+                ),
         },
         onStarted,
       );
@@ -1446,6 +1492,8 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
         capability,
         configuredModules: this.#preparedSourceModules(),
         hostModules: this.#hostModuleExports,
+        hostObjects: this.#hostObjects,
+        hostModuleErrors: this.#hostModuleErrors,
         emptyHostModules: this.#emptyHostModules,
         nodeModules: hasNodeModules(this.#options.compatibilityFlags),
         maxSourceBytes: this.#options.maxSourceBytes,
@@ -1508,6 +1556,7 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
             seed,
             fingerprint: this.#fingerprint(),
             metadata: { ...input.metadata },
+            exports: encodeValue([...this.#exportedObjects]),
           });
           if (policy === "replay") {
             journal = this.#journalFor(record);
@@ -1527,6 +1576,7 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
         timeoutMs,
         cpuMs,
         journal,
+        exportedObjects: this.#exportedObjects,
       });
       return { id, events: this.#stream(record) };
     } finally {
@@ -1593,6 +1643,7 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
       timeoutMs: number;
       cpuMs: number;
       journal: ExecutionJournal | undefined;
+      exportedObjects: ReadonlyMap<string, { readonly kind: string; readonly state: unknown }>;
     },
     // Called once the run's isolate has started: when its runner hands
     // over its output, which it does before it imports the run's code.
@@ -1605,6 +1656,7 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
       const bridge = new WorkspaceRuntimeBridge(spec.capability, {
         hostModules: this.#hostModuleFunctions,
         codemodeModules: this.#codemodeModules,
+        exportedObjects: spec.exportedObjects,
         ...this.#scopeIntegrations(record, execution),
         maxPayloadBytes: this.#options.maxCapabilityBytes,
         maxCallDurationMs: this.#options.maxHostCallMs,

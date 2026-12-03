@@ -136,16 +136,33 @@ export interface WorkspaceModuleFactory {
  * - `createCodemodeModule()` makes a host module that can return objects
  *   with methods, and give its functions shared context, including state
  *   for one scope of a run, such as a session the run opens and must close.
+ *   It can also export objects, and error classes made by `codemodeError()`.
+ * - `{ source, description }` is source too, described for a model by
+ *   its `description`.
  *
  * Host modules must use a `codemode:*` specifier, or one under the scheme
- * the backend's `scheme` names instead. Source may use a simple one
- * too, for a library the host provides.
+ * the backend's `scheme` names instead. One host module may be named the
+ * scheme itself, such as `codemode`, for the root module code imports as
+ * `import { help } from "codemode"`. Source may use a simple specifier
+ * under the scheme too, for a library the host provides.
  */
 export type WorkspaceModule =
   | string
+  | WorkspaceSourceModule
   | WorkspaceModuleFunctions
   | WorkspaceModuleFactory
   | CodemodeModule;
+
+/** JavaScript source bundled into the isolate, with what it offers. */
+export interface WorkspaceSourceModule {
+  readonly source: string;
+  /**
+   * What the module does and how to call it, for a model. Without it,
+   * the backend calls it a bundled library, or a library the host
+   * provides.
+   */
+  readonly description?: string;
+}
 
 export type WorkspaceRuntimeValue =
   | null

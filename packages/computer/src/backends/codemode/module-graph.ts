@@ -1,11 +1,18 @@
 import { parse } from "acorn";
 
 import type { WorkspaceRuntimeCapability } from "../../runtime/capability";
-import { type CodemodeModule, isCodemodeModule } from "../../runtime/codemode-module";
+import { assertNoErrorClasses, type CodemodeErrorDeclaration } from "../../runtime/codemode-error";
+import {
+  type CodemodeModule,
+  codemodeModuleDefinition,
+  isCodemodeModule,
+} from "../../runtime/codemode-module";
 import { assertExportNames, assertHostModuleExports } from "../../runtime/export-names";
 import type {
   WorkspaceModule,
   WorkspaceModuleFactory,
+  WorkspaceModuleFunctions,
+  WorkspaceSourceModule,
   WorkspaceRuntimeLoader,
 } from "../../runtime/types";
 import { DURABLE_MODULE, durableRuntimeModule } from "./durable-runtime";
@@ -117,10 +124,11 @@ export function assertScheme(scheme: string): void {
   }
 }
 
-// A simple specifier under the scheme, such as `codemode:git`. The scheme
-// is checked first, so it has no characters a pattern treats specially.
+// A simple specifier under the scheme, such as `codemode:git`, or the
+// scheme itself, `codemode`, for the root module. The scheme is checked
+// first, so it has no characters a pattern treats specially.
 function hostSpecifier(scheme: string): RegExp {
-  return new RegExp(`^${scheme}:[A-Za-z0-9][A-Za-z0-9._-]*$`);
+  return new RegExp(`^${scheme}(:[A-Za-z0-9][A-Za-z0-9._-]*)?$`);
 }
 
 /** The `modules` option, parsed once when the backend is constructed. */
@@ -160,12 +168,16 @@ export function parseModules(
   const host = new Map<string, WorkspaceModuleFactory>();
   const codemode = new Map<string, CodemodeModule>();
   const lines: Array<string | (() => string)> = [FILESYSTEM_DESCRIPTION];
+  // Each error class code can import, by name, so two can't share one.
+  const errorClasses = new Map<string, CodemodeErrorDeclaration>();
   for (const [specifier, module] of Object.entries(modules)) {
     const name = `\`${specifier}\``;
     if (BUILT_IN_MODULES.some((builtIn) => builtIn === specifier)) {
       throw new Error(`Module ${JSON.stringify(specifier)} is built in and cannot be replaced.`);
     }
-    if (typeof module === "string") {
+    const sourceModule = sourceModuleOf(specifier, module);
+    if (sourceModule !== undefined) {
+      const { source: text, description } = sourceModule;
       if (specifier.startsWith(prefix)) {
         // Source the host provides under its own namespace, such as a facade over its host
         // modules that exports objects, which host modules can't. Same naming rule as theirs.
@@ -174,15 +186,15 @@ export function parseModules(
             `Module ${JSON.stringify(specifier)} must use a simple ${prefix}* name, such as ${example}.`,
           );
         }
-        source[specifier] = module;
-        lines.push(`- ${name}: a library the host provides.`);
+        source[specifier] = text;
+        lines.push(`- ${name}: ${description ?? "a library the host provides."}`);
         continue;
       }
       if (specifier.includes("/") || isInternalModuleName(specifier, scheme)) {
         throw new Error(`Module ${JSON.stringify(specifier)} uses a reserved module name.`);
       }
-      source[specifier] = module;
-      lines.push(`- ${name}: a bundled library.`);
+      source[specifier] = text;
+      lines.push(`- ${name}: ${description ?? "a bundled library."}`);
       continue;
     }
     if (!simple.test(specifier)) {
@@ -192,8 +204,25 @@ export function parseModules(
     }
     if (isCodemodeModule(module)) {
       assertExportNames(specifier, module.exports);
+      for (const declaration of codemodeModuleDefinition(module)?.errors.values() ?? []) {
+        const known = errorClasses.get(declaration.name);
+        if (known !== undefined && known !== declaration) {
+          throw new Error(
+            `Host module ${JSON.stringify(specifier)} exports an error class named ${JSON.stringify(declaration.name)}, and another module exports a different one. Declare each error class once and export that one.`,
+          );
+        }
+        errorClasses.set(declaration.name, declaration);
+      }
       codemode.set(specifier, module);
-      const exports = module.exports.map((key) => `\`${key}\``).join(", ");
+      // A module from an older copy of this package lists no objects or error classes.
+      const objects = new Set((module.objects as readonly string[] | undefined) ?? []);
+      const errors = new Set((module.errors as readonly string[] | undefined) ?? []);
+      const exports = module.exports
+        .map(
+          (key) =>
+            `\`${key}\`${objects.has(key) ? " (an object)" : errors.has(key) ? " (an error class)" : ""}`,
+        )
+        .join(", ");
       lines.push(`- ${name}: ${module.description ?? `exports ${exports}.`}`);
       continue;
     }
@@ -207,9 +236,12 @@ export function parseModules(
         `Module ${JSON.stringify(specifier)} must be source text, an object of functions, or a factory.`,
       );
     }
-    assertHostModuleExports(specifier, module);
-    host.set(specifier, () => module);
-    const exports = Object.keys(module).map((key) => `\`${key}\``);
+    // SAFETY: Source given as an object has a string `source`, and was taken above.
+    const functions = module as WorkspaceModuleFunctions;
+    assertHostModuleExports(specifier, functions);
+    assertNoErrorClasses(specifier, functions);
+    host.set(specifier, () => functions);
+    const exports = Object.keys(functions).map((key) => `\`${key}\``);
     lines.push(`- ${name}: exports ${exports.join(", ")}.`);
   }
   return {
@@ -222,6 +254,36 @@ export function parseModules(
   };
 }
 
+// Source text, or source given with a description, or undefined for a
+// host module. An object of functions can't have a string `source`, so
+// the two can't be mistaken for each other.
+function sourceModuleOf(
+  specifier: string,
+  module: WorkspaceModule,
+): { source: string; description?: string } | undefined {
+  if (typeof module === "string") return { source: module };
+  if (
+    module === null ||
+    typeof module !== "object" ||
+    typeof (module as { source?: unknown }).source !== "string"
+  ) {
+    return undefined;
+  }
+  // A key it doesn't take, such as a function, would otherwise be dropped without a word.
+  for (const key of Object.keys(module)) {
+    if (key !== "source" && key !== "description") {
+      throw new Error(
+        `Module ${JSON.stringify(specifier)} is source, so it can only have "source" and "description", not ${JSON.stringify(key)}.`,
+      );
+    }
+  }
+  const { source, description } = module as WorkspaceSourceModule;
+  if (description !== undefined && typeof description !== "string") {
+    throw new Error(`Module ${JSON.stringify(specifier)} description must be a string.`);
+  }
+  return description === undefined ? { source } : { source, description };
+}
+
 export { assertHostModuleExports };
 
 export interface BuildModuleGraphOptions {
@@ -231,6 +293,13 @@ export interface BuildModuleGraphOptions {
   configuredModules: Readonly<Record<string, string>>;
   /** Each host module's export names, by specifier. */
   hostModules: ReadonlyMap<string, readonly string[]>;
+  /**
+   * The descriptors of each codemode module's exported objects, without their state, by
+   * specifier and export name. Every other export is a function.
+   */
+  hostObjects?: ReadonlyMap<string, ReadonlyMap<string, readonly object[]>>;
+  /** The error classes codemode modules export, by specifier and then export name. */
+  hostModuleErrors?: ReadonlyMap<string, ReadonlyMap<string, CodemodeErrorDeclaration>>;
   /** Host modules whose factory built no functions on this connection, so they are left out. */
   emptyHostModules?: ReadonlySet<string>;
   /** Whether the Dynamic Worker has the Node.js built-ins. */
@@ -280,7 +349,7 @@ export function prepareSourceModules(
     const edits: ImportSite[] = [];
     for (const site of sites) {
       const imported = site.specifier;
-      if (imported.startsWith(`${scheme}:`)) {
+      if (imported.startsWith(`${scheme}:`) || imported === scheme) {
         if (!hostModules.has(imported) && !Object.hasOwn(sources, imported)) {
           throw new Error(
             `Configured module ${JSON.stringify(specifier)} imports ${JSON.stringify(imported)}, which is not configured.`,
@@ -407,7 +476,13 @@ export async function buildModuleGraph(options: BuildModuleGraphOptions) {
   const toCapabilities = relativeSpecifier(storedName("module"), CAPABILITIES_MODULE);
   for (const [specifier, names] of options.hostModules) {
     modules[storedName(specifier)] = {
-      js: hostModule(toCapabilities, specifier, names),
+      js: hostModule(
+        toCapabilities,
+        specifier,
+        names,
+        options.hostObjects?.get(specifier),
+        options.hostModuleErrors?.get(specifier),
+      ),
     };
   }
   for (const [specifier, source] of Object.entries(options.configuredModules)) {
@@ -663,9 +738,11 @@ function capabilitiesModule(maxCapabilityBytes: number) {
       // A replayable run sees responses in the order it first saw them.
       payload = await deliver(payload);
       if (payload.error !== undefined) {
-        // A codemode error keeps its standard name and its own properties.
+        // A codemode error keeps its declared class or standard name, and its own properties.
         const name = payload.error.name;
-        const ErrorType = typeof name === "string" && Object.hasOwn(errorTypes, name) ? errorTypes[name] : Error;
+        const declared = payload.error.class;
+        const ErrorType = typeof declared === "string" ? errorClass(declared)
+          : typeof name === "string" && Object.hasOwn(errorTypes, name) ? errorTypes[name] : Error;
         const error = new ErrorType(payload.error.message);
         if (payload.error.props !== undefined && payload.error.props !== null) {
           for (const [key, value] of Object.entries(payload.error.props)) {
@@ -683,8 +760,42 @@ function capabilitiesModule(maxCapabilityBytes: number) {
     // methods are host calls on that ref.
     const objectMarker = "\\u0000codemode";
     const errorTypes = { TypeError, RangeError, SyntaxError, ReferenceError, EvalError, URIError };
+    // The error classes host modules declare, by name: one class each, whichever module exports
+    // or throws it, so \`instanceof\` works across modules. \`props\` are those its constructor sets.
+    const errorClasses = new Map();
+    export function errorClass(name, props = []) {
+      let entry = errorClasses.get(name);
+      if (entry === undefined) {
+        const declared = new Set();
+        const ErrorClass = class extends Error {
+          constructor(message, values) {
+            const given = values !== null && typeof values === "object" ? values : undefined;
+            super(message, given !== undefined && "cause" in given ? { cause: given.cause } : undefined);
+            for (const prop of declared) if (given?.[prop] !== undefined) this[prop] = given[prop];
+          }
+        };
+        Object.defineProperty(ErrorClass, "name", { value: name });
+        Object.defineProperty(ErrorClass.prototype, "name", { value: name, writable: true, configurable: true });
+        entry = { ErrorClass, declared };
+        errorClasses.set(name, entry);
+      }
+      for (const prop of props) entry.declared.add(prop);
+      return entry.ErrorClass;
+    }
+    // An object a codemode module exports, built from its descriptors when the module is
+    // evaluated. The first is the object; any others are objects in its fields.
+    export function objectFrom(objects) {
+      return reviveObjects({ [objectMarker]: 0 }, objects);
+    }
+    // Where an object's proxy keeps its fields, as the target's own properties.
+    const objectTargets = new WeakMap();
+    const inspectSymbol = Symbol.for("nodejs.util.inspect.custom");
+    // Every proxy is made before any field is revived, so a field's marker can point at any
+    // object in the response.
     function reviveObjects(value, objects) {
-      const proxies = objects.map((object) => objectProxy(String(object.ref), object.members, object.fields));
+      const proxies = objects.map((object) =>
+        objectProxy(String(object.ref), String(object.kind), object.members, object.fallback, object.methods),
+      );
       const visit = (item) => {
         if (Array.isArray(item)) return item.map(visit);
         if (item === null || typeof item !== "object") return item;
@@ -700,12 +811,55 @@ function capabilitiesModule(maxCapabilityBytes: number) {
         }
         return copy;
       };
+      objects.forEach((object, index) => {
+        if (object.fields == null) return;
+        const target = objectTargets.get(proxies[index]);
+        for (const [key, field] of Object.entries(visit(object.fields))) {
+          Object.defineProperty(target, key, { value: field, enumerable: true, writable: false, configurable: true });
+        }
+      });
       return visit(value);
     }
     // An object's fields are its values; its promises and streams are made the first time code
     // reads them, and work through host calls on \`@<op>:<member>\`. A call that would have waited
-    // past its deadline answers to say so, and is made again.
-    function objectProxy(ref, members, fields) {
+    // past its deadline answers to say so, and is made again. Callable members are functions on
+    // \`@call:<member>\`, and iterators work through \`@iter\`, \`@next\` and \`@return\`. An object with a
+    // fallback sends any other key but its own methods to it, as \`@any:\` with the key first. An
+    // exported object lasts as long as the backend, so disposing it does nothing. Its fields are
+    // its own properties, for \`in\`, \`Object.keys\`, spread and JSON; turning it or its functions
+    // into a string, or inspecting them, describes them without a host call; and code can't
+    // change any of them.
+    function objectProxy(ref, kind, members, fallback, methodNames) {
+      const exported = ref.includes("#export-");
+      const target = Object.create(null);
+      const describeObject = () => {
+        let fields;
+        try {
+          fields = JSON.stringify(target);
+        } catch {
+          fields = "{ ... }";
+        }
+        return kind + " " + fields;
+      };
+      const toString = () => describeObject();
+      Object.defineProperty(target, inspectSymbol, {
+        value: (depth, options, inspect) =>
+          depth < 0 || typeof inspect !== "function" ? "[" + kind + "]" : kind + " " + inspect({ ...target }, options),
+      });
+      // A method or callable as code sees it: described by its name, and read-only.
+      const named = (label, fn) => {
+        const description = "[Function: " + label + "]";
+        // Unless a callable has a method named "name", which stays its method.
+        if (!Object.getOwnPropertyDescriptor(fn, "name")?.enumerable) {
+          Object.defineProperty(fn, "name", { value: label, configurable: true });
+        }
+        Object.defineProperty(fn, Symbol.toPrimitive, { value: () => description });
+        Object.defineProperty(fn, inspectSymbol, { value: () => description });
+        return Object.freeze(fn);
+      };
+      const readOnly = () => {
+        throw new TypeError("An object from a host module is read-only.");
+      };
       let released;
       const release = () => {
         released ??= Promise.resolve(host?.release(ref)).catch(() => undefined);
@@ -720,6 +874,70 @@ function capabilitiesModule(maxCapabilityBytes: number) {
           if (!waiting(answer)) return answer;
         }
       };
+      const guarded = (op, args) =>
+        released !== undefined ? Promise.reject(disposedError()) : call(namespace, op, args);
+      // An async iterator of a host iterator's values. It starts on the first next(), and each
+      // next() is one call, made one after another. Stopping early, with break or return(), or
+      // a step that fails, closes it on the host.
+      const iteratorFrom = (path, args) => {
+        let id;
+        let done = false;
+        let queue = Promise.resolve();
+        const step = async () => {
+          if (done) return { done: true, value: undefined };
+          id ??= (await guarded("@iter:" + path, args)).iterator;
+          for (;;) {
+            let answer;
+            try {
+              answer = await guarded("@next:" + path, [id]);
+            } catch (error) {
+              // A failed step ends the iterator, as a throw ends a generator, and closes it on the
+              // host, which for await wouldn't.
+              done = true;
+              await guarded("@return:" + path, [id]).catch(() => {});
+              throw error;
+            }
+            if (answer?.again === true) continue;
+            if (answer?.done === true) {
+              done = true;
+              return { done: true, value: undefined };
+            }
+            return { done: false, value: answer.value };
+          }
+        };
+        const finish = async (value) => {
+          if (!done && id !== undefined) await guarded("@return:" + path, [id]);
+          done = true;
+          return { done: true, value };
+        };
+        const queued = (task) => {
+          const result = queue.then(task);
+          queue = result.catch(() => {});
+          return result;
+        };
+        return {
+          next: () => queued(step),
+          return: (value) => queued(() => finish(value)),
+          [Symbol.asyncIterator]() {
+            return this;
+          },
+        };
+      };
+      // A callable member is a function, with its methods and iterators as properties. \`base\` is
+      // its name, or "*" for a fallback's member, whose key \`prefix\` puts first in the arguments.
+      const callableFunction = (base, prefix, shape, label) => {
+        const op = base === "*" ? "@any:" : "@call:" + base;
+        const fn = (...args) => guarded(op, [...prefix, ...args]);
+        for (const [name, memberKind] of Object.entries(shape?.members ?? {})) {
+          const method =
+            memberKind === "iterator"
+              ? (...args) => iteratorFrom(base + "/" + name, [...prefix, ...args])
+              : (...args) => guarded((base === "*" ? op : op + "/") + name, [...prefix, ...args]);
+          Object.defineProperty(fn, name, { value: named(label + "." + name, method), enumerable: true });
+        }
+        return named(label, fn);
+      };
+      const label = (key) => kind + "." + key;
       const made = new Map();
       // Bytes code has received from each readable member, sent with every call that may open
       // one, so a host rebuilding this object after a restart knows where each stream resumes.
@@ -731,7 +949,11 @@ function capabilitiesModule(maxCapabilityBytes: number) {
       const member = (key, kind) => {
         if (made.has(key)) return made.get(key);
         let value;
-        if (kind === "promise") {
+        if (kind?.kind === "callable") {
+          value = callableFunction(key, [], kind, label(key));
+        } else if (kind === "iterator") {
+          value = named(label(key), (...args) => iteratorFrom(key, args));
+        } else if (kind === "promise") {
           value = memberCall("await", key, [delivered()], (answer) => answer?.done === false).then((answer) => answer.value);
           // Rejects for code that awaits it, and isn't unhandled for code that doesn't.
           value.catch(() => {});
@@ -769,27 +991,44 @@ function capabilitiesModule(maxCapabilityBytes: number) {
         return value;
       };
       const methods = new Map();
-      return new Proxy(Object.create(null), {
-        get(_target, key) {
-          if (key === Symbol.dispose) return () => void release();
-          if (key === Symbol.asyncDispose) return release;
+      const proxy = new Proxy(target, {
+        get(target, key) {
+          if (key === Symbol.dispose) return exported ? () => {} : () => void release();
+          if (key === Symbol.asyncDispose) return exported ? async () => {} : release;
+          if (key === Symbol.toPrimitive) return toString;
+          if (key === inspectSymbol) return target[inspectSymbol];
           // Left alone so awaiting, logging or serializing a proxy doesn't call the host.
           if (typeof key !== "string" || key === "then" || key === "toJSON" || key === "constructor") {
             return undefined;
           }
-          if (fields != null && Object.hasOwn(fields, key)) return fields[key];
+          if (Object.hasOwn(target, key)) return target[key];
+          // What String(), a template or "+" ask for, answered here rather than by the host.
+          if (key === "toString" || key === "toLocaleString") return toString;
+          if (key === "valueOf") return valueOf;
           if (members != null && Object.hasOwn(members, key)) return member(key, members[key]);
+          // A method's name is an identifier, and one starting with "@" would name a member
+          // operation, so it's no method. A fallback gets it as a key like any other.
+          if (key.startsWith("@") && fallback == null) return undefined;
           let method = methods.get(key);
           if (method === undefined) {
-            method = (...args) =>
-              released !== undefined
-                ? Promise.reject(new Error("This object was disposed, so its methods can't be called."))
-                : call("host/" + ref, key, args);
+            const viaFallback = fallback != null && !(methodNames ?? []).includes(key);
+            method = !viaFallback
+              ? named(label(key), (...args) => guarded(key, args))
+              : fallback === "iterator"
+                ? named(label(key), (...args) => iteratorFrom("*", [key, ...args]))
+                : callableFunction("*", [key], fallback, label(key));
             methods.set(key, method);
           }
           return method;
         },
+        set: readOnly,
+        defineProperty: readOnly,
+        deleteProperty: readOnly,
+        setPrototypeOf: () => false,
       });
+      const valueOf = () => proxy;
+      objectTargets.set(proxy, target);
+      return proxy;
     }
     function toBytes(chunk) {
       if (chunk instanceof Uint8Array) return chunk;
@@ -888,12 +1127,38 @@ function capabilitiesModule(maxCapabilityBytes: number) {
 
 // Exports go through `export { local as name }` rather than
 // `export const name`, so a reserved word such as `delete` still works
-// as an export name.
-function hostModule(capabilitiesImport: string, specifier: string, names: readonly string[]) {
+// as an export name. An exported object is built from its descriptors,
+// which makes no host call, so importing the module does no I/O. An
+// exported error class is made in the isolate, the same class for every
+// module that exports it.
+function hostModule(
+  capabilitiesImport: string,
+  specifier: string,
+  names: readonly string[],
+  objects: ReadonlyMap<string, readonly object[]> = new Map(),
+  errors: ReadonlyMap<string, CodemodeErrorDeclaration> = new Map(),
+) {
   const namespace = JSON.stringify(`host/${specifier}`);
+  const local = (name: string, index: number) => {
+    const descriptors = objects.get(name);
+    // Parsed as data: in an object literal, a "__proto__" key would set a prototype instead.
+    if (descriptors !== undefined) {
+      return `const fn${index} = objectFrom(JSON.parse(${JSON.stringify(JSON.stringify(descriptors))}));`;
+    }
+    const error = errors.get(name);
+    if (error !== undefined) {
+      return `const fn${index} = errorClass(${JSON.stringify(error.name)}, ${JSON.stringify(error.props)});`;
+    }
+    return `const fn${index} = (...args) => call(${namespace}, ${JSON.stringify(name)}, args);`;
+  };
+  const imports = [
+    "call",
+    ...(objects.size === 0 ? [] : ["objectFrom"]),
+    ...(errors.size === 0 ? [] : ["errorClass"]),
+  ];
   return `
-    import { call } from ${JSON.stringify(capabilitiesImport)};
-    ${names.map((name, index) => `const fn${index} = (...args) => call(${namespace}, ${JSON.stringify(name)}, args);`).join("\n")}
+    import { ${imports.join(", ")} } from ${JSON.stringify(capabilitiesImport)};
+    ${names.map(local).join("\n")}
     export { ${names.map((name, index) => `fn${index} as ${name}`).join(", ")} };
   `;
 }

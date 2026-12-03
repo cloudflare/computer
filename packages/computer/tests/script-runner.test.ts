@@ -761,6 +761,28 @@ describe("WorkspaceRuntime", () => {
     });
   });
 
+  it("imports the root module by the scheme's own name", async () => {
+    const response = await runtime({
+      source: `
+        import { greet, ToolError } from "codemode";
+        import { failTool, ToolError as AgentError } from "codemode:test-agent";
+        export default async () => {
+          const greeter = await greet("root");
+          let error;
+          try { await failTool(); } catch (caught) { error = caught; }
+          return { said: await greeter.say(), same: ToolError === AgentError, tool: error instanceof ToolError };
+        };
+      `,
+      cwd: "/workspace",
+    });
+    const text = await response.text();
+    expect(response.status, text).toBe(200);
+    expect(JSON.parse(text).result).toMatchObject({
+      status: "completed",
+      value: { said: "hello root", same: true, tool: true },
+    });
+  });
+
   it("exposes only the functions a host module declares", async () => {
     const response = await runtime({
       source: `
@@ -778,6 +800,8 @@ describe("WorkspaceRuntime", () => {
       "echo",
       "execution",
       "executionGate",
+      "failNamed",
+      "failTool",
       "gate",
       "hold",
       "invalidResult",
@@ -1896,6 +1920,64 @@ describe("durable executions", () => {
     expect(settled.stderr).toContain("interrupted when its Workspace runtime restarted");
   });
 
+  it("replays calls on exported objects and their fallbacks without making them again", async () => {
+    await start("durable-exports", {
+      source: `
+        import { gate } from "codemode:test-host";
+        import { main } from "codemode:test-objects";
+        export default async function () {
+          const before = [await main.ping(), await main.list_issues({ page: 1 })];
+          await gate();
+          return { before, after: await main["files.read"]("x") };
+        }
+      `,
+      onInterrupt: "replay",
+    });
+    expect(await result("durable-exports")).toMatchObject({
+      status: "completed",
+      value: {
+        before: ["pong main", { tool: "list_issues", args: [{ page: 1 }] }],
+        after: { tool: "files.read", args: ["x"] },
+      },
+    });
+    expect(await calls()).toEqual({
+      "ping main": 1,
+      "tool main.list_issues": 1,
+      gate: 2,
+      "tool main.files.read": 1,
+    });
+  });
+
+  it("continues an iterator from its last journaled page after a restart", async () => {
+    await start("durable-pages", {
+      source: `
+        import { gate } from "codemode:test-host";
+        import { main } from "codemode:test-objects";
+        export default async function () {
+          const pages = main.list_issues.pages({});
+          const first = await pages.next();
+          await gate();
+          const rest = [];
+          for await (const page of pages) rest.push(page.cursor);
+          return { first: first.value.cursor, rest };
+        }
+      `,
+      onInterrupt: "replay",
+    });
+    expect(await result("durable-pages")).toMatchObject({
+      status: "completed",
+      value: { first: 0, rest: [1, 2] },
+    });
+    // The first page came from the journal after the restart, and the rest were read live from
+    // the state it carried, so each page was read once.
+    expect(await calls()).toEqual({
+      "page main.list_issues 0": 1,
+      gate: 2,
+      "page main.list_issues 1": 1,
+      "page main.list_issues 2": 1,
+    });
+  });
+
   it("resumes runs when the host calls recover", async () => {
     await start("durable-recover", { source, onInterrupt: "replay" });
     await SELF.fetch("https://example.test/durable-recover", { method: "POST" });
@@ -1942,11 +2024,11 @@ describe("interrupts", () => {
     throw new Error(`no call of ${id} is waiting`);
   }
 
-  async function respond(id: string, callId: string, value: unknown) {
+  async function respond(id: string, callId: string, value: unknown, backend?: string) {
     const response = await SELF.fetch("https://example.test/interrupt-respond", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ id, callId, value }),
+      body: JSON.stringify({ id, callId, value, backend }),
     });
     return (await response.json()) as { ok: boolean; code?: string };
   }
@@ -2366,6 +2448,181 @@ describe("interrupts", () => {
       },
     });
     expect(await calls()).toMatchObject({ richer: 1, failRich: 1 });
+  });
+
+  it("rebuilds declared error classes from any module, live and on replay", async () => {
+    await start(
+      "objects-error-classes",
+      `
+        import { approve, failTool as hostFail, failNamed as hostNamed } from "codemode:test-host";
+        import { failTool, failNamed, ToolError } from "codemode:test-agent";
+        import { failTool as toolsFail, ToolError as ToolsError } from "codemode:test-tools";
+        const caught = async (call) => { try { await call(); } catch (error) { return error; } };
+        const describe = (error) => ({
+          tool: error instanceof ToolError,
+          tools: error instanceof ToolsError,
+          error: error instanceof Error,
+          name: error.name,
+          message: error.message,
+          code: error.code,
+          actionId: error.actionId,
+          keys: Object.keys(error),
+          constructor: error.constructor === ToolError,
+        });
+        export default async function () {
+          const before = await caught(failTool);
+          await approve("deploy");
+          const made = new ToolError("made here", { code: "local", other: 1 });
+          return {
+            same: ToolError === ToolsError,
+            agent: describe(before),
+            tools: describe(await caught(toolsFail)),
+            host: describe(await caught(hostFail)),
+            named: describe(await caught(failNamed)),
+            hostNamed: describe(await caught(hostNamed)),
+            made: describe(made),
+            string: String(made),
+          };
+        }
+      `,
+    );
+    const call = await waitingCall("objects-error-classes");
+    await respond("objects-error-classes", call.callId, { ok: true });
+    const declared = { tool: true, tools: true, error: true, name: "ToolError", constructor: true };
+    // The second scope replays the first failTool from the journal.
+    expect(await result("objects-error-classes")).toMatchObject({
+      status: "completed",
+      value: {
+        same: true,
+        agent: {
+          ...declared,
+          message: "owner is required",
+          code: "failed",
+          actionId: "a1",
+          keys: ["code", "actionId"],
+        },
+        tools: { ...declared, message: "denied", code: "denied", keys: ["code"] },
+        host: { ...declared, message: "from a host module", code: "host", keys: ["code"] },
+        // An undeclared error is as it was: a codemode module's keeps its own name, a plain
+        // host module's keeps its message and code.
+        named: {
+          tool: false,
+          error: true,
+          name: "ToolError",
+          code: "failed",
+          keys: ["name", "code"],
+          constructor: false,
+        },
+        hostNamed: {
+          tool: false,
+          error: true,
+          name: "Error",
+          code: "failed",
+          keys: ["code"],
+          constructor: false,
+        },
+        made: { ...declared, message: "made here", code: "local", keys: ["code"] },
+        string: "ToolError: made here",
+      },
+    });
+    expect(await calls()).toMatchObject({ "agent failTool": 1 });
+  });
+
+  // The interface codemode modules are meant to build, under scheme "agent": a root module with
+  // functions, an object whose \`list\` is callable, and an error class, beside a tools module
+  // whose server answers any tool. The run waits mid-iteration, so its second scope replays
+  // every call before the wait from the journal, then carries on live.
+  it("serves the agent interface from host modules alone, across a replay", async () => {
+    await start(
+      "agent-interface",
+      `
+        import { help, search, resources, ToolError } from "agent";
+        import { github } from "agent:tools";
+        import { approve } from "agent:host";
+        export default async function () {
+          const issue = await github.get_issue({ owner: "cloudflare", issue_number: 1 });
+          const dotted = await github["files.read"]({ path: "README.md" });
+          const raw = await github.list_issues.raw({ owner: "cloudflare" });
+          const all = await github.list_issues.all({ owner: "cloudflare" });
+          const docs = await github.$.describe("list_issues");
+          const pages = [];
+          for await (const page of github.list_issues.pages({ owner: "cloudflare" })) {
+            pages.push(page.items);
+            if (pages.length === 1) await approve("keep paging");
+            if (pages.length === 2) break;
+          }
+          let failure;
+          try {
+            await github.create_issue({});
+          } catch (error) {
+            failure = { tool: error instanceof ToolError, error: error instanceof Error, name: error.name, message: error.message, code: error.code, server: error.server };
+          }
+          return {
+            help: await help(),
+            found: await search("issues"),
+            page: await resources.list(),
+            every: await resources.list.all(),
+            types: [typeof github.list_issues, typeof resources.list, typeof github.$.describe],
+            issue, dotted, raw, all, docs, pages, failure,
+          };
+        }
+      `,
+      { backend: "agent" },
+    );
+    const call = await waitingCall("agent-interface");
+    expect(await respond("agent-interface", call.callId, { ok: true }, "agent")).toEqual({
+      ok: true,
+    });
+    const response = await SELF.fetch(
+      "https://example.test/runtime-get?id=agent-interface&backend=agent",
+    );
+    expect(await response.json()).toMatchObject({
+      status: "completed",
+      value: {
+        help: "Call tools as server.tool(args).",
+        found: [{ server: "github", tool: "list_issues", words: "issues" }],
+        page: { items: ["r1"], next: "c1" },
+        every: ["r1", "r2"],
+        types: ["function", "function", "function"],
+        issue: { tool: "get_issue", args: { owner: "cloudflare", issue_number: 1 } },
+        dotted: { tool: "files.read", args: { path: "README.md" } },
+        raw: { content: [{ type: "text", text: "list_issues" }] },
+        all: { items: [1, 2, 3, 4, 5, 6] },
+        docs: "github.list_issues",
+        pages: [
+          [1, 2],
+          [3, 4],
+        ],
+        failure: {
+          tool: true,
+          error: true,
+          name: "ToolError",
+          message: "github.create_issue: owner is required",
+          code: "failed",
+          server: "github",
+        },
+      },
+    });
+    // Each call ran once: the second scope answered those before the wait from the journal.
+    // Only the call that waited ran again, to take its answer.
+    // The break closed the iterator at the page after the last one read.
+    expect(await calls()).toEqual({
+      "agent ask:keep paging": 2,
+      "agent answered:keep paging": 1,
+      "agent call github.get_issue": 1,
+      "agent call github.files.read": 1,
+      "agent raw github.list_issues": 1,
+      "agent all github.list_issues": 1,
+      "agent describe github": 1,
+      "agent page github.list_issues 0": 1,
+      "agent page github.list_issues 1": 1,
+      "agent close github.list_issues 2": 1,
+      "agent call github.create_issue": 1,
+      "agent help": 1,
+      "agent search": 1,
+      "agent resources.list": 1,
+      "agent resources.list.all": 1,
+    });
   });
 
   it("refuses a callback to a codemode module in a replayable run", async () => {
@@ -3344,5 +3601,447 @@ describe("codemode module objects", () => {
     // can't even reach the host this way.
     expect(settled).toMatchObject({ status: "completed" });
     expect(settled.value).not.toBe("called");
+  });
+});
+
+describe("exported codemode objects", () => {
+  async function run(id: string, source: string) {
+    const response = await runtime({ id, source, cwd: "/workspace" });
+    const text = await response.text();
+    expect(response.status, text).toBe(200);
+    return (JSON.parse(text) as { result: Record<string, unknown> }).result;
+  }
+
+  it("imports an object, reads its fields and calls its methods", async () => {
+    expect(
+      await run(
+        "exports-live",
+        `
+          import { main, other, plain } from "codemode:test-objects";
+          export default async function () {
+            return {
+              names: [main.name, other.name],
+              ping: await main.ping(),
+              plain: await plain(),
+              same: main === (await import("codemode:test-objects")).main,
+            };
+          }
+        `,
+      ),
+    ).toMatchObject({
+      status: "completed",
+      value: { names: ["main", "other"], ping: "pong main", plain: "plain", same: true },
+    });
+  });
+
+  it("answers any key with the fallback, whatever its name", async () => {
+    expect(
+      await run(
+        "exports-fallback",
+        `
+          import { main } from "codemode:test-objects";
+          export default async function () {
+            return [
+              await main.list_issues({ page: 2 }),
+              await main["list-issues"](),
+              await main["files.read"]("a", "b"),
+              typeof main.anything,
+              main.anything === main.anything,
+            ];
+          }
+        `,
+      ),
+    ).toMatchObject({
+      status: "completed",
+      value: [
+        { tool: "list_issues", args: [{ page: 2 }] },
+        { tool: "list-issues", args: [] },
+        { tool: "files.read", args: ["a", "b"] },
+        "function",
+        true,
+      ],
+    });
+  });
+
+  it("leaves then, toJSON and constructor alone, so awaiting or logging makes no call", async () => {
+    expect(
+      await run(
+        "exports-reserved",
+        `
+          import { main } from "codemode:test-objects";
+          export default async function () {
+            const awaited = await main;
+            return {
+              keys: [typeof main.then, typeof main.toJSON, typeof main.constructor],
+              json: JSON.stringify(main),
+              awaited: awaited === main,
+            };
+          }
+        `,
+      ),
+    ).toMatchObject({
+      status: "completed",
+      value: {
+        keys: ["undefined", "undefined", "undefined"],
+        json: '{"name":"main","$":{"server":"main"}}',
+        awaited: true,
+      },
+    });
+  });
+
+  it("builds exported objects at module scope without I/O", async () => {
+    expect(
+      await run(
+        "exports-module-scope",
+        `
+          import { main } from "codemode:test-objects";
+          const name = main.name;
+          export default async function () {
+            return name;
+          }
+        `,
+      ),
+    ).toMatchObject({ status: "completed", value: "main" });
+  });
+
+  it("reads objects in fields, of exported objects and of returned ones", async () => {
+    expect(
+      await run(
+        "exports-nested",
+        `
+          import { main, connect } from "codemode:test-objects";
+          export default async function () {
+            const linear = await connect("linear");
+            return {
+              exported: [main.$.server, await main.$.describe("list_issues")],
+              returned: [linear.name, linear.$.server, await linear.$.describe("x")],
+              same: main.$ === main.$,
+              json: JSON.stringify(main.$),
+            };
+          }
+        `,
+      ),
+    ).toMatchObject({
+      status: "completed",
+      value: {
+        exported: ["main", "main has list_issues"],
+        returned: ["linear", "linear", "linear has x"],
+        same: true,
+        json: '{"server":"main"}',
+      },
+    });
+  });
+
+  it("calls callable members, and their methods", async () => {
+    expect(
+      await run(
+        "exports-callable",
+        `
+          import { main, catalog } from "codemode:test-objects";
+          export default async function () {
+            const tool = main.list_issues;
+            return {
+              types: [typeof tool, typeof tool.all, typeof tool.raw, typeof catalog.list, typeof tool.then],
+              call: await tool({ page: 1 }),
+              raw: await tool.raw({ page: 2 }),
+              all: await main["files.read"].all({ path: "x" }),
+              list: [await catalog.list(), await catalog.list("c2"), await catalog.list.all()],
+              name: await catalog.list.name(),
+              same: main.list_issues === tool,
+              awaited: (await tool) === tool,
+            };
+          }
+        `,
+      ),
+    ).toMatchObject({
+      status: "completed",
+      value: {
+        types: ["function", "function", "function", "function", "undefined"],
+        call: { tool: "list_issues", args: [{ page: 1 }] },
+        raw: { raw: "list_issues", args: [{ page: 2 }] },
+        all: { all: "files.read", args: [{ path: "x" }] },
+        list: [{ page: "first" }, { page: "c2" }, ["a", "b"]],
+        name: "catalog",
+        same: true,
+        awaited: true,
+      },
+    });
+  });
+
+  it("iterates pages with for await, a host call each, and closes on break", async () => {
+    expect(
+      await run(
+        "exports-pages",
+        `
+          import { main } from "codemode:test-objects";
+          export default async function () {
+            const every = [];
+            for await (const page of main.iterate_all.pages({})) every.push(page.cursor);
+            const early = [];
+            for await (const page of main.break_early.pages({})) {
+              early.push(page.cursor);
+              break;
+            }
+            const pages = main.list_issues.pages({});
+            return {
+              every,
+              early,
+              typeof: [typeof main.list_issues.pages, typeof pages.next, typeof pages[Symbol.asyncIterator]],
+            };
+          }
+        `,
+      ),
+    ).toMatchObject({
+      status: "completed",
+      value: { every: [0, 1, 2], early: [0], typeof: ["function", "function", "function"] },
+    });
+    const calls = (await (await SELF.fetch("https://example.test/durable-calls")).json()) as Record<
+      string,
+      number
+    >;
+    expect(calls).toMatchObject({
+      "page main.iterate_all 2": 1,
+      "page main.break_early 0": 1,
+      "close main.break_early 1": 1,
+    });
+    expect(calls["page main.break_early 1"]).toBeUndefined();
+    expect(calls["close main.iterate_all 3"]).toBeUndefined();
+  });
+
+  it("keeps an iterator's state from code, and its member operations too", async () => {
+    expect(
+      await run(
+        "exports-iterator-state",
+        `
+          import { pager } from "codemode:test-objects";
+          export default async function () {
+            const items = [];
+            for await (const item of pager.items()) items.push(item);
+            return { items, raw: [typeof pager["@iter:items"], typeof pager["@next:items"]] };
+          }
+        `,
+      ),
+    ).toMatchObject({
+      status: "completed",
+      value: { items: [0, 1], raw: ["undefined", "undefined"] },
+    });
+  });
+
+  it("closes an iterator whose next() fails, and ends it", async () => {
+    expect(
+      await run(
+        "exports-pages-fail",
+        `
+          import { main } from "codemode:test-objects";
+          export default async function () {
+            const got = [];
+            const pages = main.fails_at_1.pages({});
+            try {
+              for await (const page of pages) got.push(page.cursor);
+            } catch (error) {
+              got.push(error.message);
+            }
+            got.push((await pages.next()).done);
+            return got;
+          }
+        `,
+      ),
+    ).toMatchObject({ status: "completed", value: [0, "page 1 is unavailable", true] });
+    const calls = (await (await SELF.fetch("https://example.test/durable-calls")).json()) as Record<
+      string,
+      number
+    >;
+    expect(calls["close main.fails_at_1 1"]).toBe(1);
+  });
+
+  it("closes the iterators still open when the run ends", async () => {
+    expect(
+      await run(
+        "exports-pages-open",
+        `
+          import { main } from "codemode:test-objects";
+          export default async function () {
+            const pages = main.left_open.pages({});
+            return (await pages.next()).value.cursor;
+          }
+        `,
+      ),
+    ).toMatchObject({ status: "completed", value: 0 });
+    const calls = (await (await SELF.fetch("https://example.test/durable-calls")).json()) as Record<
+      string,
+      number
+    >;
+    expect(calls["close main.left_open 1"]).toBe(1);
+  });
+
+  it("turns objects and callables into strings without a host call", async () => {
+    const before = (await (
+      await SELF.fetch("https://example.test/durable-calls")
+    ).json()) as Record<string, number>;
+    const settled = await run(
+      "exports-strings",
+      `
+        import { main, catalog } from "codemode:test-objects";
+        export default async function () {
+          // The test backend keeps 64 bytes of output.
+          console.log(main.$);
+          console.log(\`c \${catalog}\`);
+          return {
+            strings: [String(main), "" + main.$, String(catalog), \`\${main.list_issues}\`],
+            functions: [String(main.list_issues.all), String(main.ping), String(catalog.list)],
+            methods: [main.toString(), main.toLocaleString(), main.valueOf() === main],
+          };
+        }
+      `,
+    );
+    expect(settled).toMatchObject({
+      status: "completed",
+      stdout: 'Client {"server":"main"}\nc Catalog {}\n',
+      value: {
+        strings: [
+          'Server {"name":"main","$":{"server":"main"}}',
+          'Client {"server":"main"}',
+          "Catalog {}",
+          "[Function: Server.list_issues]",
+        ],
+        functions: [
+          "[Function: Server.list_issues.all]",
+          "[Function: Server.ping]",
+          "[Function: Catalog.list]",
+        ],
+        methods: [
+          'Server {"name":"main","$":{"server":"main"}}',
+          'Server {"name":"main","$":{"server":"main"}}',
+          true,
+        ],
+      },
+    });
+    const after = (await (await SELF.fetch("https://example.test/durable-calls")).json()) as Record<
+      string,
+      number
+    >;
+    for (const name of ["toString", "valueOf", "toLocaleString"]) {
+      expect(after[`tool main.${name}`] ?? 0).toBe(before[`tool main.${name}`] ?? 0);
+    }
+  });
+
+  it("shows an object's fields to node:util's inspect, without a host call", async () => {
+    expect(
+      await run(
+        "exports-inspect",
+        `
+          import { inspect } from "node:util";
+          import { main } from "codemode:test-objects";
+          export default async function () {
+            return [inspect(main.$), inspect(main.list_issues)];
+          }
+        `,
+      ),
+    ).toMatchObject({
+      status: "completed",
+      value: ["Client { server: 'main' }", "[Function: Server.list_issues]"],
+    });
+  });
+
+  it("shows an object's fields as its own properties, and nothing else", async () => {
+    expect(
+      await run(
+        "exports-fields-own",
+        `
+          import { main } from "codemode:test-objects";
+          export default async function () {
+            const client = main.$;
+            return {
+              in: ["server" in client, "describe" in client, "anything" in main],
+              keys: [Object.keys(main), Object.keys(client)],
+              spread: { ...client },
+              json: JSON.stringify(main),
+              own: Object.getOwnPropertyNames(main.list_issues).filter((name) => !["length", "name"].includes(name)).sort(),
+            };
+          }
+        `,
+      ),
+    ).toMatchObject({
+      status: "completed",
+      value: {
+        in: [true, false, false],
+        keys: [["name", "$"], ["server"]],
+        spread: { server: "main" },
+        json: '{"name":"main","$":{"server":"main"}}',
+        own: ["all", "pages", "raw"],
+      },
+    });
+  });
+
+  it("refuses properties code sets on objects and callables", async () => {
+    expect(
+      await run(
+        "exports-read-only",
+        `
+          import { main } from "codemode:test-objects";
+          export default async function () {
+            const refused = [];
+            for (const assign of [
+              () => { main.note = "mine"; },
+              () => { main.name = "other"; },
+              () => { main.list_issues.note = "mine"; },
+              () => { main.list_issues.all = null; },
+              () => { delete main.name; },
+            ]) {
+              try {
+                assign();
+                refused.push(false);
+              } catch (error) {
+                refused.push(error instanceof TypeError);
+              }
+            }
+            return { refused, name: main.name, all: typeof main.list_issues.all };
+          }
+        `,
+      ),
+    ).toMatchObject({
+      status: "completed",
+      value: { refused: [true, true, true, true, true], name: "main", all: "function" },
+    });
+  });
+
+  it("gives an exported object's fields the same keys as a returned object's", async () => {
+    expect(
+      await run(
+        "exports-proto",
+        `
+          import { odd, makeOdd } from "codemode:test-objects";
+          export default async function () {
+            const shape = (info) => ({ keys: Object.keys(info), admin: info.admin ?? null });
+            return { exported: shape(odd.info), returned: shape((await makeOdd()).info) };
+          }
+        `,
+      ),
+    ).toMatchObject({
+      status: "completed",
+      value: {
+        exported: { keys: ["__proto__", "ok"], admin: null },
+        returned: { keys: ["__proto__", "ok"], admin: null },
+      },
+    });
+  });
+
+  it("keeps an exported object working after code disposes it", async () => {
+    expect(
+      await run(
+        "exports-dispose",
+        `
+          import { main } from "codemode:test-objects";
+          export default async function () {
+            main[Symbol.dispose]();
+            await main[Symbol.asyncDispose]();
+            return [await main.ping(), await main.after()];
+          }
+        `,
+      ),
+    ).toMatchObject({
+      status: "completed",
+      value: ["pong main", { tool: "after", args: [] }],
+    });
   });
 });
