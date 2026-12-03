@@ -1325,6 +1325,8 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
     this.#trackDisposable?.(`iterator:${id}`, async (end) => {
       if (end.reason === "paused" || entry.done) return;
       entry.done = true;
+      entry.ask?.();
+      entry.ask = undefined;
       // Let a read still running finish first, so close() doesn't run beside it and gets the
       // state it left, which is the one holding whatever it opened.
       let { state } = entry;
@@ -1348,10 +1350,7 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
         deadline: end.deadline,
         callId: `${this.#execution.id}:close:${id}`,
         execution: this.#execution,
-        interrupt: () =>
-          Promise.reject(
-            new Error("ctx.interrupt() can't wait for an answer once a run has ended."),
-          ),
+        interrupt: () => Promise.reject(new Error(ENDED_INTERRUPT)),
         access: this.#capability.access,
         resolvePath: (path, options) =>
           this.#capability.resolveConfined(path, options?.allowMissing ?? false),
@@ -2386,7 +2385,9 @@ function iteratorInterrupt(
     const ask = () => {
       const waiting = entry.waiting;
       if (waiting === undefined) {
-        entry.ask = ask;
+        // No call will come to wait in once the run has ended.
+        if (entry.done) reject(new Error(ENDED_INTERRUPT));
+        else entry.ask = ask;
         return;
       }
       waiting.interrupt(payload).then(resolve, reject);
@@ -2394,6 +2395,8 @@ function iteratorInterrupt(
     ask();
   });
 }
+
+const ENDED_INTERRUPT = "ctx.interrupt() can't wait for an answer once a run has ended.";
 
 const iteratorState = (path: string) => `Iterator ${JSON.stringify(path)}'s state`;
 
