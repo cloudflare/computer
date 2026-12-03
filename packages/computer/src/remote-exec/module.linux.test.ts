@@ -325,6 +325,45 @@ describe("codemode:exec", () => {
     expect(h.target.children.length).toBe(spawned);
   });
 
+  it("output() kills the command, and skips its pull, once its call is aborted", async () => {
+    const controller = new AbortController();
+    const proc = await exec(
+      ["sleep", "100"],
+      { pull: ["**"] },
+      { context: { signal: controller.signal } },
+    );
+    setTimeout(() => controller.abort(new Error("cancelled")), 200);
+    const out = await proc.output();
+    expect(out.exitCode).toBe(137);
+    expect(out.sync.pulled.status).toBe("skipped");
+  });
+
+  it("exec() gives up on a start its call is aborted during, and runs nothing once the lock frees", async () => {
+    // The first command holds the workspace's lock, so the second waits for it.
+    const holder = await exec(["sleep", "100"], {
+      push: ["**"],
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    const controller = new AbortController();
+    const waiting = exec(
+      ["touch", "ran"],
+      { push: ["**"] },
+      { context: { signal: controller.signal } },
+    );
+    setTimeout(() => controller.abort(new Error("cancelled")), 200);
+    const started = Date.now();
+    await expect(waiting).rejects.toMatchObject({ name: "AbortError" });
+    expect(Date.now() - started).toBeLessThan(5000);
+    await holder.kill(9);
+    expect(await holder.exitCode).toBe(137);
+    // The abandoned session doesn't notice its input closing while it waits for the lock, so it
+    // takes the lock once the holder lets go. It then finds the host gone and exits, never
+    // starting the command.
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    await expect(fsp.access(path.join(h.ctr, "ran"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
   for (const reason of ["paused", "completed", "disposed"] as const) {
     it(`kills a command still running when its scope ends (${reason}), and forgets it`, async () => {
       const proc = await exec(["sleep", "100"], {
@@ -481,6 +520,20 @@ describe("codemode:exec through the bridge", () => {
     if ("error" in response) throw new Error(response.error.message);
     return response.result;
   };
+
+  it("cancelling the run while code waits on output() kills the command at once", async () => {
+    const bridge = bridgeFor(definitionOf(), memoryJournal().journal);
+    const spawned = await bridge.call("host/codemode:exec.exec", [["sleep", "100"], null]);
+    const object = "objects" in spawned ? spawned.objects?.[0] : undefined;
+    const pid = (object?.fields as { pid?: number } | undefined)?.pid ?? 0;
+    const waiting = bridge.call(`host/${object?.ref}.output`, []);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const started = Date.now();
+    await bridge.cancelAndDrain();
+    expect(Date.now() - started).toBeLessThan(5000);
+    expect(result(await waiting)).toMatchObject({ exitCode: 137 });
+    expect(() => process.kill(pid, 0)).toThrow(/ESRCH/);
+  });
 
   it("replays a command and its output without starting anything, then says it's gone", async () => {
     const memory = memoryJournal();

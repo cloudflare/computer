@@ -77,6 +77,38 @@ function abortError(): Error {
   return e;
 }
 
+/**
+ * Wait for a step that can't be stopped, such as a container coming up or the binary being
+ * installed, unless `signal` aborts first. The step carries on, so a later call can use it; once
+ * nobody is waiting for it, `discard` gets what it resolves with, to let go of.
+ */
+export function unlessAborted<T>(
+  step: Promise<T>,
+  signal: AbortSignal | undefined,
+  discard?: (value: T) => void,
+): Promise<T> {
+  if (signal === undefined) return step;
+  let waiting = true;
+  void step.then(
+    (value) => {
+      if (!waiting) discard?.(value);
+    },
+    () => undefined,
+  );
+  if (signal.aborted) {
+    waiting = false;
+    return Promise.reject(abortError());
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      waiting = false;
+      reject(abortError());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    void step.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+  });
+}
+
 function mapCwd(cwd: string | undefined, workspaceRoot: string, containerRoot: string): string {
   const rel = relativeCwd(cwd, workspaceRoot);
   if (rel === undefined) {
@@ -114,8 +146,14 @@ export async function remoteExec(
   const pushOwner = options.pushOwner === undefined ? user : checkUser(options.pushOwner);
   const id = config.id ?? `x${hex(crypto.getRandomValues(new Uint8Array(12)))}`;
 
-  const session = await SessionClient.start(config.target, agentPath, id);
   const signal = options.signal;
+  // The platform's exec() waits for a container that's still coming up, which can take as long as
+  // the container takes to start. A session that starts after the abort is ended straight away.
+  const session = await unlessAborted(
+    SessionClient.start(config.target, agentPath, id),
+    signal,
+    (late) => late.abort(),
+  );
   let started = false;
   let aborted = false;
   let exited = false;

@@ -22,7 +22,13 @@ import {
 import type { CodemodeModule } from "../runtime/codemode-module";
 import { unsafeToRepeat } from "../runtime/replay-safety";
 import type { WorkspaceModuleCallContext } from "../runtime/types";
-import { remoteExec, type RemoteExecOptions, type RemoteProcess, DEFAULT_AGENT_PATH } from "./exec";
+import {
+  remoteExec,
+  type RemoteExecOptions,
+  type RemoteProcess,
+  DEFAULT_AGENT_PATH,
+  unlessAborted,
+} from "./exec";
 import type { SyncFs } from "./fs";
 import { ensureRemoteExec, type RemoteExecBinaries } from "./install";
 import {
@@ -274,15 +280,35 @@ function arrayBuffer(bytes: Uint8Array): ArrayBuffer {
   return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
 }
 
-/** Read both pipes to the end, keeping their tails, then wait for the exit and the pull. */
-async function takeOutput(running: Running): Promise<RemoteExecOutput> {
+/**
+ * Read both pipes to the end, keeping their tails, then wait for the exit and the pull. If `signal`
+ * aborts first, because the run was cancelled or the call passed its deadline, nobody is left to
+ * read the output: the command is killed, which skips its pull, and this settles as soon as it has
+ * exited. A bridge that's cancelling a run waits for its calls to settle, so a call that waited for
+ * the command to exit on its own would hold the cancel up for as long as the command ran.
+ */
+async function takeOutput(running: Running, signal: AbortSignal): Promise<RemoteExecOutput> {
   if (running.outputTaken) throw new TypeError("exec: output() can only be called once");
   if (running.streamed)
     throw new TypeError(
       "exec: output() reads stdout and stderr, so it can't be called once either has been read",
     );
   running.outputTaken = true;
-  const { proc, fs, settings, id } = running;
+  const { proc } = running;
+  const kill = () => {
+    if (!running.exited) proc.abort();
+  };
+  if (signal.aborted) kill();
+  else signal.addEventListener("abort", kill, { once: true });
+  try {
+    return await readOutput(running);
+  } finally {
+    signal.removeEventListener("abort", kill);
+  }
+}
+
+/** Both pipes' tails, the exit code and the sync reports, once the command has exited. */
+async function readOutput({ proc, fs, settings, id }: Running): Promise<RemoteExecOutput> {
   const capture = async (
     stream: ReadableStream<Uint8Array> | undefined,
     which: string,
@@ -355,7 +381,7 @@ export function createExecModule(options: ExecModuleOptions): CodemodeModule {
       stderr: state.stderr ? readable(pipe("stderr")) : field(null),
       // After the pull, so its files are in the workspace by then.
       exitCode: promised(() => live().proc.exitCode),
-      output: async () => takeOutput(live()) as never,
+      output: async (_args, context) => takeOutput(live(), context.signal) as never,
       kill: async ([signal]) => {
         const number = signalOf(signal);
         live().proc.kill(number);
@@ -405,12 +431,23 @@ export function createExecModule(options: ExecModuleOptions): CodemodeModule {
         error.name = "AbortError";
         throw error;
       }
+      // Until it has started, the command is this call's: when the call is aborted, because the
+      // run was cancelled or the call passed its deadline, the start is given up, as an abort of
+      // code's own signal gives it up. Once it has started, its Process is what stops it.
+      const starting = new AbortController();
+      const giveUp = () => starting.abort(context.signal.reason);
+      if (context.signal.aborted) giveUp();
+      else context.signal.addEventListener("abort", giveUp, { once: true });
+      const signal =
+        execOptions.signal === undefined
+          ? starting.signal
+          : AbortSignal.any([execOptions.signal, starting.signal]);
       const fs = options.fs();
       const id = `x${context.callId.replace(/[^A-Za-z0-9]/g, "").slice(-40)}${Math.random().toString(36).slice(2, 8)}`;
       const run = async () =>
         remoteExec(
           {
-            target: await target(context),
+            target: await unlessAborted(target(context), signal),
             fs,
             agentPath,
             id,
@@ -420,26 +457,35 @@ export function createExecModule(options: ExecModuleOptions): CodemodeModule {
           },
           args,
           // A string's stream is made for each attempt, so unlike a caller's stream it can retry.
-          stdinText === undefined ? execOptions : { ...execOptions, stdin: textStream(stdinText) },
+          stdinText === undefined
+            ? { ...execOptions, signal }
+            : { ...execOptions, signal, stdin: textStream(stdinText) },
         );
+      const start = async (): Promise<RemoteProcess> => {
+        try {
+          return await run();
+        } catch (error) {
+          // A container replaced since the last install (a fresh image, a lost snapshot) no longer
+          // has the binary: forget that it was installed and try once more. Errors about the call
+          // itself (a bad option, a command that can't start, an abort) aren't retried. A stream
+          // passed as stdin can only be read once, so neither is a call that took one.
+          if (
+            error instanceof TypeError ||
+            (error instanceof Error && error.name === "AbortError") ||
+            (error instanceof RemoteExecError && error.code !== "session") ||
+            execOptions.stdin instanceof ReadableStream
+          ) {
+            throw error;
+          }
+          installed = undefined;
+          return await run();
+        }
+      };
       let proc: RemoteProcess;
       try {
-        proc = await run();
-      } catch (error) {
-        // A container replaced since the last install (a fresh image, a lost snapshot) no longer
-        // has the binary: forget that it was installed and try once more. Errors about the call
-        // itself (a bad option, a command that can't start, an abort) aren't retried. A stream
-        // passed as stdin can only be read once, so neither is a call that took one.
-        if (
-          error instanceof TypeError ||
-          (error instanceof Error && error.name === "AbortError") ||
-          (error instanceof RemoteExecError && error.code !== "session") ||
-          execOptions.stdin instanceof ReadableStream
-        ) {
-          throw error;
-        }
-        installed = undefined;
-        proc = await run();
+        proc = await start();
+      } finally {
+        context.signal.removeEventListener("abort", giveUp);
       }
       const entry: Running = {
         proc,
