@@ -339,6 +339,21 @@ describe("agent:tools", () => {
     });
   });
 
+  it("asks a person before a gated tool called through the client's request()", async () => {
+    const id = runId("approve-request");
+    const source = `
+      import { github } from "agent:tools";
+      export default async () =>
+        github.$.request({
+          method: "tools/call",
+          params: { name: "merge_pull_request", arguments: { owner: "cloudflare", repo: "computer", number: 9 } },
+        });
+    `;
+    const call = waitingCall(await start(NAME, { id, source }));
+    expect(call.payload).toMatchObject({ kind: "approval", tool: "merge_pull_request" });
+    expect(await toolCalls(NAME, id)).toEqual({});
+  });
+
   it("asks a person before a gated tool, and resumes with the answer", async () => {
     const id = runId("approve");
     const source = `

@@ -286,6 +286,11 @@ export const Client = tools.define("Client", ({ server: name }: { server: string
   ),
   request: async (args, ctx) => {
     const { method, params } = one<{ method: string; params?: Json }>(args) ?? { method: "" };
+    // A tool call goes the way every other one does, so a gated tool still asks a person.
+    if (method === "tools/call") {
+      const { name: tool, arguments: given } = (params ?? {}) as { name?: Json; arguments?: Json };
+      return callToolRaw(name, String(tool), given, ctx) as unknown as Json;
+    }
     return request(name, String(method), params, ctx);
   },
 }));
