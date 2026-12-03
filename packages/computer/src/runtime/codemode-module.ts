@@ -628,11 +628,22 @@ export function isCodemodeModule(module: unknown): module is CodemodeModule {
   );
 }
 
+type OlderDefinition = Omit<CodemodeModuleDefinition, "objects" | "errors"> &
+  Partial<Pick<CodemodeModuleDefinition, "objects" | "errors">>;
+
 /** A codemode module's definition, for the backend. */
 export function codemodeModuleDefinition(module: unknown): CodemodeModuleDefinition | undefined {
-  return isCodemodeModule(module)
-    ? (module as unknown as { [DEFINITION]: CodemodeModuleDefinition })[DEFINITION]
-    : undefined;
+  if (!isCodemodeModule(module)) return undefined;
+  // A module made by an older copy of this package has no objects or error classes.
+  const definition = (module as unknown as { [DEFINITION]: OlderDefinition })[DEFINITION];
+  if (definition.objects !== undefined && definition.errors !== undefined) {
+    return definition as CodemodeModuleDefinition;
+  }
+  return {
+    ...definition,
+    objects: definition.objects ?? [],
+    errors: definition.errors ?? new Map(),
+  };
 }
 
 /** What a defined object remembers about itself, or undefined for anything else. */

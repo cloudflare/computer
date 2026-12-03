@@ -3623,6 +3623,29 @@ describe("CodemodeBackend scoped contexts", () => {
     });
   }
 
+  it("serves a codemode module made by an older copy of the package", async () => {
+    // What createCodemodeModule() made before modules could export objects and error
+    // classes: the same registered symbols, and a definition without either.
+    const older = {
+      exports: Object.freeze(["run"]),
+      [Symbol.for("@cloudflare/computer/codemode-module")]: true,
+      [Symbol.for("@cloudflare/computer/codemode-module-definition")]: {
+        owner: {},
+        functions: { run: async () => "ran" },
+        kinds: new Map(),
+        contexts: [],
+      },
+    } as unknown as WorkspaceModule;
+    const responses: unknown[] = [];
+    const workspace = open(
+      { calls: ["host/codemode:test.run"], responses },
+      { "codemode:test": older },
+    );
+
+    expect((await (await start(workspace)).result()).exitCode).toBe(0);
+    expect(responses).toEqual([expect.objectContaining({ result: "ran" })]);
+  });
+
   it("keeps what an instance logs whole when it fits the run's output limit", async () => {
     const workspace = open(
       { calls: ["host/codemode:test.run"], stdout: "123456" },
