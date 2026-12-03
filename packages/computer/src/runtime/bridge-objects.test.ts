@@ -26,6 +26,7 @@ import {
   type WorkspaceModuleScopeEnd,
 } from "./codemode-module";
 import { unsafeToRepeat } from "./replay-safety";
+import type { WorkspaceModuleCallContext } from "./types";
 
 const OBJECT_MARKER = "\u0000codemode";
 
@@ -1006,6 +1007,57 @@ describe("WorkspaceRuntimeBridge iterators that aren't safe to repeat", () => {
       "The execution was interrupted while codemode:tools#export-queue:0.@next:messages was running, which isn't safe to repeat.",
     );
     expect(reads).toEqual([0]);
+  });
+
+  it("runs an unsafe next() that answered again and then asked a person, once it's answered", async () => {
+    const reads: number[] = [];
+    const tools = createCodemodeModule();
+    const Gated = tools.define("Gated", () => ({
+      pages: iterable<{ n: number }, unknown>({
+        start: () => ({ n: 0 }),
+        next: unsafeToRepeat(async ({ n }: { n: number }, ctx: WorkspaceModuleCallContext) => {
+          reads.push(n);
+          await new Promise((resolve) => setTimeout(resolve, 300));
+          return { value: await ctx.interrupt({ page: n }), state: { n: n + 1 } };
+        }) as never,
+      }),
+    }));
+    const module = tools.module({ gated: Gated({}) });
+    const gated = "host/codemode:tools#export-gated:0";
+    const memory = memoryJournal();
+    const answers = new Map<number, unknown>();
+    const asked: number[] = [];
+    const journal: BridgeJournal = {
+      ...memory.journal,
+      begin(name, args) {
+        const step = memory.journal.begin(name, args);
+        return step.kind === "live" && answers.has(step.seq)
+          ? { ...step, rerun: false, answer: { value: answers.get(step.seq) } }
+          : step;
+      },
+      interrupt(seq) {
+        asked.push(seq);
+        return 0;
+      },
+    };
+    const first = setup(module, { journal, maxCallDurationMs: 200 }).bridge;
+    const { iterator: id } = result(await first.call(`${gated}.@iter:pages`, [])) as {
+      iterator: string;
+    };
+    expect(result(await first.call(`${gated}.@next:pages`, [id]))).toEqual({ again: true });
+    void first.call(`${gated}.@next:pages`, [id]);
+    await vi.waitFor(() => expect(asked).toEqual([3]));
+
+    answers.set(3, "approved");
+    memory.restart();
+    const second = setup(module, { journal, maxCallDurationMs: 200 }).bridge;
+    result(await second.call(`${gated}.@iter:pages`, []));
+    result(await second.call(`${gated}.@next:pages`, [id]));
+    let answer = result(await second.call(`${gated}.@next:pages`, [id]));
+    while ((answer as { again?: boolean }).again === true) {
+      answer = result(await second.call(`${gated}.@next:pages`, [id]));
+    }
+    expect(answer).toEqual({ value: "approved" });
   });
 
   it("runs an unsafe next() again after one that answered again, then failed", async () => {

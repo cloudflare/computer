@@ -1236,7 +1236,9 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
     if (entry.pending === undefined) {
       // Read with the state the last answer gave, journaled or live.
       const { next: read } = iterator();
-      refuseRerun(read, rerun || entry.unfinished === true);
+      // A call that brings a person's answer runs the read again to give it to it, as an
+      // interrupted method runs again.
+      refuseRerun(read, rerun || (entry.unfinished === true && entry.answer === undefined));
       const { state } = entry;
       // Set before the scoped contexts are added: spreading their getters would start them all.
       const ctx = this.#memberContext(specifier, runtime, {
