@@ -110,15 +110,23 @@ async function program(host: Host) {
   if (object === undefined) throw new Error("start returned no object");
   const ref = object.ref;
   const waited = value(await host.call(`host/${ref}.wait`, []));
-  let exit = value(await host.call(`host/${ref}.@await:exitCode`, []));
-  while (exit.done === false) exit = value(await host.call(`host/${ref}.@await:exitCode`, []));
+  // As the isolate does, a promise or a stream read says how many bytes code has read from
+  // each of the object's streams.
+  const received: Record<string, number> = {};
+  const delivered = () => ({ delivered: { ...received }, cancelled: [] });
+  let exit = value(await host.call(`host/${ref}.@await:exitCode`, [delivered()]));
+  while (exit.done === false) {
+    exit = value(await host.call(`host/${ref}.@await:exitCode`, [delivered()]));
+  }
   const decoder = new TextDecoder();
   let stdout = "";
   for (;;) {
-    const read = value(await host.call(`host/${ref}.@read:stdout`, []));
+    const read = value(await host.call(`host/${ref}.@read:stdout`, [delivered()]));
     if (read.again === true) continue;
     if (read.done === true) break;
-    stdout += decoder.decode(read.chunk as Uint8Array);
+    const chunk = read.chunk as Uint8Array;
+    received.stdout = (received.stdout ?? 0) + chunk.byteLength;
+    stdout += decoder.decode(chunk);
   }
   const failure = (await host.call("host/codemode:jobs.fail", [])).error;
   const answer = value(await host.call("host/codemode:test.approve", ["deploy"]));
