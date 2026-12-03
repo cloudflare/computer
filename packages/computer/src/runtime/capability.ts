@@ -115,9 +115,7 @@ export class WorkspaceRuntimeCapability {
   }
 
   async lstat(path: string) {
-    const resolved = this.resolve(path);
-    await this.#assertSafeComponents(resolved, false, true);
-    return this.#fs.lstat(resolved);
+    return this.#fs.lstat(await this.#resolveSafe(path, false, true));
   }
 
   async exists(path: string) {
@@ -131,9 +129,7 @@ export class WorkspaceRuntimeCapability {
   }
 
   async readlink(path: string) {
-    const resolved = this.resolve(path);
-    await this.#assertSafeComponents(resolved, false, true);
-    return this.#fs.readlink(resolved);
+    return this.#fs.readlink(await this.#resolveSafe(path, false, true));
   }
 
   async readdir(path = ".") {
@@ -206,7 +202,14 @@ export class WorkspaceRuntimeCapability {
 
   async rm(path: string, options?: { recursive?: boolean; force?: boolean }) {
     this.#requireWrite();
-    return this.#fs.rm(await this.#resolveSafe(path, options?.force === true), options);
+    // A symbolic link as the last component is the entry to remove,
+    // not a path to follow: rm deletes the link and leaves its target.
+    // A path ending in "/", "." or ".." names a directory reached
+    // through the link, even when resolving it lands on the link, so a
+    // link there is followed, and refused, like any other.
+    const last = path.split("/").at(-1);
+    const namesEntry = last !== "" && last !== "." && last !== "..";
+    return this.#fs.rm(await this.#resolveSafe(path, options?.force === true, namesEntry), options);
   }
 
   async chmod(path: string, mode: number) {
@@ -245,9 +248,9 @@ export class WorkspaceRuntimeCapability {
     return resolved;
   }
 
-  async #resolveSafe(path: string, allowMissing = false) {
+  async #resolveSafe(path: string, allowMissing = false, allowFinalSymlink = false) {
     const resolved = this.resolve(path);
-    await this.#assertSafeComponents(resolved, allowMissing);
+    await this.#assertSafeComponents(resolved, allowMissing, allowFinalSymlink);
     return resolved;
   }
 

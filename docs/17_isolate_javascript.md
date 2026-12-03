@@ -197,6 +197,14 @@ modules: {
 }
 ```
 
+A second argument narrows the mark to some calls: given the call's arguments, it says whether this
+one is unsafe, and throwing counts as yes. `codemode:exec`'s `exec` uses it, since only commands that
+can't [reattach](./20_remote_exec.md#surviving-restarts) are unsafe to start twice:
+
+```ts
+send: unsafeToRepeat(sendMessage, ([message]) => message.idempotencyKey === undefined),
+```
+
 ### Waiting for an answer
 
 A host module function can pause a replayable run until someone answers, for example to approve an action. Like replay, this is experimental. The code being run just calls the function and gets its result, however long the answer takes:
@@ -351,7 +359,7 @@ await fs.writeFile("/workspace/output.txt", text.toUpperCase());
 
 Supported promise APIs are `readFile`, `writeFile`, `mkdir`, `rm`, `chmod`, `symlink`, `readlink`, `readdir`, `stat`, `lstat`, `access`, and `open`. `readFile` returns bytes when encoding is omitted and supports `"utf8"` / `"utf-8"` for text; other encodings are rejected. `writeFile` supports the default `"w"` flag and exclusive `"wx"`; other Node flags are rejected, and—as in Node—the parent directory must already exist. Relative symlink targets are preserved by `readlink`, while reads and writes through symlinks are rejected by the Workspace confinement boundary. Synchronous and callback-style Node filesystem APIs are intentionally unavailable because every operation crosses the isolate-to-Workspace capability boundary.
 
-Path confinement rejects lexical escapes and every symlink component before an operation. These checks are not an atomic inode-style “resolve beneath root” primitive: do not treat one isolate capability as a security boundary against a separate, more privileged principal concurrently replacing paths in the same mutable Workspace. Deployments requiring that adversarial concurrency need a future transactional DOFS primitive or separate Workspace identities.
+Path confinement rejects lexical escapes and every symlink component before an operation, except a symlink as the last component of `lstat`, `readlink`, and `rm`, which act on the link itself: `rm` deletes a link, dangling or not, and leaves its target. These checks are not an atomic inode-style “resolve beneath root” primitive: do not treat one isolate capability as a security boundary against a separate, more privileged principal concurrently replacing paths in the same mutable Workspace. Deployments requiring that adversarial concurrency need a future transactional DOFS primitive or separate Workspace identities.
 
 #### Large files
 

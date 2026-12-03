@@ -153,6 +153,7 @@ export {
   type CodemodeIterableMember,
   type CodemodeIterable,
   type CodemodeMember,
+  type CodemodeMemberInfo,
   type CodemodeMemberKind,
   type CodemodeModule,
   type CodemodeModuleBuilder,

@@ -1,8 +1,9 @@
-// A run interrupted under @cloudflare/computer 0.11 resumes on this code.
+// A run interrupted under REPLAY_VERSION 3's first code resumes on this
+// code.
 //
-// The fixture is the Workspace database of a run started by 0.11's code
-// (commit 4a304c4 on main), stopped while it waits for an answer: its
-// saved start, with 0.11's generated modules, and its journal of a
+// The fixture is the Workspace database of a run started by that code
+// (commit 1bde75c on main), stopped while it waits for an answer: its
+// saved start, with that code's generated modules, and its journal of a
 // codemode object call, a promised() member, a readable() stream and a
 // rich error. To write it again, copy this file into a checkout of that
 // commit and run it there with WRITE_REPLAY_FIXTURE=1.
@@ -19,7 +20,7 @@ import { CodemodeBackend } from "./codemode";
 import { loadResume } from "./journal";
 import { internalModuleSources } from "./module-graph";
 
-const FIXTURE = new URL("./fixtures/replay-0.11.json", import.meta.url);
+const FIXTURE = new URL("./fixtures/replay-v3.json", import.meta.url);
 
 interface Fixture {
   readonly writtenAt: number;
@@ -90,7 +91,7 @@ function modules() {
   };
 }
 
-// The calls 0.11's isolate makes for this program, in order:
+// The calls that code's isolate makes for this program, in order:
 //
 //   const proc = await start("build");
 //   const waited = await proc.wait();
@@ -201,7 +202,7 @@ function restore(fixture: Fixture): SQLiteTestStorage {
   return storage;
 }
 
-describe("a run interrupted under 0.11", () => {
+describe("a run interrupted under REPLAY_VERSION 3's first code", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     counts.clear();
@@ -242,7 +243,7 @@ describe("a run interrupted under 0.11", () => {
     await first.close();
   });
 
-  it("resumes on this code, answering what 0.11 journaled from the journal", async () => {
+  it("resumes on this code, answering what it journaled from the journal", async () => {
     const fixture = JSON.parse(readFileSync(FIXTURE, "utf8")) as Fixture;
     const storage = restore(fixture);
     // As if it resumed soon after it stopped, so its timeout hasn't passed.
@@ -250,7 +251,7 @@ describe("a run interrupted under 0.11", () => {
     const offset = fixture.writtenAt + 1000 - now();
     vi.spyOn(Date, "now").mockImplementation(() => now() + offset);
 
-    // The run keeps the modules 0.11 generated for it, which are older
+    // The run keeps the modules that code generated for it, which are older
     // than this code's.
     const saved = loadResume(new Database(storage), "codemode", "run")?.start.modules as
       | Record<string, unknown>
@@ -284,7 +285,7 @@ describe("a run interrupted under 0.11", () => {
       },
     });
     expect(loaded[0]?.["workspace-capabilities.js"]).toBe(savedCapabilities);
-    // Every call before the wait came from 0.11's journal. Only the wait
+    // Every call before the wait came from that code's journal. Only the wait
     // ran again, to take its answer, and the call after it ran live.
     expect(Object.fromEntries(counts)).toEqual({ approve: 1, "wait build": 1 });
     await resumed.close();
