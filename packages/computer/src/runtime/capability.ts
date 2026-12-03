@@ -204,9 +204,11 @@ export class WorkspaceRuntimeCapability {
     this.#requireWrite();
     // A symbolic link as the last component is the entry to remove,
     // not a path to follow: rm deletes the link and leaves its target.
-    // A path ending in "/" or "/." names the directory a link points at,
-    // so a link there is followed, and refused, like any other.
-    const namesEntry = !/\/\.?$/.test(path);
+    // A path ending in "/", "." or ".." names a directory reached
+    // through the link, even when resolving it lands on the link, so a
+    // link there is followed, and refused, like any other.
+    const last = path.split("/").at(-1);
+    const namesEntry = last !== "" && last !== "." && last !== "..";
     return this.#fs.rm(await this.#resolveSafe(path, options?.force === true, namesEntry), options);
   }
 
