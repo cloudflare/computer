@@ -204,7 +204,10 @@ export class WorkspaceRuntimeCapability {
     this.#requireWrite();
     // A symbolic link as the last component is the entry to remove,
     // not a path to follow: rm deletes the link and leaves its target.
-    return this.#fs.rm(await this.#resolveSafe(path, options?.force === true, true), options);
+    // A path ending in "/" or "/." names the directory a link points at,
+    // so a link there is followed, and refused, like any other.
+    const namesEntry = !/\/\.?$/.test(path);
+    return this.#fs.rm(await this.#resolveSafe(path, options?.force === true, namesEntry), options);
   }
 
   async chmod(path: string, mode: number) {

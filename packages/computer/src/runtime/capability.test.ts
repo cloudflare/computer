@@ -190,6 +190,12 @@ describe("WorkspaceRuntimeCapability", () => {
     await expect(workspace.rm("dirlink/kept.txt")).rejects.toThrow(
       "cannot traverse symbolic link /workspace/dirlink",
     );
+    // A trailing "/" or "/." names the directory the link points at, not the link.
+    for (const path of ["dirlink/", "dirlink/.", "dirlink//", "dirlink/./"]) {
+      await expect(workspace.rm(path, { recursive: true })).rejects.toThrow(
+        "cannot traverse symbolic link /workspace/dirlink",
+      );
+    }
     await workspace.rm("dangling");
     await workspace.rm("dirlink", { recursive: true, force: true });
 
