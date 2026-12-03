@@ -2,6 +2,52 @@
 
 ## 0.11.5
 
+This release focuses on **long-running codemode and remote-exec workloads**, plus richer codemode host modules. Waiting codemode runs can now detach and reattach cleanly, let their Durable Object leave memory while paused, and survive restarts when running container commands with `remote-exec`. Codemode modules can also export objects, dynamic fallbacks, callable namespaces, replayable iterators, error classes, and a root module named after your scheme.
+
+### Highlights
+
+- **Richer codemode modules:** `createCodemodeModule()` can now export objects directly alongside functions, nest objects inside `field()` values (such as `server.$.describe()`), answer runtime keys with `[fallback]`, define functions that also carry methods with `callable()` (such as `resources.list()` and `resources.list.all()`), and return replayable async iterators with `iterable()`. `codemodeError()` declares shared `Error` subclasses that code can import and test with `instanceof`, whichever host module threw them. `CodemodeBackend` can also serve a root host module named after its `scheme` (such as `import { help } from "agent"`), and source modules can pass `{ source, description }` so the model sees what they offer. Experimental. See [Codemode modules](https://github.com/cloudflare/computer/blob/main/docs/17_isolate_javascript.md#codemode-modules) and [Root module](https://github.com/cloudflare/computer/blob/main/docs/17_isolate_javascript.md#root-module).
+- **Remote exec commands survive Durable Object restarts:** Commands started through `createExecModule()` and `remoteExec()` now run under a keeper process in the container and survive deploys or restarts of either the container's Durable Object or (for replayable runs) the Workspace's Durable Object. Output streams resume at the exact byte offset already read, and `ExecSandbox` waits for kept commands before snapshotting or re-routing egress. `unsafeToRepeat()` also now accepts a predicate so host functions can mark only specific calls unsafe to repeat. See [Surviving restarts](https://github.com/cloudflare/computer/blob/main/docs/20_remote_exec.md#surviving-restarts).
+- **Detaching and reattaching codemode runs:** `CodemodeBackend` takes an experimental `onDetachedExit` callback, paired with `workspace.runtime.detachExec()` and `workspace.runtime.attachExec()`, so an agent does not have to stay blocked on a run waiting for human approval. The `exec` tool accepts `detach: true` or `{ afterMs }` to return early once a waiting run pauses (or runs past `afterMs`), and `detach: { reattach: "same-call" }` for hosts that keep the model's tool call open and repeat it until the run finishes, keeping the full result and output until the call returns (`keepUntilAttached: true`). See [Detaching](https://github.com/cloudflare/computer/blob/main/docs/05_runtime_interface.md#detaching) and the [`exec` tool detaching guide](https://github.com/cloudflare/computer/blob/main/docs/09_tool_interface.md#detaching).
+- **Pause and resume lifecycle, plus Durable Object eviction:** Paused or killed codemode runs now close out pending isolate calls once released, so a waiting run no longer holds its Durable Object in memory for up to 15 minutes. `CodemodeBackend` adds `onPaused` and `onResumed` callbacks, and `runtime.pending()` entries now include a `paused` boolean so you know when it is safe to release resources serving host calls and when to wake them back up. See [Waiting for an answer](https://github.com/cloudflare/computer/blob/main/docs/17_isolate_javascript.md#waiting-for-an-answer).
+- **Fixes and polish:**
+  - `codemode:exec`'s `output()` kills the command when its call is aborted, and `exec()` stops waiting on container startup, binary install, or workspace locks when aborted, so canceling a run no longer hangs on stuck commands.
+  - Commands run through a routed `outbound` egress now receive the egress CA environment variables (such as `NODE_EXTRA_CA_CERTS`), so `npm`, `pnpm`, and Node scripts trust routed HTTPS instead of failing with `SELF_SIGNED_CERT_IN_CHAIN`.
+  - Codemode's `node:fs` `rm` can delete a symbolic link (dangling or not) when it is the final path component, while still refusing symlinks earlier in the path.
+  - The `exec` tool declares `input` as a plain object without a recursive `$ref` (which some model providers reject), while still validating finite JSON values at runtime.
+  - `codemode:artifacts` tells code to strip the `?expires=` suffix and pass tokens in an `Authorization` header with `codemode:git` instead of saving tokens into `.git/config`, and `codemode:browser`'s screenshot example now uses JPEG so full-window screenshots stay under the 1 MiB host-call limit.
+
+### Upgrading
+
+1. **Rebuild container images that bake in `remote-exec` (protocol 2).** `remote-exec` moved from protocol 1 to protocol 2 so commands can survive Durable Object restarts.
+   - If your Worker passes `binaries` (for example with `@cloudflare/computer/vite`'s `remoteExec()` or `bundledRemoteExec()`), the Worker carries the new binary and replaces the older one in the container automatically.
+   - If your Dockerfile copies `remote-exec` into the image, rebuild the image from the matching `ghcr.io/cloudflare/computer-remote-exec` tag before deploying. Until then, `createExecModule()` and `remoteExec()` refuse the protocol 1 binary.
+
+   ```diff
+   - COPY --from=ghcr.io/cloudflare/computer-remote-exec:0.11.4 /remote-exec /usr/local/bin/remote-exec
+   + COPY --from=ghcr.io/cloudflare/computer-remote-exec:0.11.5 /remote-exec /usr/local/bin/remote-exec
+   ```
+
+   While updating your container image, make sure PID 1 is an init process such as `tini` or `docker-init` so exited keeper processes are reaped instead of accumulating as zombies. If you use `ContainerExec` directly (instead of `ExecSandbox` or `executor()`) with a custom `agentPath` or `outbound` egress, pass `agentPath` and a `routeStore` so a restarted Durable Object can see kept commands and remember its egress route.
+
+2. **Expect in-flight or waiting replayable `CodemodeBackend` runs from `0.11.4` to fail on deploy.** `REPLAY_VERSION` bumped from 2 to 3 because the isolate now sends stream byte counts and canceled stream names on `readable()` and `promised()` calls. Any `onInterrupt: "replay"` run that started on `0.11.4` or earlier and tries to resume after you deploy this release fails with `"Execution was interrupted and can't resume, because the JavaScript runtime changed since it started."` Let waiting runs finish before deploying if you need them to survive the rollout.
+
+3. **Narrow `ExecToolOutput` by checking `"exitCode" in output`.** `ExecToolOutput` gained a third shape for detached runs (`{ executionId, status: "waiting" | "running" | "ended", stdout, stderr, waiting?, note }`), which has neither `error` nor `exitCode`. TypeScript code that checked `!("error" in output)` and then read `output.exitCode` will fail to compile.
+
+   ```diff
+   - if ("error" in output) return handleError(output);
+   + if (!("exitCode" in output)) return handleNonFinal(output);
+     console.log(output.exitCode);
+   ```
+
+4. **Add `paused` to hand-built `WorkspaceRuntimePendingCall` values.** `WorkspaceRuntimePendingCall` now has a required `paused: boolean` property. Update tests or custom backends that build pending-call objects or fake `runtime.pending()` responses by hand.
+
+5. **Check stricter codemode module and object rules.**
+   - Exporting a plain `Error` subclass (one not created with `codemodeError()`) from a host module now throws when constructing the module or backend. Declare shared error classes with `codemodeError()` instead.
+   - Source modules passed as `{ source, description }` now throw if they include any other keys.
+   - Codemode objects and their functions are now read-only in isolate code: setting, defining, or deleting a property throws a `TypeError`.
+   - `getExec()` now rejects with `EEXEC_BUSY` immediately when a run is at `maxExecutionSubscribers`, rather than returning a stream that errors on its first read.
+
 ### Patch Changes
 
 - [#346](https://github.com/cloudflare/computer/pull/346) `codemode:artifacts` tells code to clone and push with a token in a header, as [the docs](https://github.com/cloudflare/computer/blob/main/docs/17_isolate_javascript.md#codemodeartifacts) do, rather than calling `share()`'s URL clone-ready: git saves a clone's URL, token and all, in `.git/config`. ([`5054981`](https://github.com/cloudflare/computer/commit/5054981b3e35d79379a19a8607f2ccef858ed653)) - Thanks [@scuffi](https://github.com/scuffi)
