@@ -338,7 +338,7 @@ describe("codemode:exec", () => {
     expect(out.sync.pulled.status).toBe("skipped");
   });
 
-  it("exec() gives up on a start its call is aborted during, and leaves nothing running", async () => {
+  it("exec() gives up on a start its call is aborted during, and runs nothing once the lock frees", async () => {
     // The first command holds the workspace's lock, so the second waits for it.
     const holder = await exec(["sleep", "100"], {
       push: ["**"],
@@ -346,13 +346,22 @@ describe("codemode:exec", () => {
       stderr: "ignore",
     });
     const controller = new AbortController();
-    const waiting = exec(["true"], { push: ["**"] }, { context: { signal: controller.signal } });
+    const waiting = exec(
+      ["touch", "ran"],
+      { push: ["**"] },
+      { context: { signal: controller.signal } },
+    );
     setTimeout(() => controller.abort(new Error("cancelled")), 200);
     const started = Date.now();
     await expect(waiting).rejects.toMatchObject({ name: "AbortError" });
     expect(Date.now() - started).toBeLessThan(5000);
     await holder.kill(9);
     expect(await holder.exitCode).toBe(137);
+    // The abandoned session doesn't notice its input closing while it waits for the lock, so it
+    // takes the lock once the holder lets go. It then finds the host gone and exits, never
+    // starting the command.
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    await expect(fsp.access(path.join(h.ctr, "ran"))).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   for (const reason of ["paused", "completed", "disposed"] as const) {
