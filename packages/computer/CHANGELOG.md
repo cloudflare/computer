@@ -1,5 +1,55 @@
 # @cloudflare/computer
 
+## 0.11.5
+
+### Patch Changes
+
+- [#346](https://github.com/cloudflare/computer/pull/346) `codemode:artifacts` tells code to clone and push with a token in a header, as [the docs](https://github.com/cloudflare/computer/blob/main/docs/17_isolate_javascript.md#codemodeartifacts) do, rather than calling `share()`'s URL clone-ready: git saves a clone's URL, token and all, in `.git/config`. ([`5054981`](https://github.com/cloudflare/computer/commit/5054981b3e35d79379a19a8607f2ccef858ed653)) - Thanks [@scuffi](https://github.com/scuffi)
+
+- [#354](https://github.com/cloudflare/computer/pull/354) Added `workspace.runtime.attachExec(id)` to reattach to a detached run. Also added `exec: { detach: { reattach: "same-call" } }` for hosts that reattach without exposing detaching to the model. For a same-call run, `detachExec(id, { keepUntilAttached: true })` keeps the run if it ends while the host is away, so repeating the call returns its result. See [Detaching](https://github.com/cloudflare/computer/blob/main/docs/05_runtime_interface.md#detaching). ([`748c037`](https://github.com/cloudflare/computer/commit/748c0378d55a5ee6d76425a2a2a18656264059d5)) - Thanks [@ben-reitz](https://github.com/ben-reitz)
+
+- [#337](https://github.com/cloudflare/computer/pull/337) Show `codemode:browser`'s screenshot example as a JPEG, since a PNG of a whole window is often over the 1 MiB one call can return. ([`62f23d7`](https://github.com/cloudflare/computer/commit/62f23d7eb5678c29b40311dc579c72e5d8a57694)) - Thanks [@ben-reitz](https://github.com/ben-reitz)
+
+- [#357](https://github.com/cloudflare/computer/pull/357) `callable()` makes a codemode object member that code calls as a function with methods of its own, such as `resources.list()` and `resources.list.all()`. See [Callable members](https://github.com/cloudflare/computer/blob/main/docs/17_isolate_javascript.md#callable-members). ([`e29d265`](https://github.com/cloudflare/computer/commit/e29d265d0fae24d7028dd96ed95efb6ef3e50373)) - Thanks [@aron-cf](https://github.com/aron-cf)
+
+- [#322](https://github.com/cloudflare/computer/pull/322) `CodemodeBackend` takes an experimental `onDetachedExit`, and `workspace.runtime.detachExec(id)` leaves an exec running with nothing waiting on it, so its exit goes to `onDetachedExit`, saved with the exit and delivered again after a restart or from `runtime.recover()`; see [Detaching](https://github.com/cloudflare/computer/blob/main/docs/05_runtime_interface.md#detaching). ([`018545e`](https://github.com/cloudflare/computer/commit/018545e5e800f7e3ba2b47308ec32a56404ebf4c)) - Thanks [@scuffi](https://github.com/scuffi)
+
+- [#357](https://github.com/cloudflare/computer/pull/357) Add `codemodeError()`, which declares an error class that codemode modules export and code tests with `instanceof`, whichever host module threw it. See [Error classes](https://github.com/cloudflare/computer/blob/main/docs/17_isolate_javascript.md#error-classes). ([`e29d265`](https://github.com/cloudflare/computer/commit/e29d265d0fae24d7028dd96ed95efb6ef3e50373)) - Thanks [@aron-cf](https://github.com/aron-cf)
+
+- [#357](https://github.com/cloudflare/computer/pull/357) A codemode module can export objects beside its functions, and an object can answer any key with a `fallback`, such as a tool name only known at run time. See [Exported objects](https://github.com/cloudflare/computer/blob/main/docs/17_isolate_javascript.md#exported-objects). ([`e29d265`](https://github.com/cloudflare/computer/commit/e29d265d0fae24d7028dd96ed95efb6ef3e50373)) - Thanks [@aron-cf](https://github.com/aron-cf)
+
+- [#357](https://github.com/cloudflare/computer/pull/357) A codemode object's `field()` can hold other objects from the same module, which code reads as objects of their own, such as `server.$.describe()`. See [Fields, promises and streams](https://github.com/cloudflare/computer/blob/main/docs/17_isolate_javascript.md#fields-promises-and-streams). ([`e29d265`](https://github.com/cloudflare/computer/commit/e29d265d0fae24d7028dd96ed95efb6ef3e50373)) - Thanks [@aron-cf](https://github.com/aron-cf)
+
+- [#352](https://github.com/cloudflare/computer/pull/352) Added an `onPaused` hook on `CodemodeBackend` and a `paused` flag on `runtime.pending()` entries. They report when a waiting run finishes releasing its isolate. See [Waiting for an answer](https://github.com/cloudflare/computer/blob/main/docs/17_isolate_javascript.md#waiting-for-an-answer). ([`20e5323`](https://github.com/cloudflare/computer/commit/20e5323a2bfc31fc1e865fab3f5c930fb96dbcef)) - Thanks [@ben-reitz](https://github.com/ben-reitz)
+
+- [#351](https://github.com/cloudflare/computer/pull/351) Paused or killed codemode runs no longer hold their Durable Object in memory for up to 15 minutes. See [Waiting for an answer](https://github.com/cloudflare/computer/blob/main/docs/17_isolate_javascript.md#waiting-for-an-answer). ([`0465362`](https://github.com/cloudflare/computer/commit/046536239cffad282e1b9fc603603f5eff8bee31)) - Thanks [@ben-reitz](https://github.com/ben-reitz)
+
+- [#353](https://github.com/cloudflare/computer/pull/353) Added an `onResumed` hook on `CodemodeBackend`. It fires when a paused run starts again after its waiting calls get answers. See [Waiting for an answer](https://github.com/cloudflare/computer/blob/main/docs/17_isolate_javascript.md#waiting-for-an-answer). ([`d6362c2`](https://github.com/cloudflare/computer/commit/d6362c2003cd33dc6853612dae60563118fa9770)) - Thanks [@ben-reitz](https://github.com/ben-reitz)
+
+- [#356](https://github.com/cloudflare/computer/pull/356) Codemode's `node:fs` `rm` deletes a symbolic link, dangling or not, instead of failing with "cannot traverse symbolic link"; a link earlier in the path is still refused. See [Built-in filesystem](https://github.com/cloudflare/computer/blob/main/docs/17_isolate_javascript.md#built-in-filesystem). ([`1bde75c`](https://github.com/cloudflare/computer/commit/1bde75c922e988f8a24287d1a2e5bfce8f64dfb9)) - Thanks [@aron-cf](https://github.com/aron-cf)
+
+- [#357](https://github.com/cloudflare/computer/pull/357) After a rollback to an earlier version, a replayable run started on this one fails a call it makes to an exported object, a fallback, a callable member or an iterator with an error code can catch, `Unknown codemode object` or `Unknown Workspace host module call`, rather than diverging. See [How replay works](https://github.com/cloudflare/computer/blob/main/docs/17_isolate_javascript.md#how-replay-works). ([`e29d265`](https://github.com/cloudflare/computer/commit/e29d265d0fae24d7028dd96ed95efb6ef3e50373)) - Thanks [@aron-cf](https://github.com/aron-cf)
+
+- [#357](https://github.com/cloudflare/computer/pull/357) `CodemodeBackend` serves one host module named the scheme itself, such as `agent`, which code imports as `import { help } from "agent"`. See [Root module](https://github.com/cloudflare/computer/blob/main/docs/17_isolate_javascript.md#root-module). ([`e29d265`](https://github.com/cloudflare/computer/commit/e29d265d0fae24d7028dd96ed95efb6ef3e50373)) - Thanks [@aron-cf](https://github.com/aron-cf)
+
+- [#357](https://github.com/cloudflare/computer/pull/357) A `CodemodeBackend` source module can be `{ source, description }`, and the backend's description shows `description` for it. See [Source modules](https://github.com/cloudflare/computer/blob/main/docs/17_isolate_javascript.md#source-modules). ([`e29d265`](https://github.com/cloudflare/computer/commit/e29d265d0fae24d7028dd96ed95efb6ef3e50373)) - Thanks [@aron-cf](https://github.com/aron-cf)
+
+- [#357](https://github.com/cloudflare/computer/pull/357) `iterable()` makes a codemode object member that returns an async iterator of values, one journaled host call per `next()`, which a resumed run continues from its last journaled state. See [Value iterators](https://github.com/cloudflare/computer/blob/main/docs/17_isolate_javascript.md#value-iterators). ([`e29d265`](https://github.com/cloudflare/computer/commit/e29d265d0fae24d7028dd96ed95efb6ef3e50373)) - Thanks [@aron-cf](https://github.com/aron-cf)
+
+- [#354](https://github.com/cloudflare/computer/pull/354) The `exec` tool's `detach` now waits until a waiting run has paused. ([`748c037`](https://github.com/cloudflare/computer/commit/748c0378d55a5ee6d76425a2a2a18656264059d5)) - Thanks [@ben-reitz](https://github.com/ben-reitz)
+
+- [#322](https://github.com/cloudflare/computer/pull/322) The `exec` tool takes an experimental `detach: true`, or `{ afterMs }`, that returns once a run waits for an answer, or has gone on that long, with its `executionId` and output so far, and leaves it running for its backend's `onDetachedExit`; see [Detaching](https://github.com/cloudflare/computer/blob/main/docs/09_tool_interface.md#detaching). ([`018545e`](https://github.com/cloudflare/computer/commit/018545e5e800f7e3ba2b47308ec32a56404ebf4c)) - Thanks [@scuffi](https://github.com/scuffi)
+
+- [#344](https://github.com/cloudflare/computer/pull/344) The `exec` tool declares `input` as a plain object, with no `$ref` into a definitions section, and still checks its values are JSON. ([`f27057b`](https://github.com/cloudflare/computer/commit/f27057b04a6481e4115072a072833e431d45487f)) - Thanks [@scuffi](https://github.com/scuffi)
+
+- [#358](https://github.com/cloudflare/computer/pull/358) `codemode:exec`'s `output()` now kills the command when its call is aborted, so cancelling a run no longer waits for its commands to exit on their own. ([`cddfc32`](https://github.com/cloudflare/computer/commit/cddfc32060b4fde4b3d58de75e7e9e02de0cf6e5)) - Thanks [@aron-cf](https://github.com/aron-cf)
+
+- [#355](https://github.com/cloudflare/computer/pull/355) Commands run with `createExecModule()` and `remoteExec()` now outlive a restart of the Durable Objects they run through; see [Surviving restarts](https://github.com/cloudflare/computer/blob/main/docs/20_remote_exec.md#surviving-restarts). ([`b7d61b7`](https://github.com/cloudflare/computer/commit/b7d61b7a812715b817568b0060ea43dd2eb742f2)) - Thanks [@scuffi](https://github.com/scuffi)
+
+- [#343](https://github.com/cloudflare/computer/pull/343) Commands run with an `outbound` now get the egress CA's environment variables, so npm, pnpm and Node scripts trust the routed container's HTTPS instead of failing with `SELF_SIGNED_CERT_IN_CHAIN`. ([`a45c49f`](https://github.com/cloudflare/computer/commit/a45c49f75c861877151af520340ea4de4dfff2c0)) - Thanks [@github-actions](https://github.com/apps/github-actions)
+
+- [#358](https://github.com/cloudflare/computer/pull/358) `codemode:exec`'s `exec()` now gives up on starting a command when its call is aborted, such as while it waits for the workspace's lock. ([`cddfc32`](https://github.com/cloudflare/computer/commit/cddfc32060b4fde4b3d58de75e7e9e02de0cf6e5)) - Thanks [@aron-cf](https://github.com/aron-cf)
+
 ## 0.11.4
 
 ### Patch Changes
