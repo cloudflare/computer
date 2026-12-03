@@ -550,7 +550,8 @@ export function createCodemodeModule(options: CodemodeModuleOptions = {}): Codem
       const label = JSON.stringify(options.name ?? "createCodemodeModule()");
       const names = Object.keys(exports);
       assertExportNames(options.name ?? "createCodemodeModule()", names);
-      const functions: Record<string, WorkspaceModuleFunction> = {};
+      // Without a prototype, so an export named __proto__ is a key like any other.
+      const functions: Record<string, WorkspaceModuleFunction> = Object.create(null);
       const objects: CodemodeExportedObject[] = [];
       const errors = new Map<string, CodemodeErrorDeclaration>();
       for (const name of names) {

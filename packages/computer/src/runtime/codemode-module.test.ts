@@ -127,6 +127,15 @@ describe("createCodemodeModule", () => {
       expect(module.description).toBe("Build jobs.");
     });
 
+    it("keeps a function exported as __proto__ as its own function", () => {
+      const proto = async () => "proto";
+      const module = createCodemodeModule().module({ ["__proto__"]: proto });
+      const functions = codemodeModuleDefinition(module)?.functions ?? {};
+      expect(module.exports).toEqual(["__proto__"]);
+      expect(Object.hasOwn(functions, "__proto__")).toBe(true);
+      expect(Object.getOwnPropertyDescriptor(functions, "__proto__")?.value).toBe(proto);
+    });
+
     it("refuses export names a host module can't use", () => {
       expect(() => createCodemodeModule().module({})).toThrow(/must export a function/);
       expect(() => createCodemodeModule().module({ default: async () => null })).toThrow(
