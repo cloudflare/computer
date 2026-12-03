@@ -1101,6 +1101,61 @@ describe("WorkspaceRuntimeBridge iterators when a scope ends", () => {
     expect(events).toEqual(["read list_issues 0", "close list_issues 1"]);
   });
 
+  it("waits for a next() still running when the run ends, then closes with the state it gave", async () => {
+    const events: string[] = [];
+    const tools = createCodemodeModule();
+    const Feed = tools.define("Feed", () => ({
+      items: iterable<number, number>({
+        start: () => 0,
+        next: async (n) => {
+          await new Promise((resolve) => setTimeout(resolve, 300));
+          events.push(`read ${n}`);
+          return { value: n, state: n + 1 };
+        },
+        close: async (n) => void events.push(`close ${n}`),
+      }),
+    }));
+    const definition = codemodeModuleDefinition(tools.module({ feed: Feed({}) }));
+    if (definition === undefined) throw new Error("not a codemode module");
+    const tracked = new Map<string, (end: WorkspaceModuleScopeEnd) => Promise<void>>();
+    const bridge = new WorkspaceRuntimeBridge(
+      { access: "read-write" } as WorkspaceRuntimeCapability,
+      {
+        codemodeModules: new Map([
+          [
+            "codemode:tools",
+            {
+              definition,
+              connection: new Map<string, unknown>(),
+              exports: codemodeExports("codemode:tools", definition),
+            },
+          ],
+        ]),
+        trackDisposable: (key, close) => void tracked.set(key, close),
+        untrackDisposable: (key) => void tracked.delete(key),
+        maxCallDurationMs: 100,
+      },
+    );
+    const feed = "host/codemode:tools#export-feed:0";
+    const { iterator: id } = result(await bridge.call(`${feed}.@iter:items`, [])) as {
+      iterator: string;
+    };
+    // The run times out while the read is running.
+    expect(result(await bridge.call(`${feed}.@next:items`, [id]))).toEqual({ again: true });
+    await bridge.cancelAndDrain();
+    await Promise.all(
+      [...tracked.values()].map((close) =>
+        close({
+          reason: "completed",
+          signal: new AbortController().signal,
+          deadline: Date.now() + 1000,
+          log: () => undefined,
+        } as WorkspaceModuleScopeEnd),
+      ),
+    );
+    expect(events).toEqual(["read 0", "close 1"]);
+  });
+
   it("leaves an iterator open when the run pauses, for the next scope to carry on", async () => {
     const { bridge, events, end } = tracking();
     const id = await startPages(bridge);

@@ -1313,6 +1313,19 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
     this.#trackDisposable?.(`iterator:${id}`, async (end) => {
       if (end.reason === "paused" || entry.done) return;
       entry.done = true;
+      // Let a read still running finish first, so close() doesn't run beside it and gets the
+      // state it left, which is the one holding whatever it opened.
+      let { state } = entry;
+      if (entry.pending !== undefined) {
+        const read = await until(
+          entry.pending.catch(() => undefined),
+          end.deadline,
+          end.signal,
+        );
+        const step = read?.value;
+        if (step !== undefined && "done" in step) return;
+        if (step !== undefined) state = step.state;
+      }
       const receiver = this.#object(codemode.runtime, entry.ref) as Readonly<
         Record<string, unknown>
       >;
@@ -1331,10 +1344,7 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
         resolvePath: (path, options) =>
           this.#capability.resolveConfined(path, options?.allowMissing ?? false),
       };
-      await close?.(
-        entry.state,
-        this.#codemodeContext(codemode.specifier, codemode.runtime, context),
-      );
+      await close?.(state, this.#codemodeContext(codemode.specifier, codemode.runtime, context));
     });
   }
 
