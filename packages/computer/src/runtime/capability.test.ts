@@ -1,4 +1,6 @@
+import { SQLiteTestStorage } from "@cloudflare/dofs/testing";
 import { describe, expect, it, vi } from "vitest";
+import { Workspace } from "../workspace";
 import { assertRuntimeValue, WorkspaceRuntimeCapability } from "./capability";
 import type { WorkspaceRuntimeFilesystem, WorkspaceRuntimeStat } from "./types";
 
@@ -175,6 +177,42 @@ describe("WorkspaceRuntimeCapability", () => {
     await expect(workspace.writeFile("link/result.txt", "nope")).rejects.toThrow(
       "cannot traverse symbolic link /workspace/link",
     );
+  });
+
+  it("removes a symlink itself, dangling or not, but not a path through one", async () => {
+    const ws = new Workspace({ storage: new SQLiteTestStorage() });
+    await ws.fs.mkdir("/workspace/real/sub", { recursive: true });
+    await ws.fs.writeFile("/workspace/real/kept.txt", "kept");
+    await ws.fs.symlink("missing.txt", "/workspace/dangling");
+    await ws.fs.symlink("real", "/workspace/dirlink");
+    const workspace = new WorkspaceRuntimeCapability(ws.fs, "/workspace", "read-write");
+
+    await expect(workspace.rm("dirlink/kept.txt")).rejects.toThrow(
+      "cannot traverse symbolic link /workspace/dirlink",
+    );
+    // A path that ends in "/", "." or ".." names a directory reached
+    // through the link, not the link, even when it resolves to the link.
+    for (const path of [
+      "dirlink/",
+      "dirlink/.",
+      "dirlink//",
+      "dirlink/./",
+      "dirlink/sub/..",
+      "dirlink/missing/..",
+    ]) {
+      await expect(workspace.rm(path, { recursive: true })).rejects.toThrow(
+        "cannot traverse symbolic link /workspace/dirlink",
+      );
+      await expect(workspace.rm(path)).rejects.toThrow(
+        "cannot traverse symbolic link /workspace/dirlink",
+      );
+    }
+    expect((await ws.fs.lstat("/workspace/dirlink")).isSymbolicLink).toBe(true);
+    await workspace.rm("dangling");
+    await workspace.rm("dirlink", { recursive: true, force: true });
+
+    expect((await ws.fs.readdir("/workspace")).map((entry) => entry.name)).toEqual(["real"]);
+    expect(await ws.fs.readFile("/workspace/real/kept.txt", "utf8")).toBe("kept");
   });
 });
 
