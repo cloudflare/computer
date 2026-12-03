@@ -849,7 +849,10 @@ function capabilitiesModule(maxCapabilityBytes: number) {
       // A method or callable as code sees it: described by its name, and read-only.
       const named = (label, fn) => {
         const description = "[Function: " + label + "]";
-        Object.defineProperty(fn, "name", { value: label, configurable: true });
+        // Unless a callable has a method named "name", which stays its method.
+        if (!Object.getOwnPropertyDescriptor(fn, "name")?.enumerable) {
+          Object.defineProperty(fn, "name", { value: label, configurable: true });
+        }
         Object.defineProperty(fn, Symbol.toPrimitive, { value: () => description });
         Object.defineProperty(fn, inspectSymbol, { value: () => description });
         return Object.freeze(fn);

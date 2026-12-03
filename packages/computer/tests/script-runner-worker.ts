@@ -515,10 +515,12 @@ const TestServer = objectsModule.define("Server", ({ name }: { name: string }) =
       },
     ),
 }));
-// A catalog whose `list` returns a page, or with `all` every item.
+// A catalog whose `list` returns a page, or with `all` every item. Its `name` is a method,
+// like any other.
 const TestCatalog = objectsModule.define("Catalog", () => ({
   list: callable(async ([cursor]) => ({ page: cursor ?? "first" }), {
     all: async () => ["a", "b"],
+    name: async () => "catalog",
   }),
 }));
 // An iterator whose state holds what only the host should see.

@@ -3746,6 +3746,7 @@ describe("exported codemode objects", () => {
               raw: await tool.raw({ page: 2 }),
               all: await main["files.read"].all({ path: "x" }),
               list: [await catalog.list(), await catalog.list("c2"), await catalog.list.all()],
+              name: await catalog.list.name(),
               same: main.list_issues === tool,
               awaited: (await tool) === tool,
             };
@@ -3760,6 +3761,7 @@ describe("exported codemode objects", () => {
         raw: { raw: "list_issues", args: [{ page: 2 }] },
         all: { all: "files.read", args: [{ path: "x" }] },
         list: [{ page: "first" }, { page: "c2" }, ["a", "b"]],
+        name: "catalog",
         same: true,
         awaited: true,
       },
