@@ -28,7 +28,7 @@
     "@cloudflare/dofs": "*",
     "@platformatic/vfs": "^0.4.0",
     "fuse-napi": "file:./vendor/fuse-napi",
-    "ws": "^8.20.1"
+    "ws": "^8.23.0"
   },
   "devDependencies": {
     "@types/ws": "^8.18.1",
