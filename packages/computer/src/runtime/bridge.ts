@@ -5,6 +5,7 @@ import { utf8ByteLength, utf8Prefix } from "../text-truncation";
 import { assertRuntimeValue, type WorkspaceRuntimeCapability } from "./capability";
 import {
   type CodemodeMember,
+  type CodemodeMemberInfo,
   type CodemodeMemberKind,
   codemodeMember,
   codemodeMemberKind,
@@ -121,6 +122,33 @@ type MemberState =
       failed?: unknown;
     };
 
+// What code said it has read from an object's streams, by member name. It comes from the
+// isolate, so only counts that are whole and not negative are kept, and only for names an object
+// can have.
+function memberInfo(value: unknown): CodemodeMemberInfo {
+  const delivered: Record<string, number> = Object.create(null) as Record<string, number>;
+  const cancelled: string[] = [];
+  const info =
+    value !== null && typeof value === "object" && !Array.isArray(value)
+      ? (value as { delivered?: unknown; cancelled?: unknown })
+      : {};
+  const counts = info.delivered;
+  if (counts !== null && typeof counts === "object" && !Array.isArray(counts)) {
+    for (const [name, bytes] of Object.entries(counts as Record<string, unknown>)) {
+      if (typeof bytes === "number" && Number.isSafeInteger(bytes) && bytes >= 0)
+        delivered[name] = bytes;
+    }
+  }
+  if (Array.isArray(info.cancelled)) {
+    for (const name of info.cancelled as unknown[])
+      if (typeof name === "string" && !cancelled.includes(name)) cancelled.push(name);
+  }
+  return Object.freeze({
+    delivered: Object.freeze(delivered),
+    cancelled: Object.freeze(cancelled),
+  });
+}
+
 // What a member's promise or stream failed with, as an error to throw.
 function asError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));
@@ -214,6 +242,8 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
   readonly #argumentStreams = new Map<string, ArgumentStream>();
   // Signal arguments, by id. Made by whichever comes first: the call that takes it, or its abort.
   readonly #argumentSignals = new Map<string, AbortController>();
+  // Each argument signal's id, so an object's state can keep one across a restart.
+  readonly #signalIds = new WeakMap<AbortSignal, string>();
   readonly #maxStreamBytes: number;
   #streamBytes = 0;
   readonly #hostModules: ReadonlyMap<string, WorkspaceModuleFunctions>;
@@ -432,6 +462,15 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
     // Codemode calls carry richer values and errors.
     const codemodeCall = this.#codemodeModuleOf(name) !== undefined;
     if (step?.kind === "replay") {
+      // An abort only aborts this bridge's own signal, and an object rebuilt from its state may
+      // hold that signal, so it's done again.
+      if (name === "signal.abort") {
+        try {
+          this.#abortSignal(args);
+        } catch {
+          // Its answer is the journal's either way.
+        }
+      }
       // The first attempt counted this response, and the replay repeats
       // that attempt, so it counts again. The budget error wasn't counted.
       if (!isFetch && step.response.uncounted !== true) {
@@ -447,7 +486,14 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
       this.#journal?.diverged(step.message);
       return reject(step.message);
     }
-    if (step?.kind === "live" && step.rerun && isUnsafeToRepeat(this.#hostFunction(name))) {
+    if (
+      step?.kind === "live" &&
+      step.rerun &&
+      !codemodeCall &&
+      // Only a host function's predicate sees its arguments, converted as the function would
+      // receive them: other calls, such as a file write's bytes, aren't host values.
+      isUnsafeToRepeat(this.#hostFunction(name), () => hostArguments(args))
+    ) {
       const message = `The execution was interrupted while ${name.slice("host/".length)} was running, which isn't safe to repeat.`;
       this.#journal?.diverged(message);
       return reject(message);
@@ -862,15 +908,16 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
     if (typeof fn !== "function") {
       throw new Error(`Unknown Workspace host module call ${JSON.stringify(name)}.`);
     }
-    if (rerun && isUnsafeToRepeat(fn)) {
-      const message = `The execution was interrupted while ${name.slice("host/".length)} was running, which isn't safe to repeat.`;
-      this.#journal?.diverged(message);
-      throw new Error(message);
-    }
     // Done before the first await, so the isolate's pushes find their streams.
     const streams: ArgumentStream[] = [];
     const hostArgs = this.#withArguments(args, this.#journal === undefined ? undefined : streams);
     try {
+      // Given the arguments as the function would get them, for a mark that depends on them.
+      if (rerun && isUnsafeToRepeat(fn, hostArgs)) {
+        const message = `The execution was interrupted while ${name.slice("host/".length)} was running, which isn't safe to repeat.`;
+        this.#journal?.diverged(message);
+        throw new Error(message);
+      }
       const value: unknown = await fn.call(
         receiver,
         hostArgs,
@@ -929,22 +976,28 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
     const by = answerBy(context.deadline, this.#maxCallDurationMs);
     const open = () => this.#memberContext(specifier, runtime, context);
     const plain = (result: unknown) => new CodemodeResult(result, []);
+    // What code says it has already read from each of the object's streams; cancel's comes after
+    // its reason.
+    const info = memberInfo(op === "cancel" ? args[1] : args[0]);
     switch (op) {
       case "await":
         return this.#encodeObjects(
           specifier,
           runtime,
-          await this.#awaitMember(key, member, open, by, context.signal),
+          await this.#awaitMember(key, member, open, info, by, context.signal),
           refBase,
         );
       case "read":
-        return plain(await this.#readMember(key, member, open, by, context.signal));
+        return plain(await this.#readMember(key, member, open, info, by, context.signal));
       case "cancel": {
         // A stream code cancels before reading still has to reach the host: its source may be
         // holding something back until it's read or cancelled, as a process's pipe holds its exit.
         let state = this.#members.get(key);
         if (state === undefined) {
-          const stream = await (member as Extract<CodemodeMember, { open: unknown }>).open(open());
+          const stream = await (member as Extract<CodemodeMember, { open: unknown }>).open(
+            open(),
+            info,
+          );
           if (stream instanceof ReadableStream) {
             state = { kind: "readable", reader: stream.getReader(), done: false };
             this.#members.set(key, state);
@@ -967,6 +1020,7 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
     key: string,
     member: CodemodeMember,
     open: () => WorkspaceModuleCallContext,
+    info: CodemodeMemberInfo,
     by: number,
     signal: AbortSignal,
   ): Promise<{ done: false } | { done: true; value: unknown }> {
@@ -974,7 +1028,7 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
     if (state?.kind !== "promise") {
       const { settle } = member as Extract<CodemodeMember, { settle: unknown }>;
       const settled = Promise.resolve()
-        .then(() => settle(open()))
+        .then(() => settle(open(), info))
         .then(
           (value) => ({ value }),
           (error: unknown) => ({ error }),
@@ -997,12 +1051,16 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
     key: string,
     member: CodemodeMember,
     open: () => WorkspaceModuleCallContext,
+    info: CodemodeMemberInfo,
     by: number,
     signal: AbortSignal,
   ): Promise<{ chunk: Uint8Array } | { done: true } | { again: true }> {
     let state = this.#members.get(key);
     if (state?.kind !== "readable") {
-      const stream = await (member as Extract<CodemodeMember, { open: unknown }>).open(open());
+      const stream = await (member as Extract<CodemodeMember, { open: unknown }>).open(
+        open(),
+        info,
+      );
       if (!(stream instanceof ReadableStream)) {
         throw new Error("A readable() member must open a ReadableStream.");
       }
@@ -1053,7 +1111,12 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
   ): Promise<{ ok: true } | { again: true }> {
     let state = this.#members.get(key);
     if (state?.kind !== "writable") {
-      const stream = await (member as Extract<CodemodeMember, { open: unknown }>).open(open());
+      const writable = member as unknown as {
+        open: (
+          ctx: WorkspaceModuleCallContext,
+        ) => WritableStream<Uint8Array> | Promise<WritableStream<Uint8Array>>;
+      };
+      const stream = await writable.open(open());
       if (!(stream instanceof WritableStream)) {
         throw new Error("A writable() member must open a WritableStream.");
       }
@@ -1122,6 +1185,7 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
     if (controller === undefined) {
       controller = new AbortController();
       this.#argumentSignals.set(id, controller);
+      this.#signalIds.set(controller.signal, id);
     }
     return controller;
   }
@@ -1234,9 +1298,40 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
         `Codemode object ${JSON.stringify(ref)} is a ${JSON.stringify(known.kind)}, which its module no longer defines.`,
       );
     }
-    const object = build(known.state);
+    const object = build(this.#signalsIn(known.state));
     this.#adopt(ref, object);
     return object;
+  }
+
+  // An object's state as it's kept: each signal argument it holds as a marker of its id.
+  #signalsOut(state: unknown): unknown {
+    if (state instanceof AbortSignal) {
+      const id = this.#signalIds.get(state);
+      return id === undefined ? state : { [CODEMODE_SIGNAL_MARKER]: id };
+    }
+    if (Array.isArray(state)) return state.map((item) => this.#signalsOut(item));
+    if (state === null || typeof state !== "object") return state;
+    const prototype = Object.getPrototypeOf(state) as unknown;
+    if (prototype !== Object.prototype && prototype !== null) return state;
+    return Object.fromEntries(
+      Object.entries(state).map(([key, value]) => [key, this.#signalsOut(value)]),
+    );
+  }
+
+  // An object's kept state, with each signal marker the signal of that id: the same one the
+  // object first got, or after a restart the one the replayed run's aborts now reach.
+  #signalsIn(state: unknown): unknown {
+    if (Array.isArray(state)) return state.map((item) => this.#signalsIn(item));
+    if (state === null || typeof state !== "object") return state;
+    const prototype = Object.getPrototypeOf(state) as unknown;
+    if (prototype !== Object.prototype && prototype !== null) return state;
+    const keys = Object.keys(state);
+    const id = (state as Record<string, unknown>)[CODEMODE_SIGNAL_MARKER];
+    if (keys.length === 1 && keys[0] === CODEMODE_SIGNAL_MARKER && typeof id === "string")
+      return this.#argumentSignal(id).signal;
+    return Object.fromEntries(
+      Object.entries(state).map(([key, value]) => [key, this.#signalsIn(value)]),
+    );
   }
 
   #adopt(ref: string, object: object) {
@@ -1299,7 +1394,7 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
           throw new Error(`${specifier} returned an object from another module.`);
         }
         const ref = `${specifier}#${refBase}:${objects.length}`;
-        const state = snapshotState(info.kind, info.state ?? null);
+        const state = snapshotState(info.kind, this.#signalsOut(info.state ?? null));
         const descriptor: {
           ref: string;
           kind: string;

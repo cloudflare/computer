@@ -48,7 +48,7 @@ export function encodeResponse(r: Response | (Loose<Response> & { type: string }
   switch (r.type) {
     case "begun": {
       const b = root._initBegun();
-      b.protocol = Number(v.protocol ?? 1);
+      b.protocol = Number(v.protocol ?? 2);
       b.version = String(v.version ?? "remote-exec test");
       b.arch = String(v.arch ?? "x86_64");
       b.lockWaitMs = Number(v.lockWaitMs ?? 0);
@@ -109,6 +109,20 @@ export function encodeResponse(r: Response | (Loose<Response> & { type: string }
     case "closed":
       root.closed = true;
       break;
+    case "reattached": {
+      const b = root._initReattached();
+      b.protocol = Number(v.protocol ?? 2);
+      b.version = String(v.version ?? "remote-exec test");
+      const token = v.token as Uint8Array;
+      b._initToken(token.byteLength).copyBuffer(token);
+      b.pid = Number(v.pid ?? 0);
+      b.exited = Boolean(v.exited);
+      b.exitCode = Number(v.exitCode ?? 0);
+      b.stdoutLength = BigInt(Number(v.stdoutLength ?? 0));
+      b.stderrLength = BigInt(Number(v.stderrLength ?? 0));
+      b.stdinOpen = Boolean(v.stdinOpen);
+      break;
+    }
     default:
       throw new Error(`unknown response ${r.type}`);
   }
@@ -128,8 +142,15 @@ export function decodeRequest(frame: Uint8Array): Request {
         root: b.root,
         lock: b.lock,
         lockTimeoutMs: b.lockTimeoutMs,
+        ...(b.retentionMs ? { retentionMs: b.retentionMs } : {}),
       };
     }
+    case S.Request.REATTACH:
+      return {
+        type: "reattach",
+        stdoutFrom: Number(r.reattach.stdoutFrom),
+        stderrFrom: Number(r.reattach.stderrFrom),
+      };
     case S.Request.PUSH: {
       const p = r.push;
       const manifest: Entry[] = Array.from({ length: p.manifest.length }, (_, i) => {
@@ -167,7 +188,16 @@ export function decodeRequest(frame: Uint8Array): Request {
         env[p.spec.env.get(i).name] = p.spec.env.get(i).value;
       return {
         type: "prepare",
-        spec: { argv: list(p.spec.argv), cwd: p.spec.cwd, env, user: p.spec.user },
+        spec: {
+          argv: list(p.spec.argv),
+          cwd: p.spec.cwd,
+          env,
+          user: p.spec.user,
+          ...(p.spec.stdin ? { stdin: true } : {}),
+          ...(p.spec.mergeStderr ? { mergeStderr: true } : {}),
+          ...(p.spec.ignoreStdout ? { ignoreStdout: true } : {}),
+          ...(p.spec.ignoreStderr ? { ignoreStderr: true } : {}),
+        },
         pull: { root: p.pull.root, globs: list(p.pull.globs) },
       };
     }

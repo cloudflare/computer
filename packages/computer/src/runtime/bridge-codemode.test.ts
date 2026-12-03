@@ -79,6 +79,14 @@ function jobsModule() {
       events.push(`charge ${id}`);
       return "charged";
     }),
+    // Unsafe to repeat only for large amounts, say ones it can't deduplicate.
+    refund: unsafeToRepeat(
+      async ([cents]) => {
+        events.push(`refund ${id} ${String(cents)}`);
+        return "refunded";
+      },
+      ([cents]) => Number(cents) > 100,
+    ),
     [Symbol.asyncDispose]: async (end: WorkspaceModuleScopeEnd) => {
       events.push(`dispose ${id} ${end.reason}`);
     },
@@ -317,6 +325,28 @@ describe("WorkspaceRuntimeBridge codemode modules", () => {
       status: "done",
     });
     expect(second.events).toEqual(["wait build/main"]);
+  });
+
+  it("runs a method again after an interruption only for the calls its mark lets through", async () => {
+    const memory = memoryJournal();
+    const first = setup({ journal: memory.journal });
+    await first.bridge.call("host/codemode:jobs.createJob", ["build"]);
+    await first.bridge.call("host/codemode:jobs#1:0.start", ["main"]);
+    // Both refunds began, and neither response was journaled.
+    memory.journal.begin("host/codemode:jobs#2:0.refund", [50]);
+    memory.journal.begin("host/codemode:jobs#2:0.refund", [500]);
+
+    memory.restart();
+    const second = setup({ journal: memory.journal });
+    await second.bridge.call("host/codemode:jobs.createJob", ["build"]);
+    await second.bridge.call("host/codemode:jobs#1:0.start", ["main"]);
+    expect(result(await second.bridge.call("host/codemode:jobs#2:0.refund", [50]))).toBe(
+      "refunded",
+    );
+    expect(errorOf(await second.bridge.call("host/codemode:jobs#2:0.refund", [500]))).toMatch(
+      /isn't safe to repeat/,
+    );
+    expect(second.events).toEqual(["refund build/main 50"]);
   });
 
   it("won't run an unsafe object method again after an interruption", async () => {

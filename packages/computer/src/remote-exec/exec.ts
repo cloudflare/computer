@@ -3,6 +3,14 @@
  * the raw run, pull, close. The streams of the returned process are exec #2's own.
  */
 import { hex, type SyncFs } from "./fs";
+import {
+  isDisconnect,
+  reattach as reattachJob,
+  retentionMs,
+  Stitch,
+  type Attachment,
+  type ReattachOptions,
+} from "./reattach";
 import { SessionClient, RemoteExecError } from "./session";
 import {
   DEFAULT_LIMITS,
@@ -27,6 +35,14 @@ export interface RemoteExecConfig {
   limits?: Partial<SyncLimits>;
   /** Session id; defaults to a random one. */
   id?: string;
+  /**
+   * How commands outlive the target's calls (protocol 2). A keeper in the container owns each
+   * command and spools its stdin and output, and when the target's call breaks (the sandbox's
+   * Durable Object was reset) remoteExec() reattaches through a fresh `target.exec()` and resumes
+   * the streams where they were. A command whose stdin is still open then is stopped instead: what
+   * was being written to it is lost.
+   */
+  reattach?: ReattachOptions;
 }
 
 export interface RemoteExecOptions {
@@ -38,6 +54,8 @@ export interface RemoteExecOptions {
   cwd?: string;
   env?: Record<string, string>;
   stdin?: ReadableStream<Uint8Array> | "pipe";
+  /** The command's whole stdin, closed after it; instead of `stdin`. */
+  input?: Uint8Array | string;
   stdout?: "pipe" | "ignore";
   stderr?: "pipe" | "ignore" | "combined";
   signal?: AbortSignal;
@@ -126,6 +144,63 @@ function checkUser(user: string | undefined): string {
   return user;
 }
 
+/** The bytes of `input`. */
+function inputBytes(input: Uint8Array | string | undefined): Uint8Array | undefined {
+  return typeof input === "string" ? new TextEncoder().encode(input) : input;
+}
+
+/**
+ * `source` as the keeper reads the command's stdin (`RunSpec.stdin`): each chunk after its u32
+ * little-endian length, then a 0 length for the end. A source that fails ends there too, as a
+ * pipe whose writer went away would. Only the end tells the keeper that stdin is done: a broken
+ * call leaves it open.
+ */
+export function stdinFrames(source: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
+  // Taken on the first read, and let go at the end: a command that never starts, such as one that
+  // timed out waiting for the lock, leaves the caller's stream as it was.
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  return new ReadableStream<Uint8Array>(
+    {
+      async pull(controller) {
+        reader ??= source.getReader();
+        for (;;) {
+          let result: ReadableStreamReadResult<Uint8Array>;
+          try {
+            result = await reader.read();
+          } catch {
+            result = { done: true, value: undefined };
+          }
+          if (result.done) {
+            reader.releaseLock();
+            controller.enqueue(new Uint8Array(4));
+            controller.close();
+            return;
+          }
+          const chunk = result.value;
+          if (chunk.byteLength === 0) continue;
+          const frame = new Uint8Array(4 + chunk.byteLength);
+          new DataView(frame.buffer).setUint32(0, chunk.byteLength, true);
+          frame.set(chunk, 4);
+          controller.enqueue(frame);
+          return;
+        }
+      },
+      cancel: (reason) => (reader ?? source).cancel(reason),
+    },
+    { highWaterMark: 0 },
+  );
+}
+
+/** A stream of `bytes`, for a command's stdin. */
+function bytesStream(bytes: Uint8Array): ReadableStream<Uint8Array> {
+  return new ReadableStream({
+    start(controller) {
+      if (bytes.byteLength > 0) controller.enqueue(bytes);
+      controller.close();
+    },
+  });
+}
+
 export async function remoteExec(
   config: RemoteExecConfig,
   argv: string[],
@@ -135,6 +210,8 @@ export async function remoteExec(
     throw new TypeError("exec: argv must be a non-empty array of strings");
   }
   if (options.signal?.aborted) throw abortError();
+  if (options.input !== undefined && options.stdin !== undefined)
+    throw new TypeError("exec: pass stdin or input, not both");
   const workspaceRoot = config.workspaceRoot ?? "/workspace";
   const containerRoot = config.containerRoot ?? "/workspace";
   const agentPath = config.agentPath ?? DEFAULT_AGENT_PATH;
@@ -146,6 +223,25 @@ export async function remoteExec(
   const pushOwner = options.pushOwner === undefined ? user : checkUser(options.pushOwner);
   const id = config.id ?? `x${hex(crypto.getRandomValues(new Uint8Array(12)))}`;
 
+  const reattach = config.reattach ?? {};
+  const retention = retentionMs(reattach);
+  const input = inputBytes(options.input);
+  // The command's stdio is the keeper's: `run` carries its stdin to the keeper, framed, and back
+  // only what it spooled, where a combined stderr is in stdout's spool already.
+  let stdin: WritableStream<Uint8Array> | undefined;
+  let source: ReadableStream<Uint8Array> | undefined;
+  if (options.stdin === "pipe") {
+    const pipe = new TransformStream<Uint8Array, Uint8Array>();
+    stdin = pipe.writable;
+    source = pipe.readable;
+  } else if (options.stdin !== undefined) {
+    source = options.stdin;
+  } else if (input !== undefined) {
+    source = bytesStream(input);
+  }
+  const runStdin = source === undefined ? undefined : stdinFrames(source);
+  const runStderr = options.stderr === "combined" ? "ignore" : options.stderr;
+
   const signal = options.signal;
   // The platform's exec() waits for a container that's still coming up, which can take as long as
   // the container takes to start. A session that starts after the abort is ended straight away.
@@ -156,18 +252,18 @@ export async function remoteExec(
   );
   let started = false;
   let aborted = false;
-  let exited = false;
   const signalCommand = (sig: number) => {
-    if (exited) return;
     void session.request({ type: "signal", signal: sig }, "signaled").catch(() => undefined);
   };
   // One listener for the whole call. Before the command starts (waiting for the lock, pushing,
   // preparing), an abort ends the session, which fails the step in progress and never starts the
-  // command; after, it SIGKILLs everything the command started and skips pull.
+  // command; after, it SIGKILLs everything the command started and skips pull. Ending it takes a
+  // Close: to a keeper, stdin closing alone means the host detached, and a command that started
+  // in the meantime, while awaitStart was on its way, would carry on with nobody attached.
   const onAbort = () => {
     aborted = true;
     if (started) signalCommand(9);
-    else session.abort();
+    else session.terminate();
   };
   signal?.addEventListener("abort", onAbort, { once: true });
   if (signal?.aborted) onAbort();
@@ -179,6 +275,7 @@ export async function remoteExec(
         root: containerRoot,
         lock: pushGlobs.length + pullGlobs.length > 0,
         lockTimeoutMs: options.lockTimeoutMs ?? 60_000,
+        retentionMs: retention,
       },
       "begun",
     );
@@ -202,6 +299,11 @@ export async function remoteExec(
           cwd,
           env: options.env ?? {},
           user,
+          ...(runStdin === undefined ? {} : { stdin: true }),
+          ...(options.stderr === "combined" ? { mergeStderr: true } : {}),
+          // Nobody reads them, so they mustn't fill the container's disk.
+          ...(options.stdout === "ignore" ? { ignoreStdout: true } : {}),
+          ...(options.stderr === "ignore" ? { ignoreStderr: true } : {}),
         },
         pull: { root: containerRoot, globs: pullGlobs },
       },
@@ -211,86 +313,35 @@ export async function remoteExec(
       config.target,
       [agentPath, "run", "--session", id, "--token", hex(token)],
       {
-        ...(options.stdin === undefined ? {} : { stdin: options.stdin }),
+        ...(runStdin === undefined ? {} : { stdin: runStdin }),
         stdout: options.stdout ?? "pipe",
-        stderr: options.stderr ?? "pipe",
+        stderr: runStderr ?? "pipe",
       },
     );
     const { pid } = await session.request({ type: "awaitStart" }, "started");
-    // An abort that landed while the session answered has ended it already.
+    // An abort that landed while the session answered has ended it already, command and all.
     if (aborted) throw abortError();
     started = true;
 
-    let resolvePulled!: (r: SyncReport) => void;
-    let rejectPulled!: (e: unknown) => void;
-    const pulled = new Promise<SyncReport>((resolve, reject) => {
-      resolvePulled = resolve;
-      rejectPulled = reject;
-    });
-    pulled.catch(() => undefined);
-
-    const exitCode = (async () => {
-      let code: number;
-      try {
-        code = await run.exitCode;
-      } catch (error) {
-        // Without the abort, the remote-exec session keeps its root's lock until it times out.
-        session.abort();
-        rejectPulled(error);
-        throw error;
-      } finally {
-        exited = true;
-        signal?.removeEventListener("abort", onAbort);
-      }
-      try {
-        if (aborted || pullGlobs.length === 0) {
-          resolvePulled(skippedReport(begun.lockWaitMs));
-          await session.close().catch(() => session.abort());
-          return code;
-        }
-        const report = await pull(
-          session,
-          config.fs,
-          workspaceRoot,
-          pushed.hashes,
-          limits,
-          begun.lockWaitMs,
-        );
-        resolvePulled(report);
-        await session.close().catch(() => session.abort());
-        return code;
-      } catch (error) {
-        session.abort();
-        rejectPulled(error);
-        throw new ExecSyncError(
-          `exec: the command exited ${code}, but pull failed: ${error instanceof Error ? error.message : String(error)}`,
-          code,
-          {
-            cause: error,
-          },
-        );
-      }
-    })();
-
-    return {
+    signal?.removeEventListener("abort", onAbort);
+    return detached({
+      config,
       id,
-      pid,
-      stdin: run.stdin,
-      stdout: run.stdout,
-      stderr: run.stderr,
-      exitCode,
-      pushed: pushed.report,
-      pulled,
-      abort: onAbort,
-      kill: (signal = 15) => {
-        if (!Number.isInteger(signal) || signal < 1 || signal > 64)
-          throw new RangeError("exec: signal must be 1 to 64");
-        signalCommand(signal);
-      },
-    };
+      agentPath,
+      options,
+      reattach,
+      first: { session, run, pid },
+      stdin,
+      pushed,
+      pullGlobs,
+      limits,
+      lockWaitMs: begun.lockWaitMs,
+      aborted,
+    });
   } catch (error) {
     if (!started) {
-      session.abort();
+      // Close, not just stdin: the keeper would keep a command that started.
+      session.terminate();
       signal?.removeEventListener("abort", onAbort);
       // Whatever the step in progress failed with, the reason is the abort.
       if (aborted) throw abortError();
@@ -301,4 +352,237 @@ export async function remoteExec(
     }
     throw error;
   }
+}
+
+/**
+ * Close a kept command's session. Only a keeper that couldn't spool all the output fails it, with
+ * `lost`: the output the caller got is incomplete. Any other failure just ends the session.
+ */
+async function closeKept(session: SessionClient): Promise<void> {
+  try {
+    await session.close();
+  } catch (error) {
+    session.terminate();
+    if (error instanceof RemoteExecError && error.code === "lost") throw error;
+  }
+}
+
+export interface AttachOptions {
+  stdout?: "pipe" | "ignore";
+  /** As the command was started: a combined stderr is in stdout's stream. */
+  stderr?: "pipe" | "ignore" | "combined";
+  /** The command's `pull` and `cwd`, so its changes are pulled back as they would have been. */
+  pull?: string[];
+  cwd?: string;
+  signal?: AbortSignal;
+  /** How much of each stream the caller already has: the streams carry on after those bytes. */
+  from?: { stdout?: number; stderr?: number };
+}
+
+/**
+ * Pick up a command that `remoteExec()` started with `reattach`, by its id (`RemoteProcess.id`),
+ * when whoever started it is gone: the host's Durable Object restarted, say, and a replayed run
+ * wants the command it started before. The process carries on as `remoteExec()`'s does, from the
+ * bytes `from` says the caller has, to the command's real exit code, and pulls back as the
+ * command would have. What push did isn't known here, so `pushed` reports it as skipped.
+ * Fails with `RemoteExecError("gone")` when the command is no more: the container was replaced,
+ * or nobody reattached within `retentionMs`.
+ */
+export async function attachRemoteExec(
+  config: RemoteExecConfig,
+  id: string,
+  options: AttachOptions = {},
+): Promise<RemoteProcess> {
+  // An aborted signal still attaches: the command may be running, and only then can it be killed,
+  // which the process does at once, skipping the pull.
+  const workspaceRoot = config.workspaceRoot ?? "/workspace";
+  const agentPath = config.agentPath ?? DEFAULT_AGENT_PATH;
+  const limits = { ...DEFAULT_LIMITS, ...config.limits };
+  const pullGlobs = normalizeGlobs(options.pull, workspaceRoot, options.cwd);
+  const reattach = config.reattach ?? {};
+  const streams = {
+    stdout: options.stdout ?? "pipe",
+    stderr: options.stderr === "ignore" || options.stderr === "combined" ? "ignore" : "pipe",
+  } as const;
+  const from = { stdout: options.from?.stdout ?? 0, stderr: options.from?.stderr ?? 0 };
+  const first = await reattachJob(
+    id,
+    agentPath,
+    config.target,
+    reattach,
+    streams,
+    () => ({ stdoutFrom: from.stdout, stderrFrom: from.stderr }),
+    new Error("the host restarted"),
+  );
+  return detached({
+    config,
+    id,
+    agentPath,
+    options: { ...options, stdout: streams.stdout, stderr: streams.stderr },
+    reattach,
+    first,
+    pushed: { report: skippedReport(0), hashes: new Map<string, Uint8Array>() },
+    pullGlobs,
+    limits,
+    lockWaitMs: 0,
+    aborted: false,
+    from,
+  });
+}
+
+interface DetachedArgs {
+  config: RemoteExecConfig;
+  id: string;
+  agentPath: string;
+  options: RemoteExecOptions;
+  reattach: ReattachOptions;
+  first: Attachment;
+  /** The command's stdin, for `"pipe"`: what's written reaches the first attachment's keeper. */
+  stdin?: WritableStream<Uint8Array>;
+  pushed: { report: SyncReport; hashes: Map<string, Uint8Array> };
+  pullGlobs: string[];
+  limits: SyncLimits;
+  lockWaitMs: number;
+  aborted: boolean;
+  /** Where the streams start: what whoever reads them already has. */
+  from?: { stdout: number; stderr: number };
+}
+
+/**
+ * The process of a detachable command: its streams and exit code survive the target's calls
+ * breaking, by reattaching (reattach.ts) until the command's real exit code arrives.
+ */
+function detached(args: DetachedArgs): RemoteProcess {
+  const { config, id, agentPath, options, reattach, pushed, pullGlobs, limits, lockWaitMs } = args;
+  // A combined stderr is in stdout's spool, so there's no stderr to follow.
+  const streams = {
+    stdout: options.stdout ?? "pipe",
+    stderr: options.stderr === "ignore" || options.stderr === "combined" ? "ignore" : "pipe",
+  } as const;
+  const stdout = streams.stdout === "pipe" ? new Stitch(args.from?.stdout) : undefined;
+  const stderr = streams.stderr === "pipe" ? new Stitch(args.from?.stderr) : undefined;
+  const signal = options.signal;
+  let current = args.first;
+  let aborted = args.aborted;
+  let exited = false;
+  const signalCommand = (sig: number) => {
+    if (exited) return;
+    void current.session
+      .request({ type: "signal", signal: sig }, "signaled")
+      .catch(() => undefined);
+  };
+  const onAbort = () => {
+    aborted = true;
+    signalCommand(9);
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
+  if (signal?.aborted) onAbort();
+
+  let resolvePulled!: (r: SyncReport) => void;
+  let rejectPulled!: (e: unknown) => void;
+  const pulled = new Promise<SyncReport>((resolve, reject) => {
+    resolvePulled = resolve;
+    rejectPulled = reject;
+  });
+  pulled.catch(() => undefined);
+
+  const fail = (error: unknown) => {
+    stdout?.error(error);
+    stderr?.error(error);
+    current.session.terminate();
+    rejectPulled(error);
+  };
+
+  const exitCode = (async () => {
+    let code: number;
+    try {
+      for (;;) {
+        const { run } = current;
+        const feeds = [
+          stdout && run.stdout ? stdout.feed(run.stdout) : undefined,
+          stderr && run.stderr ? stderr.feed(run.stderr) : undefined,
+        ].filter((f) => f !== undefined);
+        try {
+          // run exits with the command's status once the keeper has delivered all its output.
+          [code] = await Promise.all([run.exitCode, ...feeds]);
+          break;
+        } catch (error) {
+          if (!(reattach.shouldReconnect ?? isDisconnect)(error)) throw error;
+          // Stop the old attachment before counting what it delivered: from here on, nothing it
+          // still reads reaches the caller, so the counts are exact.
+          stdout?.detach();
+          stderr?.detach();
+          await Promise.allSettled(feeds);
+          current.session.abort();
+          current = await reattachJob(
+            id,
+            agentPath,
+            config.target,
+            reattach,
+            streams,
+            () => ({ stdoutFrom: stdout?.delivered ?? 0, stderrFrom: stderr?.delivered ?? 0 }),
+            error,
+          );
+          // A kill sent while we were away went to the old session.
+          if (aborted) signalCommand(9);
+        }
+      }
+    } catch (error) {
+      exited = true;
+      signal?.removeEventListener("abort", onAbort);
+      fail(error);
+      throw error;
+    }
+    exited = true;
+    signal?.removeEventListener("abort", onAbort);
+    stdout?.close();
+    stderr?.close();
+    const session = current.session;
+    try {
+      if (aborted || pullGlobs.length === 0) {
+        await closeKept(session);
+        resolvePulled(skippedReport(lockWaitMs));
+        return code;
+      }
+      const report = await pull(
+        session,
+        config.fs,
+        config.workspaceRoot ?? "/workspace",
+        pushed.hashes,
+        limits,
+        lockWaitMs,
+      );
+      resolvePulled(report);
+      await closeKept(session);
+      return code;
+    } catch (error) {
+      session.terminate();
+      rejectPulled(error);
+      if (error instanceof RemoteExecError && error.code === "lost") throw error;
+      throw new ExecSyncError(
+        `exec: the command exited ${code}, but pull failed: ${error instanceof Error ? error.message : String(error)}`,
+        code,
+        { cause: error },
+      );
+    }
+  })();
+
+  return {
+    id,
+    get pid() {
+      return current.pid;
+    },
+    stdin: args.stdin,
+    stdout: stdout?.stream,
+    stderr: stderr?.stream,
+    exitCode,
+    pushed: pushed.report,
+    pulled,
+    abort: onAbort,
+    kill: (sig = 15) => {
+      if (!Number.isInteger(sig) || sig < 1 || sig > 64)
+        throw new RangeError("exec: signal must be 1 to 64");
+      signalCommand(sig);
+    },
+  };
 }

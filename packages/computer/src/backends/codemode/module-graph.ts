@@ -721,24 +721,35 @@ function capabilitiesModule(maxCapabilityBytes: number) {
         }
       };
       const made = new Map();
+      // Bytes code has received from each readable member, sent with every call that may open
+      // one, so a host rebuilding this object after a restart knows where each stream resumes.
+      // Replaying gives code the same bytes again, so the counts, and the calls, are the same.
+      // Streams code cancelled go with them, so such a host knows nobody reads those any more.
+      const received = Object.create(null);
+      const cancelled = [];
+      const delivered = () => ({ delivered: { ...received }, cancelled: [...cancelled] });
       const member = (key, kind) => {
         if (made.has(key)) return made.get(key);
         let value;
         if (kind === "promise") {
-          value = memberCall("await", key, [], (answer) => answer?.done === false).then((answer) => answer.value);
+          value = memberCall("await", key, [delivered()], (answer) => answer?.done === false).then((answer) => answer.value);
           // Rejects for code that awaits it, and isn't unhandled for code that doesn't.
           value.catch(() => {});
         } else if (kind === "readable") {
           value = new ReadableStream({
             async pull(controller) {
-              const answer = await memberCall("read", key, [], (answer) => answer?.again === true);
+              const answer = await memberCall("read", key, [delivered()], (answer) => answer?.again === true);
               if (answer?.done === true) controller.close();
-              else controller.enqueue(answer.chunk);
+              else {
+                received[key] = (received[key] ?? 0) + answer.chunk.byteLength;
+                controller.enqueue(answer.chunk);
+              }
             },
-            cancel: (reason) =>
-              released !== undefined
-                ? undefined
-                : call(namespace, "@cancel:" + key, [reason === undefined ? null : String(reason)]).then(() => undefined, () => undefined),
+            cancel: (reason) => {
+              if (released !== undefined) return undefined;
+              if (!cancelled.includes(key)) cancelled.push(key);
+              return call(namespace, "@cancel:" + key, [reason === undefined ? null : String(reason), delivered()]).then(() => undefined, () => undefined);
+            },
           }, { highWaterMark: 0 }); // Read from the host only as code reads.
         } else if (kind === "writable") {
           const again = (answer) => answer?.again === true;

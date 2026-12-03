@@ -62,7 +62,7 @@ describe("ensureRemoteExec against the real binary", () => {
       mode: 0o755,
     });
     await expect(ensureRemoteExec(new LocalTarget(), dest)).rejects.toThrow(
-      /speaks protocol 1: use the cloudflare\/computer-remote-exec image/,
+      /speaks protocol 2: use the cloudflare\/computer-remote-exec image/,
     );
   });
 
@@ -77,7 +77,7 @@ describe("ensureRemoteExec against the real binary", () => {
     expect(await ensureRemoteExec(target, dest, binaries)).toBe("installed");
     expect((await fsp.stat(dest)).mode & 0o777).toBe(0o755);
     expect(await ensureRemoteExec(target, dest, binaries)).toBe("present");
-    await fsp.writeFile(dest, "#!/bin/sh\necho remote-exec 0.0.0 protocol 1 sha256:0000\n");
+    await fsp.writeFile(dest, "#!/bin/sh\necho remote-exec 0.0.0 protocol 2 sha256:0000\n");
     expect(await ensureRemoteExec(target, dest, binaries)).toBe("installed");
     expect(await ensureRemoteExec(target, dest, binaries)).toBe("present");
   });
@@ -118,7 +118,7 @@ describe("ensureRemoteExec failure paths", () => {
       const target = new ScriptedTarget(async (cmd) =>
         cmd[0] === "uname"
           ? { code: 0, stdout: `${machine}\n` }
-          : { code: 0, stdout: `remote-exec 0.1.0 protocol 1 sha256:${"ab".repeat(32)}` },
+          : { code: 0, stdout: `remote-exec 0.1.0 protocol 2 sha256:${"ab".repeat(32)}` },
       );
       await ensureRemoteExec(target, "/x", {
         sha256: async (a) => {
@@ -157,7 +157,7 @@ describe("ensureRemoteExec failure paths", () => {
       cmd[0] === "uname"
         ? { code: 0, stdout: "x86_64" }
         : cmd[0] === "sh"
-          ? { code: 0, stdout: `remote-exec 0.1.0 protocol 1 sha256:${"cd".repeat(32)}` }
+          ? { code: 0, stdout: `remote-exec 0.1.0 protocol 2 sha256:${"cd".repeat(32)}` }
           : { code: 127 },
     );
     await expect(ensureRemoteExec(wrongAfter, "/x", binaries)).rejects.toThrow(/after install/);
@@ -171,7 +171,7 @@ describe("ensureRemoteExec failure paths", () => {
       if (cmd[0] === "sh") {
         received = stdin ? await new Response(stdin).text() : "";
         installedTo = cmd.at(-1) ?? "";
-        return { code: 0, stdout: `remote-exec x protocol 1 sha256:${"ab".repeat(32)}` };
+        return { code: 0, stdout: `remote-exec x protocol 2 sha256:${"ab".repeat(32)}` };
       }
       return { code: 127 };
     });

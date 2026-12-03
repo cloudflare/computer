@@ -389,6 +389,34 @@ describe("WorkspaceRuntimeBridge journal", () => {
     });
   });
 
+  it("runs an interrupted file write again, bytes and all", async () => {
+    const writes: [string, number[]][] = [];
+    const target = new WorkspaceRuntimeBridge(
+      {
+        writeFileNode: async (path: string, bytes: Uint8Array) => {
+          writes.push([path, [...bytes]]);
+        },
+      } as unknown as WorkspaceRuntimeCapability,
+      {
+        journal: {
+          begin: () => ({ kind: "live", seq: 1, rerun: true }),
+          commit: () => ({ at: 0, ordinal: 1 }),
+          record: () => undefined,
+          interrupt: () => 0,
+          diverged: () => undefined,
+          stalled: () => undefined,
+        },
+        execution: { id: "exec-1", metadata: {} },
+      },
+    );
+    const answer = await target.call("fs.writeFile", [
+      "/workspace/a.bin",
+      new Uint8Array([0, 255]),
+    ]);
+    expect(answer).not.toHaveProperty("error");
+    expect(writes).toEqual([["/workspace/a.bin", [0, 255]]]);
+  });
+
   it("saves an event log sent on its own", () => {
     const { target, logs } = journaled([]);
     target.recordLog({ from: 0, events: [-1, -2] });

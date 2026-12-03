@@ -20,6 +20,8 @@ export class RemoteExecError extends Error {
 type ResponseOf<T extends Response["type"]> = Extract<Response, { type: T }>;
 
 const MAX_LOG_LINES = 200;
+/** How long a terminated session's output is still read, for its relay to hand the keeper Close. */
+const TERMINATE_DRAIN_MS = 120_000;
 
 export class SessionClient {
   readonly #process: ResolvedProcess;
@@ -27,6 +29,11 @@ export class SessionClient {
   readonly #reader: FrameReader;
   /** Serialises request/response exchanges: one reply in flight at a time. */
   #queue: Promise<unknown> = Promise.resolve();
+  /** Serialises reads of the frame reader: a terminated session's drain follows any in flight. */
+  #reads: Promise<unknown> = Promise.resolve();
+  /** Rejects once the session is terminated, failing the exchange in progress at once. */
+  readonly #ended: Promise<never>;
+  #end!: (reason: unknown) => void;
   #closed = false;
   readonly logs: string[] = [];
 
@@ -36,11 +43,31 @@ export class SessionClient {
     this.#process = process;
     this.#writer = process.stdin.getWriter();
     this.#reader = new FrameReader(process.stdout);
+    this.#ended = new Promise<never>((_, reject) => {
+      this.#end = reject;
+    });
+    this.#ended.catch(() => undefined);
     if (process.stderr) void this.#collectLogs(process.stderr);
   }
 
-  static async start(target: ExecTarget, agentPath: string, id: string): Promise<SessionClient> {
-    const process = await startProcess(target, [agentPath, "session", "--id", id], {
+  #read(): Promise<Uint8Array | undefined> {
+    const read = this.#reads.then(() => this.#reader.next());
+    this.#reads = read.catch(() => undefined);
+    return read;
+  }
+
+  /**
+   * Start `remote-exec session`. With `attach`, a session for a command a keeper already has
+   * (protocol 2): its first request is `reattach`, and a container without it answers `gone`.
+   */
+  static async start(
+    target: ExecTarget,
+    agentPath: string,
+    id: string,
+    options: { attach?: boolean } = {},
+  ): Promise<SessionClient> {
+    const argv = [agentPath, "session", "--id", id, ...(options.attach ? ["--attach"] : [])];
+    const process = await startProcess(target, argv, {
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
@@ -59,7 +86,7 @@ export class SessionClient {
 
   /** Read the next response; an `error` response throws. */
   async next(): Promise<Response> {
-    const frame = await this.#reader.next();
+    const frame = await Promise.race([this.#read(), this.#ended]);
     if (frame === undefined) {
       const tail = this.logs.slice(-5).join("\n");
       throw new RemoteExecError(
@@ -99,6 +126,41 @@ export class SessionClient {
       await this.request({ type: "close" }, "closed");
     } finally {
       this.abort();
+    }
+  }
+
+  /**
+   * End a detachable session for good: to a keeper, stdin closing only means "detached", so send
+   * Close first (it kills the command if it still runs), without waiting for the answer. The
+   * exchange in progress fails at once, but the session's output is read on until it ends:
+   * cancelling it could end the relay before it hands the keeper Close, or fail the keeper's
+   * last answer, and either reads as a detach.
+   */
+  terminate(): void {
+    if (this.#closed) return;
+    this.#closed = true;
+    void this.#writer.write(encodeRequest({ type: "close" })).catch(() => undefined);
+    void this.#writer.close().catch(() => undefined);
+    this.#end(new RemoteExecError("closed", "the session was closed"));
+    void this.#drain();
+  }
+
+  async #drain(): Promise<void> {
+    const deadline = Date.now() + TERMINATE_DRAIN_MS;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<"late">((resolve) => {
+      timer = setTimeout(() => resolve("late"), TERMINATE_DRAIN_MS);
+    });
+    try {
+      while (Date.now() < deadline) {
+        const frame = await Promise.race([this.#read(), late]);
+        if (frame === undefined || frame === "late") break;
+      }
+    } catch {
+      // The session's output broke: nothing more to read.
+    } finally {
+      clearTimeout(timer);
+      await this.#reader.cancel();
     }
   }
 
