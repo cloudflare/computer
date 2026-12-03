@@ -298,6 +298,32 @@ describe("what the host sends", () => {
     });
   }
 
+  it("an abort while the session starts gives up at once, and ends the session once it has started", async () => {
+    const target = new FakeSessionTarget(async (s) => {
+      await s.next();
+    });
+    // The platform's exec() waits for a container that's still coming up.
+    let comeUp!: () => void;
+    const up = new Promise<void>((resolve) => (comeUp = resolve));
+    target.exec = ((original) => async (cmd, options) => {
+      await up;
+      return original(cmd, options);
+    })(target.exec.bind(target));
+    const controller = new AbortController();
+    const starting = remoteExec(config(target), ["touch", "ran"], {
+      push: ["**"],
+      signal: controller.signal,
+    });
+    setTimeout(() => controller.abort(), 20);
+    await expect(starting).rejects.toMatchObject({ name: "AbortError" });
+    comeUp();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await target.sessionDone;
+    expect(target.stdinClosed).toBe(true);
+    expect(target.requests).toEqual([]);
+    expect(target.commands.some((c) => c[1] === "run")).toBe(false);
+  });
+
   it("kill() signals through the session; abort SIGKILLs and skips pull", async () => {
     let release!: () => void;
     const exited = new Promise<number>((r) => (release = () => r(137)));

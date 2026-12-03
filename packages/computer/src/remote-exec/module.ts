@@ -22,7 +22,13 @@ import {
 import type { CodemodeModule } from "../runtime/codemode-module";
 import { unsafeToRepeat } from "../runtime/replay-safety";
 import type { WorkspaceModuleCallContext } from "../runtime/types";
-import { remoteExec, type RemoteExecOptions, type RemoteProcess, DEFAULT_AGENT_PATH } from "./exec";
+import {
+  remoteExec,
+  type RemoteExecOptions,
+  type RemoteProcess,
+  DEFAULT_AGENT_PATH,
+  unlessAborted,
+} from "./exec";
 import type { SyncFs } from "./fs";
 import { ensureRemoteExec, type RemoteExecBinaries } from "./install";
 import {
@@ -325,20 +331,6 @@ async function readOutput({ proc, fs, settings, id }: Running): Promise<RemoteEx
     ...(Object.keys(truncated).length > 0 ? { truncated } : {}),
     sync: { pushed: proc.pushed, pulled: await proc.pulled },
   };
-}
-
-// Waits for a step that can't be stopped, such as a container starting or the binary being
-// installed, unless the signal aborts first. The step carries on, so a later call can use it.
-function unlessAborted<T>(step: Promise<T>, signal: AbortSignal): Promise<T> {
-  const aborted = () =>
-    Object.assign(new Error("The operation was aborted"), { name: "AbortError" });
-  step.catch(() => undefined);
-  if (signal.aborted) return Promise.reject(aborted());
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(aborted());
-    signal.addEventListener("abort", onAbort, { once: true });
-    step.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
-  });
 }
 
 export function createExecModule(options: ExecModuleOptions): CodemodeModule {
