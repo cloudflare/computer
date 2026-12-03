@@ -327,6 +327,20 @@ async function readOutput({ proc, fs, settings, id }: Running): Promise<RemoteEx
   };
 }
 
+// Waits for a step that can't be stopped, such as a container starting or the binary being
+// installed, unless the signal aborts first. The step carries on, so a later call can use it.
+function unlessAborted<T>(step: Promise<T>, signal: AbortSignal): Promise<T> {
+  const aborted = () =>
+    Object.assign(new Error("The operation was aborted"), { name: "AbortError" });
+  step.catch(() => undefined);
+  if (signal.aborted) return Promise.reject(aborted());
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(aborted());
+    signal.addEventListener("abort", onAbort, { once: true });
+    step.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+  });
+}
+
 export function createExecModule(options: ExecModuleOptions): CodemodeModule {
   const settings = outputSettings(options.output);
   const agentPath = options.agentPath ?? DEFAULT_AGENT_PATH;
@@ -441,7 +455,7 @@ export function createExecModule(options: ExecModuleOptions): CodemodeModule {
       const run = async () =>
         remoteExec(
           {
-            target: await target(context),
+            target: await unlessAborted(target(context), signal),
             fs,
             agentPath,
             id,
