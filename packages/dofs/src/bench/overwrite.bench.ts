@@ -1,6 +1,6 @@
 // Overwrite and read latency benchmark.
 //
-// Runs under @cloudflare/vitest-pool-workers so every statement drives
+// Runs under @cloudflare/vitest-plugin so every statement drives
 // a REAL Durable Object SqlStorage, like the other harnesses here.
 //
 // What this measures:

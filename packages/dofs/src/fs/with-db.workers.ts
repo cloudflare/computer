@@ -1,5 +1,5 @@
 // Workers-backed implementation. Vitest config aliases ./with-db.js to
-// this file when running under @cloudflare/vitest-pool-workers, so every
+// this file when running under @cloudflare/vitest-plugin, so every
 // test that calls withDB(fn) ends up driving a real Durable Object's
 // SQLite storage instead of a node:sqlite in-memory DB.
 
