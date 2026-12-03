@@ -422,12 +422,15 @@ impl Session {
                 let keep_io = keeper::KeepIo {
                     stdin: prepare.get_spec()?.get_stdin(),
                     merge_stderr: prepare.get_spec()?.get_merge_stderr(),
+                    ignore_stdout: prepare.get_spec()?.get_ignore_stdout(),
+                    ignore_stderr: prepare.get_spec()?.get_ignore_stderr(),
                 };
                 if spec.argv.is_empty() {
                     return Err(Error::protocol("argv is empty"));
                 }
-                if self.retention_ms == 0 && (keep_io.stdin || keep_io.merge_stderr) {
-                    return Err(Error::protocol("stdin and mergeStderr need Begin.retentionMs"));
+                let keeps = keep_io.stdin || keep_io.merge_stderr || keep_io.ignore_stdout || keep_io.ignore_stderr;
+                if self.retention_ms == 0 && keeps {
+                    return Err(Error::protocol("stdin, mergeStderr and ignore* need Begin.retentionMs"));
                 }
                 parse_owner(&spec.user)?;
                 let pull = prepare.get_pull()?;

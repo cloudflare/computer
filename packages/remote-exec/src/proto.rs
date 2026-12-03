@@ -172,6 +172,12 @@ mod tests {
                 if spec.get_merge_stderr() {
                     spec_json["mergeStderr"] = json!(true);
                 }
+                if spec.get_ignore_stdout() {
+                    spec_json["ignoreStdout"] = json!(true);
+                }
+                if spec.get_ignore_stderr() {
+                    spec_json["ignoreStderr"] = json!(true);
+                }
                 json!({ "type": "prepare", "spec": spec_json,
                         "pull": { "root": pull.get_root().unwrap().to_str().unwrap(), "globs": text_list_json(pull.get_globs().unwrap()) } })
             }

@@ -42,6 +42,9 @@ export interface RunSpec {
   stdin?: boolean;
   /** With a keeper only: the command's stderr goes to its stdout, in one spool. */
   mergeStderr?: boolean;
+  /** With a keeper only: streams nobody reads go to /dev/null, not to a spool. */
+  ignoreStdout?: boolean;
+  ignoreStderr?: boolean;
 }
 
 export interface Skipped {
@@ -224,6 +227,8 @@ export function encodeRequest(request: Request): Uint8Array {
       spec.user = request.spec.user;
       if (request.spec.stdin) spec.stdin = true;
       if (request.spec.mergeStderr) spec.mergeStderr = true;
+      if (request.spec.ignoreStdout) spec.ignoreStdout = true;
+      if (request.spec.ignoreStderr) spec.ignoreStderr = true;
       setSelection(p._initPull(), request.pull);
       break;
     }

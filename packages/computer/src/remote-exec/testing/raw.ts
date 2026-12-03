@@ -195,6 +195,8 @@ export function decodeRequest(frame: Uint8Array): Request {
           user: p.spec.user,
           ...(p.spec.stdin ? { stdin: true } : {}),
           ...(p.spec.mergeStderr ? { mergeStderr: true } : {}),
+          ...(p.spec.ignoreStdout ? { ignoreStdout: true } : {}),
+          ...(p.spec.ignoreStderr ? { ignoreStderr: true } : {}),
         },
         pull: { root: p.pull.root, globs: list(p.pull.globs) },
       };

@@ -355,7 +355,8 @@ The container must outlast a reset:
   longer than the 3 `retentionMs` defaults to.
 - Leave room on disk. `REMOTE_EXEC_SPOOL_MAX_BYTES`, in the image's environment, is how much of a
   stream the keeper holds that hasn't been delivered, 64 MiB by default: past it, whoever writes
-  waits. What has been delivered stays on disk until the command's session ends.
+  waits. What has been delivered stays on disk until the command's session ends. A stream that's
+  `"ignore"`d goes to `/dev/null`, and takes none.
 - `ExecSandbox` holds its snapshot while commands are kept, and remembers its egress route in
   storage: after a restart it routes the container again for the same egress, and refuses any
   other while kept commands still run. Without a saved route, as for a `ContainerExec` with no

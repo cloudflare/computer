@@ -47,6 +47,8 @@ struct RunSpec {
                             # little-endian length and that many bytes, then a 0 length for the
                             # end. EOF without it is a disconnect, which leaves stdin open.
   mergeStderr @5 :Bool;     # stderr goes to stdout's pipe, so one spool keeps them interleaved
+  ignoreStdout @6 :Bool;    # the stream goes to /dev/null, not to a spool nobody reads
+  ignoreStderr @7 :Bool;
 
   struct EnvVar {
     name  @0 :Text;

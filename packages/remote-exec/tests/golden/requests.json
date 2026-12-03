@@ -123,6 +123,24 @@
     }
   },
   {
+    "name": "prepare-ignored",
+    "request": {
+      "type": "prepare",
+      "spec": {
+        "argv": ["make"],
+        "cwd": "/workspace",
+        "env": {},
+        "user": "",
+        "ignoreStdout": true,
+        "ignoreStderr": true
+      },
+      "pull": {
+        "root": "/workspace",
+        "globs": []
+      }
+    }
+  },
+  {
     "name": "await-start",
     "request": {
       "type": "awaitStart"

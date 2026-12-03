@@ -299,6 +299,9 @@ export async function remoteExec(
           user,
           ...(runStdin === undefined ? {} : { stdin: true }),
           ...(options.stderr === "combined" ? { mergeStderr: true } : {}),
+          // Nobody reads them, so they mustn't fill the container's disk.
+          ...(options.stdout === "ignore" ? { ignoreStdout: true } : {}),
+          ...(options.stderr === "ignore" ? { ignoreStderr: true } : {}),
         },
         pull: { root: containerRoot, globs: pullGlobs },
       },

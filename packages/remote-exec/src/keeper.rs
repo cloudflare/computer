@@ -289,6 +289,10 @@ pub struct KeepIo {
     pub stdin: bool,
     /// The command's stderr is its stdout pipe: one spool, in the order it wrote them.
     pub merge_stderr: bool,
+    /// Streams nobody reads, which go to /dev/null rather than fill the disk. A merged stderr goes
+    /// where stdout does.
+    pub ignore_stdout: bool,
+    pub ignore_stderr: bool,
 }
 
 /// The command's stdin, spooled like its output: `receive()` appends what the host sends, as fast
@@ -447,10 +451,18 @@ impl Job {
                 .open(dir.join(name))
         };
         let spool = [open("stdout")?, open("stderr")?];
-        let (out_r, out_w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC)?;
+        let null = || -> io::Result<OwnedFd> { Ok(OpenOptions::new().write(true).open("/dev/null")?.into()) };
+        let (out_r, out_w) = if io.ignore_stdout {
+            (None, null()?)
+        } else {
+            let (r, w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC)?;
+            (Some(r), w)
+        };
         // Merged, stderr is stdout's pipe, and the stderr spool stays empty.
         let (err_r, err_w) = if io.merge_stderr {
             (None, out_w.try_clone()?)
+        } else if io.ignore_stderr {
+            (None, null()?)
         } else {
             let (r, w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC)?;
             (Some(r), w)
@@ -486,7 +498,7 @@ impl Job {
                 len: [0, 0],
                 lost: [0, 0],
                 lost_why: None,
-                closed: [false, err_r.is_none()],
+                closed: [out_r.is_none(), err_r.is_none()],
                 delivered: [0, 0],
                 exit: None,
                 gen: 0,
@@ -497,7 +509,7 @@ impl Job {
         if let (Some(pipe), Some(stdin)) = (pipe, job.stdin.clone()) {
             std::thread::spawn(move || stdin.write_to(pipe));
         }
-        for (s, r) in [(0, Some(out_r)), (1, err_r)] {
+        for (s, r) in [(0, out_r), (1, err_r)] {
             let Some(r) = r else { continue };
             let job = job.clone();
             std::thread::spawn(move || job.pump(s, File::from(r)));

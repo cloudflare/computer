@@ -256,6 +256,22 @@ export class RunSpec extends $.Struct {
   set mergeStderr(value: boolean) {
     $.utils.setBit(1, value, this);
   }
+  /**
+   * the stream goes to /dev/null, not to a spool nobody reads
+   *
+   */
+  get ignoreStdout(): boolean {
+    return $.utils.getBit(2, this);
+  }
+  set ignoreStdout(value: boolean) {
+    $.utils.setBit(2, value, this);
+  }
+  get ignoreStderr(): boolean {
+    return $.utils.getBit(3, this);
+  }
+  set ignoreStderr(value: boolean) {
+    $.utils.setBit(3, value, this);
+  }
   toString(): string {
     return "RunSpec_" + super.toString();
   }

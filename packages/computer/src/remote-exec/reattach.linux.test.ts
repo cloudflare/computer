@@ -371,6 +371,23 @@ describe("reattach", () => {
     }
   });
 
+  it("ignored output goes nowhere, rather than to the container's disk", async () => {
+    const script = "head -c 300000 /dev/zero; head -c 300000 /dev/zero >&2; touch written; sleep 1";
+    const proc = await remoteExec(config, ["sh", "-c", script], {
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    await eventually(
+      async () => (await fsp.stat(path.join(h.ctr, "written")).catch(() => null)) !== null,
+    );
+    const spool = path.join(String(h.env.REMOTE_EXEC_STATE_DIR), "jobs", proc.id);
+    for (const stream of ["stdout", "stderr"])
+      expect((await fsp.stat(path.join(spool, stream))).size, stream).toBe(0);
+    expect(await proc.exitCode).toBe(0);
+    expect(proc.stdout).toBeUndefined();
+    expect(proc.stderr).toBeUndefined();
+  });
+
   it("a reset while stdin is still open stops the command, saying why", async () => {
     const proc = await remoteExec(config, ["sh", "-c", "echo up; cat"], { stdin: "pipe" });
     const writer = (proc.stdin as WritableStream<Uint8Array>).getWriter();
