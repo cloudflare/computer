@@ -3,10 +3,11 @@
 //! The exec'd `remote-exec session` forks at Begin: the child, the **keeper**, `setsid`s and becomes
 //! the session proper (lock, push, baseline, the command, pull), serving requests on a control
 //! socket, `<run_dir>/<id>.ctl`; the parent stays the exec and only **relays** bytes between its
-//! stdio and that socket. The keeper doesn't die with the relay: when the control connection
-//! closes (the host's Durable Object was reset, say) it **detaches**, keeps the command running,
-//! and waits `retentionMs` for `remote-exec session --id <id> --attach`, a new relay, to send
-//! `Reattach`. Last connection wins: a new one shuts the old one down.
+//! stdio and that socket, then waits to reap the keeper. The keeper doesn't die with the relay's
+//! connection: when it closes (the host's Durable Object was reset, say) the keeper **detaches**,
+//! keeps the command running, and waits `retentionMs` for `remote-exec session --id <id>
+//! --attach`, a new relay, to send `Reattach`. Last connection wins: a new one shuts the old one
+//! down.
 //!
 //! The command writes to the keeper's pipes, not the platform's. A pump per stream appends what it
 //! writes to `<state_dir>/jobs/<id>/{stdout,stderr}` and senders copy the spool, from the offsets
@@ -69,7 +70,14 @@ pub fn job_dir(id: &str) -> PathBuf {
 }
 
 /// Fork the keeper. Returns, in the keeper only, the control listener and the relay's connection;
-/// the parent relays `stdin` (with whatever it has buffered already) and exits.
+/// the parent relays `stdin` (with whatever it has buffered already), waits for the keeper to exit,
+/// and exits.
+///
+/// The relay is the keeper's parent, and so the only process besides PID 1 that can reap it: were
+/// it to exit first, the keeper would become PID 1's child, and a PID 1 that never reaps, such as
+/// `sleep infinity`, would leave it a zombie. The platform's exec doesn't kill the relay when its
+/// host goes away, so it can wait. Its streams end as soon as the relay is done with them, so
+/// the host doesn't wait for a keeper that detached.
 pub fn split(id: &str, stdin: BufReader<io::Stdin>) -> Res<(UnixListener, UnixStream)> {
     private_dir(&run_dir())?;
     // Ids may be the host's idempotency key: a host that lost its answer (it restarted while the
@@ -114,9 +122,22 @@ pub fn split(id: &str, stdin: BufReader<io::Stdin>) -> Res<(UnixListener, UnixSt
                 Ok(conn) => relay(conn, stdin),
                 Err(e) => {
                     eprintln!("remote-exec session: can't reach the keeper: {e}");
+                    // Nobody else would connect to it: it would wait in accept() forever.
+                    unsafe {
+                        libc::kill(child, libc::SIGKILL);
+                    }
                     1
                 }
             };
+            unsafe {
+                let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
+                libc::dup2(null, 1);
+                libc::dup2(null, 2);
+                if null > 2 {
+                    libc::close(null);
+                }
+            }
+            procs::wait_exit(child);
             std::process::exit(code);
         }
     }
@@ -195,7 +216,8 @@ pub fn refuse(mut conn: UnixStream, code: &str, why: &str) {
     let _ = conn.shutdown(std::net::Shutdown::Both);
 }
 
-/// Copy stdin to the keeper and the keeper to stdout, until the keeper closes its end.
+/// Copy stdin to the keeper and the keeper to stdout, until the keeper closes its end or stdout
+/// breaks. Then shut the connection down, so the keeper knows nobody relays any more.
 fn relay(conn: UnixStream, mut stdin: BufReader<io::Stdin>) -> i32 {
     let mut up = match conn.try_clone() {
         Ok(c) => c,
@@ -221,14 +243,16 @@ fn relay(conn: UnixStream, mut stdin: BufReader<io::Stdin>) -> i32 {
     let mut buf = vec![0u8; CHUNK];
     loop {
         match down.read(&mut buf) {
-            Ok(0) | Err(_) => return 0,
+            Ok(0) | Err(_) => break,
             Ok(n) => {
                 if out.write_all(&buf[..n]).and_then(|_| out.flush()).is_err() {
-                    return 0;
+                    break;
                 }
             }
         }
     }
+    let _ = down.shutdown(std::net::Shutdown::Both);
+    0
 }
 
 /// Accept control connections for the keeper's lifetime. Each new one shuts the current one down,
