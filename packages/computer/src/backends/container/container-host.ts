@@ -39,8 +39,8 @@ import { CurrentContainerRuntimeIdentity } from "./container-runtime-identity";
 
 export type { ContainerExitInfo } from "./container-lifecycle";
 
-// Image key assumed when a caller names none. Matches the convention
-// wrangler documents for the `images` block.
+// Image key assumed when a caller names none. Matches the key the
+// container examples use in their `images` map.
 const DEFAULT_IMAGE_NAME = "app";
 
 // Identifies the Durable Object that owns the Workspace and answers
@@ -141,7 +141,9 @@ export class WorkspaceContainerAPI extends RpcTarget implements IWorkspaceContai
   constructor(ctx: DurableObjectState) {
     super();
     if (!ctx.container) {
-      throw new Error("WorkspaceContainerAPI: DO is not container-enabled (check wrangler.jsonc)");
+      throw new Error(
+        "WorkspaceContainerAPI: DO is not container-enabled (attach a container to its exports.durableObject() in cloudflare.config.ts)",
+      );
     }
     this.#container = ctx.container;
     this.#ctx = ctx;
@@ -276,9 +278,9 @@ export class WorkspaceContainerAPI extends RpcTarget implements IWorkspaceContai
    *
    * Under this scheduling policy the durable object owns the container
    * lifecycle, so the platform supplies no image of its own and
-   * `start()` has to name one. Wrangler prepares the images declared
-   * in the `images` block and exposes them as `ctx.container.images`,
-   * keyed by the name used there.
+   * `start()` has to name one. The deploy prepares the images declared
+   * in the container's `images` map and exposes them as
+   * `ctx.container.images`, keyed by the name used there.
    *
    * Only reached when no snapshot was supplied. A snapshot already
    * carries the filesystem an image would provide, and the platform
@@ -290,7 +292,7 @@ export class WorkspaceContainerAPI extends RpcTarget implements IWorkspaceContai
     const available = Object.keys(images ?? {});
     if (available.length === 0) {
       // Empty `images` means the platform schedules this container and
-      // picks the image from the wrangler containers block. That is a
+      // picks the image from the container's `image`. That is a
       // valid deployment, just not one this backend serves, and it
       // cannot be rescued here: no image name would resolve. Naming
       // the other backend is the whole value of this message, because
@@ -298,8 +300,8 @@ export class WorkspaceContainerAPI extends RpcTarget implements IWorkspaceContai
       // healthy for no visible reason.
       throw new Error(
         "container has no prepared images. This backend drives containers the " +
-          'durable object schedules, which requires `scheduling_policy: "durable_object"` ' +
-          "and an `images` map in the wrangler containers block. A " +
+          'durable object schedules, which requires `schedulingPolicy: "durable-object"` ' +
+          "and an `images` map in the container's defineContainer() in cloudflare.config.ts. A " +
           "platform-scheduled container is served by LegacyContainerBackend " +
           "from @cloudflare/computer/backends/container-legacy.",
       );

@@ -159,14 +159,14 @@ export interface ContainerBackendOptions {
   id?: string;
 
   // Which prepared image to boot, as a key into
-  // `ctx.container.images` — the names declared in the `images` block
-  // of the wrangler containers config. Not the container application
-  // name, which is a different field in that same block. Defaults to
-  // "app", matching wrangler's convention.
+  // `ctx.container.images` — the names declared in the `images` map
+  // of the container's defineContainer() in cloudflare.config.ts. Not
+  // the container application name, which is its `name` field.
+  // Defaults to "app", the key the container examples use.
   name?: string;
 
   // Instance size requested at launch. Under this scheduling policy
-  // the wrangler containers block rejects `instance_type`, because
+  // defineContainer() takes no `instanceType`, because
   // sizing belongs to the object once it owns the lifecycle, so this
   // is the only place to ask for one. Omitted lets the platform
   // choose, which is rarely what a workload that builds or compiles

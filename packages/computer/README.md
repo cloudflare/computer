@@ -124,18 +124,25 @@ export default {
 } satisfies ExportedHandler<Env>;
 ```
 
-`wrangler.jsonc`:
+`cloudflare.config.ts`:
 
-```jsonc
-{
-  "compatibility_flags": ["nodejs_compat"],
-  "durable_objects": {
-    "bindings": [{ "name": "Agent", "class_name": "Agent" }]
+```ts
+import { bindings, defineConfig, exports } from "cf/config";
+
+export default defineConfig({
+  worker: {
+    name: "my-agent",
+    compatibilityDate: "2026-06-17",
+    compatibilityFlags: ["nodejs_compat"],
+    entrypoint: "src/index.ts",
+    env: {
+      Agent: bindings.durableObject({ worker: "my-agent", exportName: "Agent" }),
+    },
+    exports: {
+      Agent: exports.durableObject({ storage: "sqlite" }),
+    },
   },
-  "migrations": [
-    { "tag": "v1", "new_sqlite_classes": ["Agent"] }
-  ]
-}
+});
 ```
 
 To run commands against those files, add an execution backend. The
@@ -166,13 +173,16 @@ export class Agent extends withWorkspace(
 ) {}
 ```
 
-Add the loader binding and the `experimental` flag to `wrangler.jsonc`:
+Add the loader binding and the `experimental` flag to `cloudflare.config.ts`:
 
-```jsonc
-{
-  "compatibility_flags": ["nodejs_compat", "experimental"],
-  "worker_loaders": [{ "binding": "LOADER" }]
-}
+```ts
+worker: {
+  compatibilityFlags: ["nodejs_compat", "experimental"],
+  env: {
+    // ...
+    LOADER: bindings.workerLoader(),
+  },
+},
 ```
 
 The worker shell ships as feature groups: an always-on core plus
@@ -261,13 +271,19 @@ new Workspace({
 });
 ```
 
-With wrangler, pass a path instead. It's read from the Worker upload
-under `/bundle`, so each file has to be uploaded under its own path:
+With the Wrangler bundler, pass a path instead. It's read from the
+Worker upload under `/bundle`, so each file has to be uploaded under its
+own path. The rule goes in `wrangler.config.ts`, beside
+`cloudflare.config.ts`:
 
-```jsonc
-// wrangler.jsonc, with "main": "src/index.ts"
-"find_additional_modules": true,
-"rules": [{ "type": "Data", "globs": ["skills/**/*"], "fallthrough": true }]
+```ts
+// wrangler.config.ts, with entrypoint "src/index.ts"
+import { defineWranglerConfig } from "wrangler/experimental-config";
+
+export default defineWranglerConfig({
+  findAdditionalModules: true,
+  rules: [{ type: "Data", globs: ["skills/**/*"], fallthrough: true }],
+});
 ```
 
 ```ts

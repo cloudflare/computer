@@ -136,10 +136,10 @@ describe("image resolution failures", () => {
     );
   });
 
-  test("an empty images map explains the wrangler configuration it expects", async () => {
+  test("an empty images map explains the container configuration it expects", async () => {
     const { ctx } = fakeCtx({ images: {} });
 
-    await expect(new WorkspaceContainerAPI(ctx).start(spec())).rejects.toThrow(/scheduling_policy/);
+    await expect(new WorkspaceContainerAPI(ctx).start(spec())).rejects.toThrow(/schedulingPolicy/);
   });
 
   test("an unknown image name lists the prepared images", async () => {
