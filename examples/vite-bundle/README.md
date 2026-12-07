@@ -104,7 +104,7 @@ examples/vite-bundle/
 ## Limits
 
 - Text files only. Files are read as UTF-8, so binary files are
-  corrupted. For binary files, use the Wrangler form of `WorkerBundle`
+  corrupted. For binary files, use the Wrangler bundler form of `WorkerBundle`
   shown in [`examples/worker-shell`](../worker-shell).
 - Dotfiles and `node_modules` are skipped, as with `import.meta.glob`.
 - The bundled files count toward the Worker's script size.

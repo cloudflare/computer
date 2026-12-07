@@ -34,8 +34,8 @@ worker-configuration.d.ts
 # next to each cloudflare.config.ts.
 .cloudflare/
 
-# Local secrets for `wrangler dev`. Examples document putting
-# Cloudflare API credentials in .dev.vars files that wrangler reads
+# Local secrets for `cf dev` and `wrangler dev`. Examples document
+# putting Cloudflare API credentials in .dev.vars files that both read
 # from the example directory; they must never be committed.
 .dev.vars
 **/.dev.vars
