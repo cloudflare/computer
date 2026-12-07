@@ -138,7 +138,7 @@ export class LegacyWorkspaceContainerAPI extends RpcTarget implements ILegacyWor
     super();
     if (!ctx.container) {
       throw new Error(
-        "LegacyWorkspaceContainerAPI: DO is not container-enabled (check wrangler.jsonc)",
+        "LegacyWorkspaceContainerAPI: DO is not container-enabled (attach a container to its exports.durableObject() in cloudflare.config.ts)",
       );
     }
     this.#container = ctx.container;

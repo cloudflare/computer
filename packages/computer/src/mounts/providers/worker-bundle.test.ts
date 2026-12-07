@@ -197,7 +197,7 @@ describe("WorkerBundle", () => {
     const bundleDir = tempDir();
     writeFileSync(join(bundleDir, "index.js"), "");
     expect(() => bundle("templates", {}, bundleDir)).toThrow(/does not exist/);
-    expect(() => bundle("templates", {}, bundleDir)).toThrow(/find_additional_modules/);
+    expect(() => bundle("templates", {}, bundleDir)).toThrow(/findAdditionalModules/);
     expect(() => bundle("templates", {}, bundleDir)).toThrow(/templates\/\*\*\/\*/);
     expect(() => bundle("templates", {}, bundleDir)).toThrow(/computerBundle\(\)/);
     expect(() => bundle("templates", {}, bundleDir)).toThrow(/computer:bundle\/src\/templates/);
@@ -207,7 +207,7 @@ describe("WorkerBundle", () => {
     const bundleDir = tempDir();
     writeFileSync(join(bundleDir, "__VITE_WORKER_ENTRY__"), "");
     expect(() => bundle("templates", {}, bundleDir)).toThrow(/vite dev/);
-    expect(() => bundle("templates", {}, bundleDir)).not.toThrow(/find_additional_modules/);
+    expect(() => bundle("templates", {}, bundleDir)).not.toThrow(/findAdditionalModules/);
     expect(() => bundle("templates", {}, bundleDir)).toThrow(/computerBundle\(\)/);
   });
 

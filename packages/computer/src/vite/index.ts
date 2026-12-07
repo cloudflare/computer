@@ -16,8 +16,8 @@
 // Vite then does the heavy lifting, the same way in dev and in build:
 // each file becomes its own module, loaded only when the mount is
 // copied in; edits and new files invalidate the module; and `vite
-// build` emits one small chunk per file, which wrangler uploads as an
-// ES module. `?raw` reads files as UTF-8 text, so this is for text
+// build` emits one small chunk per file, which `cf deploy` uploads as
+// an ES module. `?raw` reads files as UTF-8 text, so this is for text
 // files only. Like `import.meta.glob`, it skips dotfiles and
 // node_modules.
 //

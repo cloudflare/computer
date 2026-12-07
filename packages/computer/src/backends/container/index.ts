@@ -6,11 +6,11 @@
 // capnweb WebSocket.
 //
 // This backend serves containers the durable object schedules, which
-// the wrangler containers block selects with
-// `scheduling_policy: "durable_object"` and an `images` map. Under
+// a defineContainer() in cloudflare.config.ts selects with
+// `schedulingPolicy: "durable-object"` and an `images` map. Under
 // that policy the object owns the container lifecycle, so every
 // start() has to name the image and may name an instance size; the
-// block itself rejects `instance_type` and `max_instances`.
+// container itself takes no `instanceType` or `maxInstances`.
 //
 // A container the platform schedules is a different deployment shape
 // and is served by LegacyContainerBackend from

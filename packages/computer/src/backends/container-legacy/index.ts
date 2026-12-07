@@ -6,7 +6,7 @@
 // capnweb WebSocket.
 //
 // This backend serves containers the platform schedules: the
-// wrangler containers block names the image and the instance type,
+// container's defineContainer() names the image and the instance type,
 // and start() passes neither. A container the durable object
 // schedules itself must name both at launch, which this backend has
 // no way to express; use @cloudflare/computer/backends/container for
