@@ -249,7 +249,7 @@ so each example can declare its own dependencies and scripts.
 ## Testing
 
 - **Unit tests live next to source.** Packages follow the `foo.ts` + `foo.test.ts` convention.
-- **Workerd integration tests** for WorkerShellBackend, Workspace RPC, and `workspace.runtime` live in `packages/computer/tests/` with dedicated Vitest and Wrangler configuration.
+- **Workerd integration tests** for WorkerShellBackend, Workspace RPC, and `workspace.runtime` live in `packages/computer/tests/`, each with its own Vitest configuration and `cloudflare.<name>.config.ts`.
 - **Container and load harness tests** live in `packages/computer/test-harness/`:
   - `end-to-end.test.ts` — DO ↔ container round-trip
   - `shell.test.ts` — shell surface against a real backend

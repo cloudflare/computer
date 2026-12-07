@@ -246,7 +246,7 @@ policy. The backend does not own the external runtime's lifecycle.
   its own call. The previous in-isolate event log shape didn't
   survive the move to per-call workspace stubs (each exec
   fetches its own stub through `env.HOST.getWorkspace()`).
-- **PATH-walk diagnostics in wrangler dev.** just-bash probes
+- **PATH-walk diagnostics in `cf dev`.** just-bash probes
   every directory on `$PATH` for every command name. Each miss
   resolves a rejected RPC promise that workerd's rpc layer
   flags as "Uncaught" in the dev log, even though just-bash
@@ -287,12 +287,12 @@ export class MyAgent extends DurableObject<Env> {
 }
 ```
 
-With the binding declared in Wrangler:
+With the binding declared in `cloudflare.config.ts`:
 
-```jsonc
-{
-  "artifacts": [{ "binding": "ARTIFACTS", "namespace": "default" }]
-}
+```ts
+env: {
+  ARTIFACTS: bindings.artifacts({ namespace: "default" }),
+},
 ```
 
 `artifacts repo list` inside `bash.exec` then forwards to the
