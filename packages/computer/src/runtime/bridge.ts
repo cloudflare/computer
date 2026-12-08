@@ -319,6 +319,8 @@ interface FetchBody {
   pending?: Promise<ReadableStreamReadResult<Uint8Array>>;
   // What's left of a chunk larger than one call can carry.
   rest?: Uint8Array;
+  // The reader has ended, though the last bytes it gave may not have gone to the isolate yet.
+  ended?: boolean;
 }
 
 // A stream argument in a replayable run, fed by the isolate's `stream.push` calls.
@@ -1900,24 +1902,16 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
       throw new Error(`fetch response headers exceed ${this.#maxPayloadBytes} bytes.`);
     }
     this.#fetchBodies.set(id, body);
-    // Waits for the first chunk, then takes whatever else has already arrived, so a body that
-    // came whole, as a small one does, ends in this answer.
-    const chunks: Uint8Array[] = [];
-    let size = 0;
-    let step = await this.#nextChunk(
+    const first = await this.#gather(
       id,
       body,
       room,
       answerBy(deadline, this.#maxCallDurationMs),
       signal,
     );
-    while ("chunk" in step) {
-      chunks.push(step.chunk);
-      size += step.chunk.byteLength;
-      if (size >= room) break;
-      step = await this.#nextChunk(id, body, room - size, Date.now(), signal);
-    }
-    return { ...head, first: concatBytes(chunks, size), done: "done" in step };
+    if ("again" in first) return { ...head, first: new Uint8Array(0), done: false };
+    if (first.done) this.#fetchBodies.delete(id);
+    return { ...head, first: first.bytes, done: first.done };
   }
 
   // A Worker keeps at most six connections open and queues the rest, so requests wait here for
@@ -1943,17 +1937,49 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
     if (typeof id !== "string") throw new TypeError("net.read takes a fetch id.");
     const body = this.#fetchBodies.get(id);
     if (body === undefined) throw new Error("This fetch response body has already ended.");
-    return this.#nextChunk(
+    const read = await this.#gather(
       id,
       body,
       this.#chunkBytes,
       answerBy(deadline, this.#maxCallDurationMs),
       signal,
     );
+    if ("again" in read) return read;
+    // A body's last bytes go first, and its end with the next read.
+    if (read.bytes.byteLength > 0 || !read.done) return { chunk: read.bytes };
+    this.#fetchBodies.delete(id);
+    return { done: true };
+  }
+
+  // Waits until `by` for the body's next chunk, then takes whatever else has already arrived, up
+  // to `maxBytes`. The network delivers a body a few kilobytes at a time, so a read that took one
+  // chunk would take a call for each.
+  async #gather(
+    id: string,
+    body: FetchBody,
+    maxBytes: number,
+    by: number,
+    signal: AbortSignal,
+  ): Promise<{ bytes: Uint8Array; done: boolean } | { again: true }> {
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    try {
+      let step = await this.#nextChunk(body, maxBytes, by, signal);
+      while ("chunk" in step) {
+        chunks.push(step.chunk);
+        size += step.chunk.byteLength;
+        if (size >= maxBytes) break;
+        step = await this.#nextChunk(body, maxBytes - size, Date.now(), signal);
+      }
+      if ("again" in step && chunks.length === 0) return { again: true };
+      return { bytes: concatBytes(chunks, size), done: "done" in step };
+    } catch (error) {
+      this.#fetchBodies.delete(id);
+      throw error;
+    }
   }
 
   async #nextChunk(
-    id: string,
     body: FetchBody,
     maxBytes: number,
     by: number,
@@ -1968,18 +1994,13 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
       return { chunk: bytes.slice(0, maxBytes) };
     };
     if (body.rest !== undefined) return take(body.rest);
+    if (body.ended === true) return { done: true };
     body.pending ??= body.reader.read();
-    let outcome: { value: ReadableStreamReadResult<Uint8Array> } | undefined;
-    try {
-      outcome = await until(body.pending, by, signal);
-    } catch (error) {
-      this.#fetchBodies.delete(id);
-      throw error;
-    }
+    const outcome = await until(body.pending, by, signal);
     if (outcome === undefined) return { again: true };
     body.pending = undefined;
     if (outcome.value.done) {
-      this.#fetchBodies.delete(id);
+      body.ended = true;
       return { done: true };
     }
     return take(asBytes(outcome.value.value));
