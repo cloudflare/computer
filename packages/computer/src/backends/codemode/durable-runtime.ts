@@ -26,9 +26,14 @@
 
 export const DURABLE_MODULE = "workspace-durable.js";
 
-export function durableRuntimeModule(): string {
+export function durableRuntimeModule(maxFetchBufferBytes: number): string {
   return `
     let active = false;
+    // The most bytes a fetch response's arrayBuffer(), bytes(), text(), json(), blob() or
+    // formData() reads. Its body streams any size.
+    const FETCH_BUFFER_BYTES = ${maxFetchBufferBytes};
+    // Numbers a run's fetches, the same on every replay.
+    let fetchCount = 0;
     let host;
     let virtualNow = 0;
     let startedAt = 0;
@@ -79,6 +84,7 @@ export function durableRuntimeModule(): string {
       for (const event of schedule) if (event > 0) expected.add(event);
       realSetTimeout = globalThis.setTimeout;
       realClearTimeout = globalThis.clearTimeout;
+      fetchCount = 0;
       installRandom(durable.seed);
       installClock();
       installTimers();
@@ -402,11 +408,15 @@ export function durableRuntimeModule(): string {
       };
     }
 
-    // fetch goes through the host as a capability call, so it's journaled
-    // and its response replays like any other.
+    // fetch goes through the host as a capability call, so it's journaled and its response
+    // replays like any other. The answer is the response's head and the first chunk of its body;
+    // the body's stream reads the rest a chunk at a time as code reads it, with net.read calls
+    // on the id the request went with, and net.cancel stops the host reading it early.
     function installFetch(call) {
       const nullBody = new Set([101, 103, 204, 205, 304]);
       globalThis.fetch = async (input, init) => {
+        // Taken before anything waits, so ids follow the order code called fetch in.
+        const id = "f" + ++fetchCount;
         const request = new Request(input, init);
         const signal = init && init.signal ? init.signal : input instanceof Request ? input.signal : undefined;
         if (signal && signal.aborted) throw signal.reason;
@@ -414,6 +424,7 @@ export function durableRuntimeModule(): string {
           ? null
           : new Uint8Array(await request.arrayBuffer());
         const pending = call("net", "fetch", [{
+          id,
           url: request.url,
           method: request.method,
           redirect: request.redirect,
@@ -423,19 +434,146 @@ export function durableRuntimeModule(): string {
         let abort;
         const result = await (signal
           ? Promise.race([pending, new Promise((_, reject) => {
-              abort = () => reject(signal.reason);
+              abort = () => {
+                reject(signal.reason);
+                // The host may still answer, with a body nobody will read.
+                pending.then((late) => late.done === true ? undefined : cancelBody(call, id, signal.reason), () => {});
+              };
               signal.addEventListener("abort", abort, { once: true });
             })]).finally(() => signal.removeEventListener("abort", abort))
           : pending);
-        const response = new Response(nullBody.has(result.status) ? null : result.body, {
+        const empty = nullBody.has(result.status) || request.method === "HEAD";
+        if (empty && result.done !== true) void cancelBody(call, id);
+        const response = new Response(empty ? null : bodyStream(call, id, result, signal), {
           status: result.status,
           statusText: result.statusText,
           headers: result.headers,
         });
-        Object.defineProperty(response, "url", { value: result.url });
-        Object.defineProperty(response, "redirected", { value: result.redirected });
-        return response;
+        return buffered(withHead(response, result.url, result.redirected));
       };
+    }
+
+    function cancelBody(call, id, reason) {
+      return call("net", "cancel", [id, reason === undefined ? null : String(reason)]).then(() => undefined, () => undefined);
+    }
+
+    function withHead(response, url, redirected) {
+      Object.defineProperty(response, "url", { value: url });
+      Object.defineProperty(response, "redirected", { value: redirected });
+      return response;
+    }
+
+    // A fetch response's body, read from the host only as code reads it. Aborting the request's
+    // signal fails it and stops the host reading, as it would a real fetch's.
+    function bodyStream(call, id, result, signal) {
+      let first = result.first;
+      // Whether the host is still reading the body for this stream.
+      let open = result.done !== true;
+      let onAbort;
+      const finish = () => {
+        open = false;
+        if (onAbort !== undefined) signal.removeEventListener("abort", onAbort);
+      };
+      return new ReadableStream({
+        start(controller) {
+          if (!open || !signal) return;
+          onAbort = () => {
+            if (!open) return;
+            finish();
+            controller.error(signal.reason);
+            void cancelBody(call, id, signal.reason);
+          };
+          signal.addEventListener("abort", onAbort, { once: true });
+        },
+        async pull(controller) {
+          const chunk = first;
+          first = undefined;
+          if (chunk != null && chunk.byteLength > 0) {
+            controller.enqueue(chunk);
+            if (!open) controller.close();
+            return;
+          }
+          if (!open) return controller.close();
+          for (;;) {
+            let answer;
+            try {
+              answer = await call("net", "read", [id]);
+            } catch (error) {
+              if (!open) return;
+              finish();
+              throw error;
+            }
+            // Cancelled or aborted while the read was out.
+            if (!open) return;
+            if (answer.again === true) continue;
+            if (answer.done === true) {
+              finish();
+              return controller.close();
+            }
+            return controller.enqueue(answer.chunk);
+          }
+        },
+        cancel(reason) {
+          first = undefined;
+          if (!open) return undefined;
+          finish();
+          return cancelBody(call, id, reason);
+        },
+      }, { highWaterMark: 0 });
+    }
+
+    function tooLarge() {
+      return new Error("fetch response body exceeds " + FETCH_BUFFER_BYTES + " bytes; read response.body as a stream for larger responses.");
+    }
+
+    // A response whose readers that buffer its body read at most FETCH_BUFFER_BYTES, and fail
+    // past that, while its body streams any size. Its clones keep the limit.
+    function buffered(response) {
+      const read = async () => {
+        if (response.bodyUsed) throw new TypeError("Body has already been used.");
+        if (response.body === null) return new Uint8Array(0);
+        const reader = response.body.getReader();
+        const length = response.headers.get("content-length");
+        if (length !== null && Number(length) > FETCH_BUFFER_BYTES) {
+          // Not waited for: a clone's cancel settles only once every branch is cancelled.
+          reader.cancel(tooLarge().message).catch(() => {});
+          throw tooLarge();
+        }
+        const chunks = [];
+        let total = 0;
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          total += value.byteLength;
+          if (total > FETCH_BUFFER_BYTES) {
+            // Not waited for: a clone's cancel settles only once every branch is cancelled.
+          reader.cancel(tooLarge().message).catch(() => {});
+            throw tooLarge();
+          }
+          chunks.push(value);
+        }
+        const bytes = new Uint8Array(total);
+        let at = 0;
+        for (const chunk of chunks) {
+          bytes.set(chunk, at);
+          at += chunk.byteLength;
+        }
+        return bytes;
+      };
+      const text = async () => new TextDecoder().decode(await read());
+      const readers = {
+        arrayBuffer: async () => (await read()).buffer,
+        bytes: read,
+        text,
+        json: async () => JSON.parse(await text()),
+        blob: async () => new Blob([await read()], { type: response.headers.get("content-type") ?? "" }),
+        formData: async () => new Response(await read(), { headers: response.headers }).formData(),
+        clone: () => buffered(withHead(Response.prototype.clone.call(response), response.url, response.redirected)),
+      };
+      for (const [name, value] of Object.entries(readers)) {
+        Object.defineProperty(response, name, { value, writable: true, configurable: true });
+      }
+      return response;
     }
   `;
 }

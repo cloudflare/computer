@@ -210,12 +210,18 @@ function streamCost(name: string, bytes: number, journaled: boolean): number | u
   return journaled ? bytes : undefined;
 }
 
+// Read the rest of a fetch response's body, a chunk at a time, and stop reading it early.
+const FETCH_BODY_CALLS = new Set(["net.read", "net.cancel"]);
+
 // Calls that move a stream's bytes. They don't count against the call and byte budgets: a
 // command's output would spend those on its own. In a replayable run, the bytes they journal
 // count against maxStreamBytes instead.
-// A file range read is one too: it is how code reads a file larger than one call carries.
+// A file range read is one too: it is how code reads a file larger than one call carries. So
+// are a fetch body's reads, which are how code reads a response larger than one call carries.
 function isStreamCall(name: string): boolean {
-  if (name === "stream.push" || name === FILE_RANGE_CALL) return true;
+  if (name === "stream.push" || name === FILE_RANGE_CALL || FETCH_BODY_CALLS.has(name)) {
+    return true;
+  }
   const op = memberOp(name)?.op;
   return op !== undefined && op !== "await" && !CALL_OPS.has(op) && !ITERATOR_OPS.has(op);
 }
@@ -304,6 +310,15 @@ function asBytes(value: unknown): Uint8Array {
     return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
   }
   throw new TypeError("A readable() member's stream must give bytes.");
+}
+
+// A fetch response's body the isolate is still reading.
+interface FetchBody {
+  readonly reader: ReadableStreamDefaultReader<Uint8Array>;
+  // A read still waiting when the last call had to answer.
+  pending?: Promise<ReadableStreamReadResult<Uint8Array>>;
+  // What's left of a chunk larger than one call can carry.
+  rest?: Uint8Array;
 }
 
 // A stream argument in a replayable run, fed by the isolate's `stream.push` calls.
@@ -417,6 +432,10 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
   #fetchesInFlight = 0;
   #fetchesRunning = 0;
   readonly #fetchQueue: Array<() => void> = [];
+  // Bodies of fetch responses the isolate is still reading, by the id it sent with the request.
+  readonly #fetchBodies = new Map<string, FetchBody>();
+  // Every id this scope made a fetch with, so a read of a body that ended can say so.
+  readonly #fetchIds = new Set<string>();
   readonly #abortControllers = new Set<AbortController>();
   // Stream cancellations and early disposals still running. The scope
   // ends only once they finish, or run out of time.
@@ -671,6 +690,19 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
       this.#journal?.diverged(message);
       return reject(message);
     }
+    // A fetch this scope didn't make was answered from the journal, so its body was being read
+    // by a host that's gone. Reading it again would mean sending the request again.
+    if (
+      step?.kind === "live" &&
+      name === "net.read" &&
+      typeof args[0] === "string" &&
+      !this.#fetchIds.has(args[0])
+    ) {
+      const message =
+        "The execution was interrupted while reading a fetch response body, which can't resume.";
+      this.#journal?.diverged(message);
+      return reject(message);
+    }
     // Stable across attempts for a journaled call, unique otherwise.
     const callId = `${this.#execution.id}:${step?.kind === "live" ? step.seq : crypto.randomUUID()}`;
     const abort = new AbortController();
@@ -711,7 +743,9 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
             context,
           );
         }
-        if (name === "net.fetch") return this.#fetchFor(args[0], abort.signal);
+        if (name === "net.fetch") return this.#fetchFor(args[0], deadline, abort.signal);
+        if (name === "net.read") return this.#readFetchBody(args, deadline, abort.signal);
+        if (name === "net.cancel") return this.#cancelFetchBody(args);
         if (name === "stream.push") return this.#push(args, deadline, abort.signal);
         if (name === "signal.abort") return this.#abortSignal(args);
         const operation = name.startsWith("fs.") ? name.slice(3) : name;
@@ -956,6 +990,7 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
     }
     await Promise.allSettled([...this.#inFlight]);
     this.#dropMembers();
+    this.#dropFetchBodies();
     this.#iterators.clear();
     for (const entry of this.#argumentStreams.values()) {
       if (!entry.closed) {
@@ -1823,35 +1858,172 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
     return typeof fn === "function" ? fn : undefined;
   }
 
-  // A fetch the isolate journals goes through here: the request crosses
-  // as plain data, the host makes it through the backend's egress, and
-  // the response comes back buffered.
-  async #fetchFor(spec: unknown, signal: AbortSignal) {
+  // A fetch the isolate journals goes through here: the request crosses as plain data, and the
+  // host makes it through the backend's egress. The answer is the response's head and the first
+  // chunk of its body, in what room the head leaves, so a small response takes one call. The
+  // isolate reads the rest with `net.read` on the id it sent, and stops with `net.cancel`.
+  //
+  // A run started on code from before bodies streamed sends no id, and gets the whole body in
+  // the answer, as that code expects.
+  async #fetchFor(spec: unknown, deadline: number, signal: AbortSignal) {
     if (this.#fetch === undefined) throw new Error("Workspace code has no network access.");
     const fetch = this.#fetch;
     const request = parseFetchRequest(spec, signal);
-    // A Worker keeps at most six connections open and queues the rest,
-    // which also bounds how many buffered bodies this object holds.
+    const id = (spec as { id?: unknown }).id;
+    if (id === undefined) {
+      return this.#withFetchSlot(signal, async () => {
+        const response = await fetch(request);
+        return {
+          ...responseHead(response),
+          body: await readLimited(response, this.#maxPayloadBytes),
+        };
+      });
+    }
+    if (typeof id !== "string" || this.#fetchIds.has(id)) {
+      throw new Error("fetch takes an id no other request in the run has.");
+    }
+    this.#fetchIds.add(id);
+    // The place is held only until the response's head arrives, so a body code hasn't read
+    // doesn't hold up the next request.
+    const response = await this.#withFetchSlot(signal, () => fetch(request));
+    const head = responseHead(response);
+    if (response.body === null) return { ...head, first: new Uint8Array(0), done: true };
+    const body: FetchBody = { reader: response.body.getReader() };
+    const room =
+      this.#chunkBytes -
+      measureValue({ ...head, first: new Uint8Array(0), done: false }, Infinity, "response");
+    // Nobody reads the body of a run that ended while the request was out, or of a response whose
+    // head doesn't fit in an answer.
+    if (this.#cancelled || room < 1) {
+      void this.#letGo(body.reader.cancel());
+      if (this.#cancelled) throw new Error("Workspace execution is being cancelled.");
+      throw new Error(`fetch response headers exceed ${this.#maxPayloadBytes} bytes.`);
+    }
+    this.#fetchBodies.set(id, body);
+    // Waits for the first chunk, then takes whatever else has already arrived, so a body that
+    // came whole, as a small one does, ends in this answer.
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    let step = await this.#nextChunk(
+      id,
+      body,
+      room,
+      answerBy(deadline, this.#maxCallDurationMs),
+      signal,
+    );
+    while ("chunk" in step) {
+      chunks.push(step.chunk);
+      size += step.chunk.byteLength;
+      if (size >= room) break;
+      step = await this.#nextChunk(id, body, room - size, Date.now(), signal);
+    }
+    return { ...head, first: concatBytes(chunks, size), done: "done" in step };
+  }
+
+  // A Worker keeps at most six connections open and queues the rest, so requests wait here for
+  // a place rather than in the runtime.
+  async #withFetchSlot<T>(signal: AbortSignal, run: () => Promise<T>): Promise<T> {
     while (this.#fetchesRunning >= MAX_OPEN_FETCHES) {
       await new Promise<void>((resolve) => this.#fetchQueue.push(resolve));
     }
     this.#fetchesRunning += 1;
     try {
       signal.throwIfAborted();
-      const response = await fetch(request);
-      return {
-        status: response.status,
-        statusText: response.statusText,
-        headers: [...response.headers],
-        url: response.url,
-        redirected: response.redirected,
-        body: await readLimited(response, this.#maxPayloadBytes),
-      };
+      return await run();
     } finally {
       this.#fetchesRunning -= 1;
       this.#fetchQueue.shift()?.();
     }
   }
+
+  // `net.read(id)`: the next chunk of a fetch response's body, `{ done: true }` at its end, or
+  // `{ again: true }` when none came in time, while the read carries on.
+  async #readFetchBody(args: unknown[], deadline: number, signal: AbortSignal) {
+    const [id] = args;
+    if (typeof id !== "string") throw new TypeError("net.read takes a fetch id.");
+    const body = this.#fetchBodies.get(id);
+    if (body === undefined) throw new Error("This fetch response body has already ended.");
+    return this.#nextChunk(
+      id,
+      body,
+      this.#chunkBytes,
+      answerBy(deadline, this.#maxCallDurationMs),
+      signal,
+    );
+  }
+
+  async #nextChunk(
+    id: string,
+    body: FetchBody,
+    maxBytes: number,
+    by: number,
+    signal: AbortSignal,
+  ): Promise<{ chunk: Uint8Array } | { done: true } | { again: true }> {
+    const take = (bytes: Uint8Array) => {
+      if (bytes.byteLength <= maxBytes) {
+        body.rest = undefined;
+        return { chunk: bytes };
+      }
+      body.rest = bytes.subarray(maxBytes);
+      return { chunk: bytes.slice(0, maxBytes) };
+    };
+    if (body.rest !== undefined) return take(body.rest);
+    body.pending ??= body.reader.read();
+    let outcome: { value: ReadableStreamReadResult<Uint8Array> } | undefined;
+    try {
+      outcome = await until(body.pending, by, signal);
+    } catch (error) {
+      this.#fetchBodies.delete(id);
+      throw error;
+    }
+    if (outcome === undefined) return { again: true };
+    body.pending = undefined;
+    if (outcome.value.done) {
+      this.#fetchBodies.delete(id);
+      return { done: true };
+    }
+    return take(asBytes(outcome.value.value));
+  }
+
+  // `net.cancel(id, reason)`: code stopped reading a fetch response's body.
+  #cancelFetchBody(args: unknown[]): null {
+    const [id, reason] = args;
+    if (typeof id !== "string") throw new TypeError("net.cancel takes a fetch id.");
+    const body = this.#fetchBodies.get(id);
+    this.#fetchBodies.delete(id);
+    if (body !== undefined) {
+      void this.#letGo(body.reader.cancel(typeof reason === "string" ? reason : undefined));
+    }
+    return null;
+  }
+
+  // Let go of every fetch body code was still reading.
+  #dropFetchBodies() {
+    for (const body of this.#fetchBodies.values()) void this.#letGo(body.reader.cancel());
+    this.#fetchBodies.clear();
+  }
+}
+
+function concatBytes(chunks: readonly Uint8Array[], size: number): Uint8Array {
+  if (chunks.length === 1 && chunks[0] !== undefined) return chunks[0];
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
+}
+
+// What the isolate builds a fetch response from, besides its body.
+function responseHead(response: Response) {
+  return {
+    status: response.status,
+    statusText: response.statusText,
+    headers: [...response.headers],
+    url: response.url,
+    redirected: response.redirected,
+  };
 }
 
 const MAX_OPEN_FETCHES = 6;

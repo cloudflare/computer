@@ -1189,6 +1189,21 @@ class StdioProbeBridge extends RpcTarget {
 export class TestGateway extends WorkerEntrypoint<Env> {
   override async fetch(request: Request) {
     const count = countCall("fetch");
+    // `/bytes/<n>` answers n bytes, 4 KiB at a time, without a content-length.
+    const bytes = /^\/bytes\/(\d+)$/.exec(new URL(request.url).pathname);
+    if (bytes !== null) {
+      let left = Number(bytes[1]);
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (left === 0) return controller.close();
+            const chunk = new Uint8Array(Math.min(4096, left)).fill(120);
+            left -= chunk.byteLength;
+            controller.enqueue(chunk);
+          },
+        }),
+      );
+    }
     return new Response(
       `${request.method} ${new URL(request.url).pathname} ${await request.text()} #${count}`,
       {
