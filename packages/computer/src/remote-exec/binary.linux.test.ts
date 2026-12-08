@@ -123,7 +123,7 @@ describe("command line", () => {
     const version = /^version = "([^"]+)"/m.exec(
       fs.readFileSync(path.join(TESTS_DIR, "../Cargo.toml"), "utf8"),
     )?.[1];
-    expect(out).toBe(`remote-exec ${version} protocol 1 sha256:${hash}`);
+    expect(out).toBe(`remote-exec ${version} protocol 2 sha256:${hash}`);
   });
 
   it("usage errors exit 2; run without a reachable session exits 125", async () => {
@@ -157,10 +157,10 @@ describe("session state machine", () => {
     expect(await s.process.exitCode).toBe(1);
 
     s = await session();
-    expect(await s.ask(beginWithProtocol("s1", h.ctr, 2))).toMatchObject({
+    expect(await s.ask(beginWithProtocol("s1", h.ctr, 3))).toMatchObject({
       type: "error",
       code: "protocol",
-      message: expect.stringMatching(/protocol 2 isn't supported/),
+      message: expect.stringMatching(/protocol 3 isn't supported/),
     });
 
     s = await session();
@@ -173,7 +173,7 @@ describe("session state machine", () => {
     s = await session();
     expect(await s.ask(begin())).toMatchObject({
       type: "begun",
-      protocol: 1,
+      protocol: 2,
       arch: process.arch === "x64" ? "x86_64" : "aarch64",
     });
     expect(await s.ask(begin())).toMatchObject({

@@ -1,11 +1,16 @@
 import { describe, expect, it } from "vitest";
 
+import { codemodeError } from "./codemode-error";
 import {
+  callable,
+  codemodeMemberKind,
   codemodeModuleDefinition,
   codemodeObjectInfo,
   createCodemodeModule,
   isCodemodeModule,
+  iterable,
 } from "./codemode-module";
+import { isUnsafeToRepeat, unsafeToRepeat } from "./replay-safety";
 
 describe("createCodemodeModule", () => {
   describe("define", () => {
@@ -122,6 +127,15 @@ describe("createCodemodeModule", () => {
       expect(module.description).toBe("Build jobs.");
     });
 
+    it("keeps a function exported as __proto__ as its own function", () => {
+      const proto = async () => "proto";
+      const module = createCodemodeModule().module({ ["__proto__"]: proto });
+      const functions = codemodeModuleDefinition(module)?.functions ?? {};
+      expect(module.exports).toEqual(["__proto__"]);
+      expect(Object.hasOwn(functions, "__proto__")).toBe(true);
+      expect(Object.getOwnPropertyDescriptor(functions, "__proto__")?.value).toBe(proto);
+    });
+
     it("refuses export names a host module can't use", () => {
       expect(() => createCodemodeModule().module({})).toThrow(/must export a function/);
       expect(() => createCodemodeModule().module({ default: async () => null })).toThrow(
@@ -144,12 +158,174 @@ describe("createCodemodeModule", () => {
       expect(() => jobs.module({ b: async () => null })).not.toThrow();
     });
 
+    it("exports objects beside functions, listing every name and which are objects", () => {
+      const tools = createCodemodeModule();
+      const Server = tools.define("Server", ({ name }: { name: string }) => ({
+        ping: async () => name,
+      }));
+      const module = tools.module({ github: Server({ name: "github" }), help: async () => "" });
+      expect(module.exports).toEqual(["github", "help"]);
+      expect(module.objects).toEqual(["github"]);
+      const definition = codemodeModuleDefinition(module);
+      expect(Object.keys(definition?.functions ?? {})).toEqual(["help"]);
+      expect(definition?.objects).toEqual([
+        { name: "github", kind: "Server", state: { name: "github" } },
+      ]);
+    });
+
+    it("keeps an exported object's state as it was when the module was made", () => {
+      const tools = createCodemodeModule();
+      const Server = tools.define("Server", (state: { names: string[] }) => ({
+        ping: async () => state.names.join(),
+      }));
+      const state = { names: ["a"] };
+      const definition = codemodeModuleDefinition(tools.module({ main: Server(state) }));
+      state.names.push("b");
+      expect(definition?.objects[0]?.state).toEqual({ names: ["a"] });
+    });
+
+    it("lists no objects for a module of functions", () => {
+      const module = createCodemodeModule().module({ go: async () => null });
+      expect(module.objects).toEqual([]);
+      expect(codemodeModuleDefinition(module)?.objects).toEqual([]);
+    });
+
+    it("refuses an exported object from another module", () => {
+      const other = createCodemodeModule();
+      const Thing = other.define("Thing", () => ({ go: async () => null }));
+      expect(() => createCodemodeModule().module({ thing: Thing({}) })).toThrow(
+        /export "thing" is an object from another module/,
+      );
+    });
+
+    it("refuses an export that is neither a function nor a defined object", () => {
+      expect(() =>
+        createCodemodeModule().module({ plain: { go: async () => null } as never }),
+      ).toThrow(/must be a function or an object this module defines/);
+    });
+
+    it("refuses an exported object whose kind has a disposer", () => {
+      const tools = createCodemodeModule();
+      const Session = tools.define("Session", () => ({
+        go: async () => null,
+        [Symbol.asyncDispose]: async () => undefined,
+      }));
+      expect(() => tools.module({ session: Session({}) })).toThrow(
+        /export "session" can't have a disposer/,
+      );
+    });
+
+    it("refuses an exported object whose state the journal can't keep", () => {
+      const tools = createCodemodeModule();
+      const Server = tools.define("Server", (_state: { at: URL }) => ({ go: async () => null }));
+      expect(() => tools.module({ main: Server({ at: new URL("https://example.test") }) })).toThrow(
+        /state must be serializable/,
+      );
+    });
+
+    it("exports error classes beside its functions, without making them host calls", () => {
+      const ToolError = codemodeError("ToolError", { props: ["code"] });
+      const help = async () => "help";
+      const module = createCodemodeModule().module({ help, ToolError, Failure: ToolError });
+      expect(module.exports).toEqual(["help", "ToolError", "Failure"]);
+      expect(module.errors).toEqual(["ToolError", "Failure"]);
+      const definition = codemodeModuleDefinition(module);
+      expect(definition?.functions).toEqual({ help });
+      expect(definition?.errors).toEqual(
+        new Map([
+          ["ToolError", { name: "ToolError", props: ["code"] }],
+          ["Failure", { name: "ToolError", props: ["code"] }],
+        ]),
+      );
+    });
+
+    it("refuses an Error class that codemodeError() didn't make", () => {
+      class PlainError extends Error {}
+      for (const [name, value] of [
+        ["PlainError", PlainError],
+        ["Error", Error],
+        ["TypeError", TypeError],
+      ] as const) {
+        expect(() =>
+          createCodemodeModule().module({ go: async () => null, [name]: value as never }),
+        ).toThrow(
+          `Host module "createCodemodeModule()" export ${JSON.stringify(name)} is an Error class that codemodeError() didn't make. Declare it with codemodeError(), so code gets the class instead of a function that fails.`,
+        );
+      }
+    });
+
+    it("has no error classes unless it exports one", () => {
+      const definition = codemodeModuleDefinition(
+        createCodemodeModule().module({ go: async () => null }),
+      );
+      expect(definition?.errors.size).toBe(0);
+    });
+
     it("shares the builder's kinds with its module", () => {
       const jobs = createCodemodeModule();
       const Job = jobs.define("Job", () => ({ start: async () => null }));
       const definition = codemodeModuleDefinition(jobs.module({ a: async () => null }));
       expect(definition?.kinds.get("Job")).toBeTypeOf("function");
       expect(Job.kind).toBe("Job");
+    });
+  });
+
+  describe("callable", () => {
+    it("makes a member that is a method with methods of its own", () => {
+      const list = callable(async () => "page", { all: async () => "all" });
+      expect(codemodeMemberKind(list)).toBe("callable");
+    });
+
+    it("refuses a call that isn't a function", () => {
+      expect(() => callable("nope" as never)).toThrow(/callable\(\) takes a function/);
+    });
+
+    it("refuses a sub-member that isn't a method", () => {
+      expect(() => callable(async () => null, { all: "nope" as never })).toThrow(
+        /member "all" must be a method/,
+      );
+    });
+
+    it("refuses a method named then, which would make the function awaitable", () => {
+      // The test makes a thenable on purpose, to check that callable() refuses it.
+      // oxlint-disable-next-line unicorn/no-thenable
+      expect(() => callable(async () => null, { then: async () => null })).toThrow(
+        /member "then" would make the function awaitable/,
+      );
+    });
+
+    it("refuses a sub-member that isn't named like an identifier", () => {
+      expect(() => callable(async () => null, { "not-ok": async () => null })).toThrow(
+        /member "not-ok" must be named like a JavaScript identifier/,
+      );
+    });
+  });
+
+  describe("iterable", () => {
+    it("makes a member, which a callable can hold beside its methods", () => {
+      const pages = iterable({ start: () => 0, next: async () => ({ done: true }) });
+      expect(codemodeMemberKind(pages)).toBe("iterator");
+      expect(codemodeMemberKind(callable(async () => null, { pages }))).toBe("callable");
+    });
+
+    it("keeps an unsafeToRepeat() mark on its steps", () => {
+      const pages = iterable({
+        start: unsafeToRepeat(async () => 0) as never,
+        next: unsafeToRepeat(async () => ({ done: true as const })) as never,
+        close: async () => undefined,
+      }) as unknown as { start: unknown; next: unknown; close: unknown };
+      expect([pages.start, pages.next, pages.close].map(isUnsafeToRepeat)).toEqual([
+        true,
+        true,
+        false,
+      ]);
+    });
+
+    it("refuses a definition without start and next functions", () => {
+      expect(() => iterable({ start: () => 0 } as never)).toThrow(/start and next functions/);
+      expect(() =>
+        iterable({ start: () => 0, next: async () => ({ done: true }), close: 1 as never }),
+      ).toThrow(/close must be a function/);
     });
   });
 

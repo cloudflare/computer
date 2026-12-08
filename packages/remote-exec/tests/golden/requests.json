@@ -105,6 +105,42 @@
     }
   },
   {
+    "name": "prepare-kept",
+    "request": {
+      "type": "prepare",
+      "spec": {
+        "argv": ["sh", "-c", "read x; echo $x"],
+        "cwd": "/workspace",
+        "env": {},
+        "user": "",
+        "stdin": true,
+        "mergeStderr": true
+      },
+      "pull": {
+        "root": "/workspace",
+        "globs": []
+      }
+    }
+  },
+  {
+    "name": "prepare-ignored",
+    "request": {
+      "type": "prepare",
+      "spec": {
+        "argv": ["make"],
+        "cwd": "/workspace",
+        "env": {},
+        "user": "",
+        "ignoreStdout": true,
+        "ignoreStderr": true
+      },
+      "pull": {
+        "root": "/workspace",
+        "globs": []
+      }
+    }
+  },
+  {
     "name": "await-start",
     "request": {
       "type": "awaitStart"
@@ -127,6 +163,25 @@
     "name": "close",
     "request": {
       "type": "close"
+    }
+  },
+  {
+    "name": "begin-kept",
+    "request": {
+      "type": "begin",
+      "id": "x2",
+      "root": "/workspace",
+      "lock": true,
+      "lockTimeoutMs": 60000,
+      "retentionMs": 180000
+    }
+  },
+  {
+    "name": "reattach",
+    "request": {
+      "type": "reattach",
+      "stdoutFrom": 1234,
+      "stderrFrom": 0
     }
   }
 ]

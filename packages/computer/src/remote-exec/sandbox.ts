@@ -138,7 +138,26 @@ export interface ContainerExecOptions<Egress = undefined> {
    * arrays, plain objects, with keys sorted) and undefined for anything else, such as a stub.
    */
   egressKey?: (egress: Egress | undefined) => string | undefined;
+  /**
+   * Keeps the container's route across restarts of the Durable Object, such as in its storage.
+   * Commands `remoteExec()` started keep running in the container while the object restarts;
+   * with the route kept, a new instance refuses to re-route the container for a different egress
+   * while any of them is still there, as it refuses while its own commands run. Without it, a new
+   * instance knows of no route, as before.
+   */
+  routeStore?: RouteStore;
+  /** Where remote-exec is in the container, to list its kept commands. */
+  agentPath?: string;
 }
+
+/** Where `ContainerExec` keeps the container's route: a JSON string, or undefined for none. */
+export interface RouteStore {
+  load(): Promise<string | undefined>;
+  save(route: string | undefined): Promise<void>;
+}
+
+/** remote-exec's default path (exec.ts's `DEFAULT_AGENT_PATH`), without importing all of exec.ts. */
+const AGENT_PATH = "/usr/local/bin/remote-exec";
 
 /** JSON for plain data, keys sorted; undefined for anything else. */
 export function plainEgressKey(egress: unknown): string | undefined {
@@ -177,6 +196,9 @@ const NOT_PLAIN = Symbol("not plain");
 /** What the running container's network is routed for. */
 type Route = { kind: "none" } | { kind: "egress"; key: string | undefined };
 
+/** A container routed nobody knows how: no route is the same as it. */
+const UNKNOWN_ROUTE: Route = { kind: "egress", key: undefined };
+
 /** Whether a command wanting `b` can use a container routed as `a`. An unknown key matches nothing. */
 function sameRoute(a: Route, b: Route): boolean {
   if (a.kind === "none" || b.kind === "none") return a.kind === b.kind;
@@ -203,6 +225,12 @@ export class ContainerExec<Egress = undefined> implements ExecTarget {
   #route: Route | undefined;
   /** Whether the running container trusts the intercepting CA. */
   #trusted = false;
+  /**
+   * The route an earlier instance set up, from `routeStore`, until this one sets up its own: to
+   * tell whether a command's egress differs from the one kept commands run under.
+   */
+  #restored: Route | undefined;
+  #restoring: Promise<void> | undefined;
   /** Commands admitted under the current route, until they exit or fail to start. */
   #users = 0;
   /** A command has run since the last snapshot. */
@@ -262,10 +290,19 @@ export class ContainerExec<Egress = undefined> implements ExecTarget {
       return;
     }
     this.#dirty = false;
+    let kept = false;
     // The hook runs from a then(), so this is pending when it's assigned even if the hook throws
     // before returning a promise; the cleanup below can't run first and leave it set for good.
     this.#snapshotting = Promise.resolve()
-      .then(() => snapshot(container))
+      .then(async () => {
+        // A command kept across a restart of either end runs with no exec of ours open: a
+        // snapshot would catch it halfway. Try again once it's quiet for the debounce.
+        if ((await this.#keptJobs(container)) > 0) {
+          kept = true;
+          return;
+        }
+        await snapshot(container);
+      })
       .catch((error: unknown) => {
         console.error("container snapshot failed", String(error));
         this.#dirty = true;
@@ -274,6 +311,10 @@ export class ContainerExec<Egress = undefined> implements ExecTarget {
         this.#snapshotting = undefined;
         // A failure isn't retried until the next idle, so a broken snapshot can't loop.
         for (const release of this.#queue.splice(0)) release();
+        if (kept) {
+          this.#dirty = true;
+          this.#scheduleSnapshot();
+        }
       });
   }
 
@@ -283,6 +324,46 @@ export class ContainerExec<Egress = undefined> implements ExecTarget {
    */
   async settled(): Promise<void> {
     await this.#snapshotting;
+  }
+
+  /** How many commands remote-exec keeps in the container (`remote-exec jobs`); 0 if it can't tell. */
+  async #keptJobs(container: PlatformContainer): Promise<number> {
+    try {
+      const p = await container.exec([this.#options.agentPath ?? AGENT_PATH, "jobs"], {
+        user: ROOT,
+        stdout: "pipe",
+        stderr: "ignore",
+      });
+      const [code, out] = await Promise.all([p.exitCode, new Response(p.stdout).text()]);
+      return code === 0 ? out.split("\n").filter((line) => line.trim() !== "").length : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  /** The route an earlier instance kept, once. */
+  #restore(): Promise<void> {
+    const store = this.#options.routeStore;
+    if (store === undefined) return Promise.resolve();
+    this.#restoring ??= store.load().then(
+      (saved) => {
+        if (saved !== undefined) this.#restored = JSON.parse(saved) as Route;
+      },
+      () => undefined,
+    );
+    return this.#restoring;
+  }
+
+  /** Set the route this object has set up, and keep it for the next instance. */
+  #setRoute(route: Route | undefined): void {
+    this.#route = route;
+    this.#restored = undefined;
+    const store = this.#options.routeStore;
+    if (store === undefined) return;
+    // Only an egress route matters to the next instance; "none" or unknown are the same to it.
+    void store
+      .save(route?.kind === "egress" ? JSON.stringify(route) : undefined)
+      .catch((error: unknown) => console.error("can't keep the container's route", String(error)));
   }
 
   #get(): PlatformContainer {
@@ -298,6 +379,7 @@ export class ContainerExec<Egress = undefined> implements ExecTarget {
    * can't both see an unused container and route it two ways.
    */
   async #admit(egress: Egress | undefined): Promise<void> {
+    await this.#restore();
     for (;;) {
       if (this.#starting !== undefined) {
         await this.#starting;
@@ -329,13 +411,24 @@ export class ContainerExec<Egress = undefined> implements ExecTarget {
           throw new Error(
             "this container was running before this Durable Object started, so it may still be routed through an earlier caller's egress: pass an egress with this command, or destroy the container",
           );
-        this.#route = wanted;
+        this.#setRoute(wanted);
         this.#users += 1;
         return;
       } else if (this.#users > 0) {
         throw new Error(
           `this container's network is routed for a different egress, and ${this.#users} command(s) using it are still running: wait for them to exit, or give each egress its own container`,
         );
+      } else if (!sameRoute(this.#route ?? this.#restored ?? UNKNOWN_ROUTE, wanted)) {
+        // Nothing of ours runs, but commands kept across a restart of either Durable Object may:
+        // they'd send requests through the new egress. Unless the container is known to be routed
+        // for this same egress, re-route only once they're gone.
+        setUp = this.#keptJobs(container).then((kept) => {
+          if (kept > 0)
+            throw new Error(
+              `this container's network is routed for a different egress, and ${kept} command(s) kept across a restart are still running: wait for them to exit, or give each egress its own container`,
+            );
+          return this.#reroute(container, outbound, wanted);
+        });
       } else {
         setUp = this.#reroute(container, outbound, wanted);
       }
@@ -362,7 +455,7 @@ export class ContainerExec<Egress = undefined> implements ExecTarget {
     route: Route,
   ): Promise<void> {
     const options = this.#options.startOptions();
-    this.#route = undefined;
+    this.#setRoute(undefined);
     this.#trusted = false;
     try {
       container.start(
@@ -377,7 +470,7 @@ export class ContainerExec<Egress = undefined> implements ExecTarget {
     } catch (error) {
       // Started some other way in the meantime: route it like any running container.
       if (container.running || /already running/i.test(String(error))) {
-        if (outbound === undefined) this.#route = route;
+        if (outbound === undefined) this.#setRoute(route);
         else await this.#reroute(container, outbound, route);
         return;
       }
@@ -396,7 +489,7 @@ export class ContainerExec<Egress = undefined> implements ExecTarget {
         this.#options.inactivityTimeoutMs?.() ?? DEFAULT_INACTIVITY_TIMEOUT_MS,
       )
       .catch(() => undefined);
-    if (outbound === undefined) this.#route = route;
+    if (outbound === undefined) this.#setRoute(route);
     else await this.#reroute(container, outbound, route);
   }
 
@@ -431,7 +524,7 @@ export class ContainerExec<Egress = undefined> implements ExecTarget {
       }
       this.#trusted = true;
     }
-    this.#route = route;
+    this.#setRoute(route);
   }
 
   async exec(
@@ -448,8 +541,13 @@ export class ContainerExec<Egress = undefined> implements ExecTarget {
       await this.#admit(egress);
       try {
         // exec() waits for a container that's still starting.
+        const routed = this.#route?.kind === "egress";
         process = await this.#get().exec(cmd, {
           ...options,
+          // The start's env reaches only the entrypoint, so a routed command needs the CA itself.
+          ...(routed
+            ? { env: { ...(options?.env as Record<string, string> | undefined), ...CA_ENV } }
+            : {}),
           user: options?.user ?? this.#options.user ?? ROOT,
         });
       } catch (error) {
@@ -499,6 +597,23 @@ export interface ExecutorOptions<Egress = undefined> {
   snapshotDebounceMs?: number;
   onIdle?: () => void;
   onStopped?: (error: unknown) => void;
+}
+
+/** The key the container's route is kept under in the Durable Object's storage. */
+const ROUTE_KEY = "computer:remote-exec:route";
+
+/** Keeps the container's route in the Durable Object's storage, for the next instance. */
+function storageRouteStore(ctx: DurableObjectState): RouteStore {
+  return {
+    load: async () => {
+      const value = await ctx.storage.get<string>(ROUTE_KEY);
+      return typeof value === "string" ? value : undefined;
+    },
+    save: async (route) => {
+      if (route === undefined) await ctx.storage.delete(ROUTE_KEY);
+      else await ctx.storage.put(ROUTE_KEY, route);
+    },
+  };
 }
 
 // A Durable Object that restarts while its container runs starts without a timeout.
@@ -553,6 +668,7 @@ export function executor<Egress = undefined>(
       : { snapshotDebounceMs: () => hooks.snapshotDebounceMs ?? DEFAULT_SNAPSHOT_DEBOUNCE_MS }),
     ...(hooks.onIdle === undefined ? {} : { onIdle: hooks.onIdle }),
     ...(hooks.onStopped === undefined ? {} : { onStopped: hooks.onStopped }),
+    routeStore: storageRouteStore(ctx),
   });
   reapplyInactivityTimeout(ctx, container(), timeout);
   return exec;
@@ -657,6 +773,7 @@ export abstract class ExecSandbox<E = unknown, Egress = undefined>
       egressKey: (egress) => this.egressKey(egress),
       snapshot: this.#snapshotHook(),
       snapshotDebounceMs: () => this.snapshotDebounceMs(),
+      routeStore: storageRouteStore(this.ctx),
     });
     return this.#execTarget;
   }

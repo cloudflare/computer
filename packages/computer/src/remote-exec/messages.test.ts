@@ -60,6 +60,7 @@ describe("golden messages (shared with packages/remote-exec/src/proto.rs)", () =
       "pull",
       "push",
       "pushEnd",
+      "reattach",
       "signal",
     ]);
     for (const { name, value } of list) {
@@ -77,7 +78,7 @@ describe("golden messages (shared with packages/remote-exec/src/proto.rs)", () =
   it("decodes every response Rust encoded (responses/*.bin) to what responses.json says", () => {
     const list = cases("responses.json");
     const types = new Set(list.map((c) => c.value.type));
-    expect(types.size).toBe(11); // every Response variant
+    expect(types.size).toBe(12); // every Response variant
     for (const { name, value } of list) {
       const bytes = new Uint8Array(fs.readFileSync(path.join(GOLDEN, "responses", `${name}.bin`)));
       expect(toJson(decodeResponse(bytes)), name).toEqual(value);

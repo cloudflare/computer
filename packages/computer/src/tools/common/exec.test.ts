@@ -287,9 +287,22 @@ function runningWorkspace(
     killed: 0,
     ended: false,
     detached: [] as string[],
+    // The options each detachExec() call passed.
+    detachOptions: [] as Array<Record<string, unknown> | undefined>,
     detachDelay: undefined as Promise<void> | undefined,
-    waiting: [] as Array<{ id: string; callId: string; payload: unknown }>,
+    waiting: [] as Array<{
+      id: string;
+      callId: string;
+      payload: unknown;
+      paused?: boolean;
+      backend?: string;
+    }>,
     finish: (_code: number) => {},
+    // Whether the tool stopped reading the run's events.
+    cancelled: false,
+    // The runs attachExec() took back, and what it answers.
+    attached: [] as string[],
+    attachable: true,
   };
   const workspace: ExecWorkspaceLike = {
     runtime: {
@@ -300,24 +313,45 @@ function runningWorkspace(
           state.ended = true;
           finish(code);
         };
-        return {
-          id: "run-1",
-          async *[Symbol.asyncIterator]() {
-            yield { name: "stdout" as const, value: "asking\n" };
-            yield { name: "exit" as const, code: await finished };
+        // A stream of the run's events, as the Workspace's handle is.
+        let printed = false;
+        const events = new ReadableStream<ExecStreamEvent>(
+          {
+            async pull(controller) {
+              if (!printed) {
+                printed = true;
+                controller.enqueue({ name: "stdout", value: "asking\n" });
+                return;
+              }
+              controller.enqueue({ name: "exit", code: await finished });
+              controller.close();
+            },
+            cancel() {
+              state.cancelled = true;
+            },
           },
+          { highWaterMark: 0 },
+        );
+        return Object.assign(events, {
+          id: "run-1",
           result: async () => ({ exitCode: await finished, stdout: "asking\n", stderr: "" }),
           kill: async () => {
             state.killed += 1;
           },
-        };
+        });
       },
       pending: async () => state.waiting,
-      async detachExec(id) {
+      async detachExec(id, options) {
+        state.detachOptions.push(options);
         const going = !state.ended;
         await state.detachDelay;
         if (going) state.detached.push(id);
         return going;
+      },
+      async attachExec(id) {
+        state.attached.push(id);
+        state.detached = state.detached.filter((item) => item !== id);
+        return state.attachable;
       },
       backends: () => backends,
     },
@@ -343,6 +377,85 @@ describe("defineExec detach", () => {
     expect(state.killed).toBe(0);
   });
 
+  it("waits for the run to pause before it returns", async () => {
+    const { workspace, state } = runningWorkspace();
+    const exec = defineExec({ workspace, detach: true });
+    const output = last(exec.execute({ command: "refund()" }));
+    const call = { id: "run-1", callId: "run-1:2", payload: { kind: "approval" } };
+    // Its other calls are still running, and may need whoever started it.
+    state.waiting = [{ ...call, paused: false }];
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    expect(state.detached).toEqual([]);
+    state.waiting = [{ ...call, paused: true }];
+
+    expect(await output).toMatchObject({ status: "waiting", waiting: [{ callId: "run-1:2" }] });
+    expect(state.detached).toEqual(["run-1"]);
+  });
+
+  it("stops reading the run's events as soon as it detaches", async () => {
+    const { workspace, state } = runningWorkspace();
+    const exec = defineExec({ workspace, detach: true });
+    const output = last(exec.execute({ command: "refund()" }));
+    state.waiting = [{ id: "run-1", callId: "run-1:2", payload: null, paused: true }];
+
+    expect(await output).toMatchObject({ status: "waiting" });
+    // Not once the run next prints or ends, which may take hours.
+    await vi.waitFor(() => expect(state.cancelled).toBe(true), { timeout: 200 });
+    expect(state.killed).toBe(0);
+  });
+
+  it("takes back a run it reads, so a run it detached before gives the tool its exit", async () => {
+    const { workspace, state } = runningWorkspace();
+    const exec = defineExec({ workspace, detach: true });
+    const output = last(exec.execute({ command: "refund()" }));
+    await vi.waitFor(() => expect(state.attached).toEqual(["run-1"]));
+    state.finish(0);
+
+    expect(await output).toMatchObject({ exitCode: 0, stdout: "asking\n" });
+    expect(state.detached).toEqual([]);
+  });
+
+  it("replies that a run which ended detached has its outcome on the way", async () => {
+    const { workspace, state } = runningWorkspace();
+    state.attachable = false;
+    const exec = defineExec({ workspace, detach: true });
+
+    expect(await last(exec.execute({ command: "refund()" }))).toMatchObject({
+      executionId: "run-1",
+      status: "ended",
+      note: expect.stringContaining("Don't run it again"),
+    });
+    // Its exit went to the Workspace, so the tool leaves the run's events alone.
+    expect(state.cancelled).toBe(true);
+    expect(state.killed).toBe(0);
+  });
+
+  it("lets go of a handle it won't read for a run that ended detached, as a stub's is", async () => {
+    let disposed = 0;
+    const workspace: ExecWorkspaceLike = {
+      runtime: {
+        // An RPC stub's handle has a disposer, and no stream to cancel.
+        async exec() {
+          return {
+            id: "run-1",
+            result: () => new Promise<never>(() => undefined),
+            [Symbol.dispose]: () => {
+              disposed += 1;
+            },
+          };
+        },
+        pending: async () => [],
+        detachExec: async () => false,
+        attachExec: async () => false,
+        backends: () => [{ id: "codemode", protocol: "module", callable: true, detachable: true }],
+      },
+    };
+    const exec = defineExec({ workspace, detach: true });
+
+    expect(await last(exec.execute({ command: "refund()" }))).toMatchObject({ status: "ended" });
+    expect(disposed).toBe(1);
+  });
+
   it("only counts waits that belong to its own run", async () => {
     const { workspace, state } = runningWorkspace();
     state.waiting = [{ id: "someone-else", callId: "someone-else:1", payload: null }];
@@ -353,6 +466,19 @@ describe("defineExec detach", () => {
 
     expect(await output).toMatchObject({ exitCode: 0, stdout: "asking\n" });
     expect(state.detached).toEqual([]);
+  });
+
+  it("only counts waits on its own run's backend, where another uses the same id", async () => {
+    const { workspace, state } = runningWorkspace();
+    const exec = defineExec({ workspace, detach: true });
+    const output = last(exec.execute({ command: "refund()" }));
+    state.waiting = [
+      { id: "run-1", backend: "elsewhere", callId: "run-1:1", payload: null, paused: false },
+      { id: "run-1", backend: "codemode", callId: "run-1:2", payload: null, paused: true },
+    ];
+
+    expect(await output).toMatchObject({ status: "waiting", waiting: [{ callId: "run-1:2" }] });
+    expect(state.detached).toEqual(["run-1"]);
   });
 
   it("returns once the run has gone on for afterMs", async () => {
@@ -464,6 +590,73 @@ describe("defineExec detach", () => {
     expect(exec.description).toContain('A run on "codemode" that waits for an answer');
   });
 
+  it("tells the model about detaching, unless the host makes the same call again", () => {
+    const { workspace } = runningWorkspace();
+    const told = defineExec({ workspace, detach: true });
+    const sameCall = defineExec({ workspace, detach: { reattach: "same-call" } });
+    const plain = defineExec({ workspace });
+
+    expect(told.description).toContain("comes back early with its `executionId`");
+    // The model's call never comes back early, so nothing says it does.
+    expect(sameCall.description).toBe(plain.description);
+    for (const promise of ["executionId", "comes back early", "later message", '"waiting"']) {
+      expect(sameCall.description).not.toContain(promise);
+    }
+  });
+
+  it("detaches as usual when the host makes the same call again, with a note for the host", async () => {
+    const { workspace, state } = runningWorkspace();
+    const exec = defineExec({ workspace, detach: { reattach: "same-call" } });
+    const output = last(exec.execute({ command: "refund()" }));
+    state.waiting = [{ id: "run-1", callId: "run-1:2", payload: null, paused: true }];
+
+    const reply = await output;
+    expect(reply).toMatchObject({ executionId: "run-1", status: "waiting" });
+    expect(reply).toHaveProperty("note", expect.stringContaining("Make this call again"));
+    expect(reply).not.toHaveProperty("note", expect.stringContaining("message with its outcome"));
+    expect(state.detached).toEqual(["run-1"]);
+  });
+
+  it("reads a run that ended detached to its end, for a same-call host", async () => {
+    const { workspace, state } = runningWorkspace();
+    state.attachable = false;
+    const exec = defineExec({ workspace, detach: { reattach: "same-call" } });
+    const output = last(exec.execute({ command: "refund()" }));
+    await vi.waitFor(() => expect(state.attached).toEqual(["run-1"]));
+    state.finish(0);
+
+    const reply = await output;
+    expect(reply).toMatchObject({ exitCode: 0, stdout: "asking\n" });
+    expect(reply).not.toHaveProperty("status");
+  });
+
+  it("asks the runtime to keep a same-call run until the call comes back", async () => {
+    const { workspace, state } = runningWorkspace();
+    const exec = defineExec({ workspace, detach: { reattach: "same-call" } });
+    const output = last(exec.execute({ command: "refund()" }));
+    state.waiting = [{ id: "run-1", callId: "run-1:2", payload: null, paused: true }];
+
+    expect(await output).toMatchObject({ status: "waiting" });
+    expect(state.detachOptions).toEqual([{ backend: "codemode", keepUntilAttached: true }]);
+  });
+
+  it("doesn't ask the runtime to keep a run it detaches for good", async () => {
+    const { workspace, state } = runningWorkspace();
+    const exec = defineExec({ workspace, detach: true });
+    const output = last(exec.execute({ command: "refund()" }));
+    state.waiting = [{ id: "run-1", callId: "run-1:2", payload: null, paused: true }];
+
+    expect(await output).toMatchObject({ status: "waiting" });
+    expect(state.detachOptions).toEqual([{ backend: "codemode" }]);
+  });
+
+  it("refuses a reattach mode it doesn't know", () => {
+    const { workspace } = runningWorkspace();
+    expect(() =>
+      defineExec({ workspace, detach: { reattach: "elsewhere" as "same-call" } }),
+    ).toThrow(/reattach/);
+  });
+
   it("refuses to detach when no backend can", () => {
     const { workspace } = runningWorkspace([
       { id: "codemode", protocol: "module", callable: true, detachable: false },
@@ -508,5 +701,63 @@ describe("defineExec early termination", () => {
 
     expect(cancelled).toBe(true);
     expect(stream.locked).toBe(false);
+  });
+
+  // A Workspace's handle is the run's event stream itself.
+  function streamWorkspace(stream: ReadableStream<ExecStreamEvent>): ExecWorkspaceLike {
+    return {
+      runtime: {
+        async exec() {
+          return Object.assign(stream, {
+            id: "run-1",
+            result: () => new Promise<never>(() => undefined),
+          });
+        },
+        backends: () => [{ id: "codemode", protocol: "module", callable: true, detachable: false }],
+      },
+    };
+  }
+
+  it("unlocks a stream handle when the caller stops reading", async () => {
+    let cancelled = false;
+    const stream = new ReadableStream<ExecStreamEvent>({
+      start(controller) {
+        controller.enqueue({ name: "stdout", value: "working\n" });
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const exec = defineExec({ workspace: streamWorkspace(stream) });
+    const snapshots = exec.execute({ command: "work()" });
+
+    expect((await snapshots.next()).value).toMatchObject({ stdout: "working\n", exitCode: null });
+    await snapshots.return(undefined);
+
+    expect(cancelled).toBe(true);
+    expect(stream.locked).toBe(false);
+  });
+
+  it("unlocks a stream handle once it has read the run to its end, or failed to", async () => {
+    const ended = new ReadableStream<ExecStreamEvent>({
+      start(controller) {
+        controller.enqueue({ name: "exit", code: 0 });
+        controller.close();
+      },
+    });
+    expect(
+      await last(defineExec({ workspace: streamWorkspace(ended) }).execute({ command: "x" })),
+    ).toMatchObject({ exitCode: 0 });
+    expect(ended.locked).toBe(false);
+
+    const failed = new ReadableStream<ExecStreamEvent>({
+      start(controller) {
+        controller.error(new Error("lost the run"));
+      },
+    });
+    expect(
+      await last(defineExec({ workspace: streamWorkspace(failed) }).execute({ command: "x" })),
+    ).toMatchObject({ error: expect.stringContaining("lost the run") });
+    expect(failed.locked).toBe(false);
   });
 });

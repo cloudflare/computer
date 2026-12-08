@@ -1,0 +1,19 @@
+{
+  // Example: Worker + Durable Object whose Workspace runs code on a
+  // codemode backend under the "agent" scheme. Code imports "agent" and
+  // "agent:tools", host modules that call fake MCP servers inside the
+  // Worker, so nothing here reaches the network.
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "computer-agent-modules-example",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-06-17",
+  "compatibility_flags": ["nodejs_compat"],
+
+  // The backend mints a Dynamic Worker through this binding for each run.
+  "worker_loaders": [{ "binding": "LOADER" }],
+
+  "durable_objects": {
+    "bindings": [{ "name": "AgentHost", "class_name": "AgentHost" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["AgentHost"] }]
+}

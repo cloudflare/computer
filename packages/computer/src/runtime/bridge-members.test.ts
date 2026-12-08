@@ -502,6 +502,54 @@ describe("codemode object members", () => {
     );
   });
 
+  it("tells a stream and a promise opened after a restart how much code read and cancelled", async () => {
+    const memory = memoryJournal();
+    const seen: unknown[] = [];
+    const module = createCodemodeModule();
+    const Job = module.define("Job", () => ({
+      stdout: readable((_ctx, info) => {
+        seen.push(["stdout", info.delivered, info.cancelled]);
+        return new ReadableStream<Uint8Array>({
+          start: (c) => {
+            c.enqueue(encoder.encode("rest"));
+            c.close();
+          },
+        });
+      }),
+      exitCode: promised((_ctx, info) => {
+        seen.push(["exitCode", info.delivered, info.cancelled]);
+        return 0;
+      }),
+    }));
+    const definition = codemodeModuleDefinition(module.module({ start: async () => Job({}) }));
+    if (definition === undefined) throw new Error("not a codemode module");
+    const bridge = new WorkspaceRuntimeBridge(
+      { access: "read-write" } as WorkspaceRuntimeCapability,
+      {
+        codemodeModules: new Map([["codemode:job", { definition, connection: new Map() }]]),
+        trackDisposable: () => undefined,
+        untrackDisposable: () => undefined,
+        execution: { id: "exec-1", metadata: {} },
+        maxPayloadBytes: 4096,
+        journal: memory.journal,
+      },
+    );
+    const response = await bridge.call("host/codemode:job.start", []);
+    const ref = "objects" in response ? response.objects?.[0]?.ref : undefined;
+    // The isolate sends what it has read from each stream, here 87 bytes of stdout and none of
+    // stderr before a restart, and that it cancelled stderr; a lying count or name isn't passed on.
+    const info = {
+      delivered: { stdout: 87, stderr: 0, bogus: -1, half: 1.5 },
+      cancelled: ["stderr", 7, "stderr"],
+    };
+    await bridge.call(`host/${ref}.@read:stdout`, [info]);
+    await bridge.call(`host/${ref}.@await:exitCode`, [info]);
+    expect(seen).toEqual([
+      ["stdout", { stdout: 87, stderr: 0 }, ["stderr"]],
+      ["exitCode", { stdout: 87, stderr: 0 }, ["stderr"]],
+    ]);
+  });
+
   it("lets go of a member's host stream when code releases the object", async () => {
     const { bridge, events } = setup({ maxCallDurationMs: 100 });
     const proc = await spawn(bridge);

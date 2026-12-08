@@ -3,11 +3,17 @@
  * `ctx.container.exec()`'s process; most tests use that object on the host, as the bridge would
  * on code's behalf, and a few go through the bridge itself, journal and all.
  */
+import { execFileSync } from "node:child_process";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { decodeValue, encodeValue } from "../backends/codemode/journal";
-import { type BridgeJournal, type BridgeResponse, WorkspaceRuntimeBridge } from "../runtime/bridge";
+import {
+  type BridgeJournal,
+  type BridgeResponse,
+  CODEMODE_SIGNAL_MARKER,
+  WorkspaceRuntimeBridge,
+} from "../runtime/bridge";
 import type { WorkspaceRuntimeCapability } from "../runtime/capability";
 import {
   codemodeMember,
@@ -15,6 +21,7 @@ import {
   type CodemodeMember,
   type WorkspaceModuleScopeEnd,
 } from "../runtime/codemode-module";
+import { isUnsafeToRepeat } from "../runtime/replay-safety";
 import type { WorkspaceModuleCallContext, WorkspaceRuntimeValue } from "../runtime/types";
 import { bundledRemoteExec } from "./bundle";
 import type { RemoteExecBinaries } from "./install";
@@ -25,6 +32,7 @@ import {
   type RemoteExecOutput,
 } from "./module";
 import { BIN, harness, type Harness, write } from "./testing/harness";
+import { RESET_ERROR, ResettableTarget } from "./testing/resettable";
 
 let h: Harness;
 let calls = 0;
@@ -223,7 +231,7 @@ describe("codemode:exec", () => {
       firstLine: 996,
     });
     const saved = (out.truncated?.stdout as { path?: string } | undefined)?.path ?? "";
-    expect(saved).toMatch(/^\/workspace\/\.out\/x.+\.stdout\.log$/);
+    expect(saved).toMatch(/^\/workspace\/\.out\/j[0-9a-f]{32}\.stdout\.log$/);
     expect(
       (await fsp.readFile(path.join(h.ws, saved.slice("/workspace/".length)), "utf8")).split("\n"),
     ).toHaveLength(1001);
@@ -325,6 +333,45 @@ describe("codemode:exec", () => {
     expect(h.target.children.length).toBe(spawned);
   });
 
+  it("output() kills the command, and skips its pull, once its call is aborted", async () => {
+    const controller = new AbortController();
+    const proc = await exec(
+      ["sleep", "100"],
+      { pull: ["**"] },
+      { context: { signal: controller.signal } },
+    );
+    setTimeout(() => controller.abort(new Error("cancelled")), 200);
+    const out = await proc.output();
+    expect(out.exitCode).toBe(137);
+    expect(out.sync.pulled.status).toBe("skipped");
+  });
+
+  it("exec() gives up on a start its call is aborted during, and runs nothing once the lock frees", async () => {
+    // The first command holds the workspace's lock, so the second waits for it.
+    const holder = await exec(["sleep", "100"], {
+      push: ["**"],
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    const controller = new AbortController();
+    const waiting = exec(
+      ["touch", "ran"],
+      { push: ["**"] },
+      { context: { signal: controller.signal } },
+    );
+    setTimeout(() => controller.abort(new Error("cancelled")), 200);
+    const started = Date.now();
+    await expect(waiting).rejects.toMatchObject({ name: "AbortError" });
+    expect(Date.now() - started).toBeLessThan(5000);
+    await holder.kill(9);
+    expect(await holder.exitCode).toBe(137);
+    // The abandoned session doesn't notice its input closing while it waits for the lock, so it
+    // takes the lock once the holder lets go. It then finds the host gone and exits, never
+    // starting the command.
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    await expect(fsp.access(path.join(h.ctr, "ran"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
   for (const reason of ["paused", "completed", "disposed"] as const) {
     it(`kills a command still running when its scope ends (${reason}), and forgets it`, async () => {
       const proc = await exec(["sleep", "100"], {
@@ -412,6 +459,16 @@ describe("codemode:exec", () => {
     expect(installs).toHaveLength(1);
   });
 
+  it("is safe to repeat, but for a call with a stream as stdin, whose replay can't resend it", () => {
+    const exec = definitionOf().functions.exec;
+    expect(isUnsafeToRepeat(exec, [["cat"], { stdin: "in" }])).toBe(false);
+    expect(isUnsafeToRepeat(exec, [["cat"], { stdin: "pipe" }])).toBe(false);
+    expect(isUnsafeToRepeat(exec, [["cat"], null])).toBe(false);
+    expect(isUnsafeToRepeat(exec, [["cat"], { stdin: new Blob(["x"]).stream() }])).toBe(true);
+    // Options it would refuse count as unsafe.
+    expect(isUnsafeToRepeat(exec, [["cat"], { nope: 1 }])).toBe(true);
+  });
+
   it("describes itself for the model", () => {
     const description = createExecModule(moduleOptions()).description ?? "";
     expect(description).toBe(EXEC_DESCRIPTION);
@@ -427,6 +484,109 @@ describe("codemode:exec", () => {
     expect(createExecModule(moduleOptions({ description: "Runs builds." })).description).toBe(
       "Runs builds.",
     );
+  });
+});
+
+describe("codemode:exec across restarts", () => {
+  it("run again for the same call, reattaches to the command its first attempt started", async () => {
+    const context = makeContext();
+    // The first attempt's host goes away for good: its target breaks, and it can't reattach.
+    const dying = new ResettableTarget(h.env);
+    const first = definitionOf({
+      target: () => dying,
+      reattach: {
+        retentionMs: 5_000,
+        target: () => Promise.reject(new Error("the host is gone")),
+      },
+    });
+    const script = "echo ran >> runs.txt; echo hello; sleep 0.5; echo bye; exit 3";
+    const old = asProc(
+      (await first.functions.exec?.(
+        [["sh", "-c", script], null],
+        context,
+      )) as unknown as HostObject,
+      context,
+    );
+    void old.exitCode.catch(() => undefined);
+    dying.reset();
+    // The call runs again, on a new instance, with the same call id.
+    const again = definitionOf();
+    const proc = asProc(
+      (await again.functions.exec?.(
+        [["sh", "-c", script], null],
+        context,
+      )) as unknown as HostObject,
+      context,
+    );
+    const [stdout, exitCode] = await Promise.all([new Response(proc.stdout).text(), proc.exitCode]);
+    expect({ stdout, exitCode }).toEqual({ stdout: "hello\nbye\n", exitCode: 3 });
+    expect(await fsp.readFile(path.join(h.ctr, "runs.txt"), "utf8")).toBe("ran\n");
+  });
+
+  it("run again while its first attempt waits for the lock, starts the command once", async () => {
+    // Another command holds the root's lock, so the first attempt's keeper waits before starting.
+    const holder = await exec(["sleep", "1"], { pull: ["out/**"] });
+    const context = makeContext();
+    const script = "echo ran >> runs.txt; echo hello; sleep 1; echo bye";
+    // The first attempt's host goes away for good: its execs end, and it can make no more.
+    const dying = new ResettableTarget(h.env);
+    let dead = false;
+    const deadTarget = {
+      exec: (cmd: string[], options?: Parameters<ResettableTarget["exec"]>[1]) =>
+        dead ? Promise.reject(new Error(RESET_ERROR)) : dying.exec(cmd, options),
+    };
+    const first = definitionOf({
+      target: () => deadTarget,
+      reattach: {
+        retentionMs: 5_000,
+        target: () => Promise.reject(new Error("the host is gone")),
+      },
+    })
+      .functions.exec?.([["sh", "-c", script], { pull: ["out/**"] }], context)
+      .catch((e: unknown) => e);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    dead = true;
+    dying.reset();
+    // The call runs again, on a new instance, with the same call id, before the first has started.
+    const again = definitionOf();
+    const proc = asProc(
+      (await again.functions.exec?.(
+        [["sh", "-c", script], { pull: ["out/**"] }],
+        context,
+      )) as unknown as HostObject,
+      context,
+    );
+    const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader();
+    expect(new TextDecoder().decode((await reader.read()).value)).toBe("hello\n");
+    // The first attempt's keeper has gone, and left the new keeper's paths alone: its command is
+    // still listed, so a later restart could reattach to it.
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const jobs = execFileSync(BIN, ["jobs"], {
+      env: { ...process.env, ...h.env },
+      encoding: "utf8",
+    });
+    expect(jobs.split("\n").filter(Boolean)).toHaveLength(1);
+    let rest = "";
+    for (let r = await reader.read(); !r.done; r = await reader.read())
+      rest += new TextDecoder().decode(r.value);
+    expect(rest).toBe("bye\n");
+    expect(await proc.exitCode).toBe(0);
+    expect(await holder.exitCode).toBe(0);
+    // It found the first attempt's keeper, which had started nothing, and started afresh.
+    expect(h.target.children.some(({ cmd }) => cmd.includes("--attach"))).toBe(true);
+    // The first attempt lost its connection to the keeper, and never started anything.
+    expect(await first).toBeInstanceOf(Error);
+    expect(await fsp.readFile(path.join(h.ctr, "runs.txt"), "utf8")).toBe("ran\n");
+  });
+
+  it("takes a string as stdin and a combined stderr, both through the keeper", async () => {
+    const proc = await exec(["sh", "-c", "read x; echo out $x; echo err >&2"], {
+      stdin: "in\n",
+      stderr: "combined",
+    });
+    expect(proc.stderr).toBeNull();
+    expect(await new Response(proc.stdout).text()).toBe("out in\nerr\n");
+    expect(await proc.exitCode).toBe(0);
   });
 });
 
@@ -482,7 +642,87 @@ describe("codemode:exec through the bridge", () => {
     return response.result;
   };
 
-  it("replays a command and its output without starting anything, then says it's gone", async () => {
+  it("cancelling the run while code waits on output() kills the command at once", async () => {
+    const bridge = bridgeFor(definitionOf(), memoryJournal().journal);
+    const spawned = await bridge.call("host/codemode:exec.exec", [["sleep", "100"], null]);
+    const object = "objects" in spawned ? spawned.objects?.[0] : undefined;
+    const pid = (object?.fields as { pid?: number } | undefined)?.pid ?? 0;
+    const waiting = bridge.call(`host/${object?.ref}.output`, []);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const started = Date.now();
+    await bridge.cancelAndDrain();
+    expect(Date.now() - started).toBeLessThan(5000);
+    expect(result(await waiting)).toMatchObject({ exitCode: 137 });
+    expect(() => process.kill(pid, 0)).toThrow(/ESRCH/);
+  });
+
+  /** What the isolate sends with a member call: what code has read and cancelled. */
+  const infoOf = (delivered: Record<string, number>, cancelled: string[] = []) => ({
+    delivered,
+    cancelled,
+  });
+
+  type Answer = { chunk?: Uint8Array; done?: true };
+  const readChunk = async (bridge: WorkspaceRuntimeBridge, ref: string, info: unknown) =>
+    result(await bridge.call(`host/${ref}.@read:stdout`, [info])) as Answer;
+
+  it("after a restart, a stream code cancelled doesn't hold the command back", async () => {
+    const memory = memoryJournal();
+    const script = "echo start; sleep 0.5; head -c 300000 /dev/zero >&2; echo end";
+    const calls = async (bridge: WorkspaceRuntimeBridge) => {
+      const spawned = await bridge.call("host/codemode:exec.exec", [["sh", "-c", script], null]);
+      const ref = ("objects" in spawned ? spawned.objects?.[0]?.ref : undefined) as string;
+      const first = await readChunk(bridge, ref, infoOf({}));
+      const read = first.chunk?.byteLength ?? 0;
+      // Code cancels stderr, which the first attempt drains.
+      await bridge.call(`host/${ref}.@cancel:stderr`, [null, infoOf({ stdout: read }, ["stderr"])]);
+      return { ref, read };
+    };
+    await calls(bridgeFor(definitionOf(), memory.journal));
+
+    // The Workspace restarts before the command writes its stderr: replay, then go on reading.
+    memory.restart();
+    const second = bridgeFor(definitionOf(), memory.journal);
+    const { ref, read } = await calls(second);
+    let out = "";
+    for (let total = read; ;) {
+      const answer = await readChunk(second, ref, infoOf({ stdout: total }, ["stderr"]));
+      if (answer.done) break;
+      total += answer.chunk?.byteLength ?? 0;
+      out += new TextDecoder().decode(answer.chunk);
+    }
+    expect(out).toBe("end\n");
+    const exit = await second.call(`host/${ref}.@await:exitCode`, [
+      infoOf({ stdout: read + 4 }, ["stderr"]),
+    ]);
+    expect(result(exit)).toMatchObject({ value: 0 });
+  });
+
+  it("after a restart, code's signal still kills the command and skips its pull", async () => {
+    const memory = memoryJournal();
+    const script = "echo up; sleep 30; mkdir -p out; echo late > out/f";
+    const options = { signal: { [CODEMODE_SIGNAL_MARKER]: "a1" }, pull: ["out/**"] };
+    const calls = async (bridge: WorkspaceRuntimeBridge) => {
+      const spawned = await bridge.call("host/codemode:exec.exec", [["sh", "-c", script], options]);
+      const ref = ("objects" in spawned ? spawned.objects?.[0]?.ref : undefined) as string;
+      await readChunk(bridge, ref, infoOf({}));
+      return ref;
+    };
+    await calls(bridgeFor(definitionOf(), memory.journal));
+
+    memory.restart();
+    const second = bridgeFor(definitionOf(), memory.journal);
+    const ref = await calls(second);
+    // Code aborts its signal now, after the restart: the rebuilt process hears it.
+    const waiting = second.call(`host/${ref}.@await:exitCode`, [infoOf({ stdout: 3 })]);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await second.call("signal.abort", ["a1"]);
+    const exit = await waiting;
+    expect(result(exit)).toMatchObject({ value: 137 });
+    await expect(fsp.stat(path.join(h.ws, "out/f"))).rejects.toThrow(/ENOENT/);
+  });
+
+  it("replays a command and its output without starting anything, then says it's lost", async () => {
     const memory = memoryJournal();
     const first = bridgeFor(definitionOf(), memory.journal);
     const spawned = await first.call("host/codemode:exec.exec", [["echo", "replayed"], null]);
@@ -508,8 +748,9 @@ describe("codemode:exec through the bridge", () => {
     await second.call("host/codemode:exec.exec", [["echo", "replayed"], null]);
     expect(await read(second)).toBe("replayed\n");
     expect(h.target.children.length).toBe(children);
-    // Past what the journal holds, the call is live, and this scope never had the command.
+    // Past what the journal holds, the call is live, and reattaches: the command is done, and its
+    // keeper gone.
     const live = await second.call(`host/${ref}.@await:exitCode`, []);
-    expect("error" in live && live.error.message).toMatch(/no longer running here/);
+    expect("error" in live && live.error.message).toMatch(/the command is lost/);
   });
 });
