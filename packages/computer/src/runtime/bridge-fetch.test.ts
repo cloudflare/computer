@@ -204,6 +204,22 @@ describe("fetch in a replayable run", () => {
     expect(code.calls.filter((name) => name === "net.read").length).toBeGreaterThan(80);
   });
 
+  it("reads as much of a body as has arrived in each call, not one network chunk", async () => {
+    // A network body comes a few kilobytes at a time.
+    const body = source(1 * MiB, { chunk: 4 * KiB });
+    const bridge = hostBridge(async () => new Response(body.stream), {
+      journal: memoryJournal().journal,
+    });
+    const code = isolate(bridge);
+    await code.run(READ_ALL);
+    const bytes = await code.run<Uint8Array>(
+      "fetch('https://example.test/big').then((response) => readAll(response.body))",
+    );
+    expectBody(bytes, 1 * MiB);
+    // 1 MiB in reads of at most 64 KiB less 64 bytes, one of them only to find the end.
+    expect(code.calls.filter((name) => name === "net.read").length).toBeLessThanOrEqual(18);
+  });
+
   it("answers a small response in the one call that makes it", async () => {
     const bridge = hostBridge(async () => new Response("pong", { headers: { "x-b": "2" } }), {
       journal: memoryJournal().journal,
