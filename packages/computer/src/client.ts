@@ -35,6 +35,7 @@
 import type { WorkspaceFilesystem } from "@cloudflare/dofs";
 import type { WorkspaceBackendInfo, WorkspaceRuntimeSaveResult } from "./runtime/runtime";
 import type {
+  WorkspaceRuntimeDetachOptions,
   WorkspaceRuntimeEvent,
   WorkspaceRuntimeExecHandle,
   WorkspaceRuntimeOutputOptions,
@@ -219,7 +220,12 @@ export interface WorkspaceRuntimeClient {
    * Leave an exec running with nothing waiting on it; see
    * `WorkspaceRuntime.detachExec`. Experimental.
    */
-  detachExec(id: string, options?: { backend?: string }): Promise<boolean>;
+  detachExec(id: string, options?: WorkspaceRuntimeDetachOptions): Promise<boolean>;
+  /**
+   * Take back a detached exec, so its exit goes to whoever reads it; see
+   * `WorkspaceRuntime.attachExec`. Experimental.
+   */
+  attachExec(id: string, options?: { backend?: string }): Promise<boolean>;
   /** Calls waiting in `ctx.interrupt()`; see `WorkspaceRuntime.pending`. Experimental. */
   pending(): Promise<WorkspaceRuntimePendingCall[]>;
   /** What each backend says about itself, as of when the client was created. */
@@ -274,7 +280,8 @@ interface UnderlyingRuntime {
   killExec(id: string, options?: RuntimeKillOptions): Promise<void>;
   disposeExec(id: string, options?: { backend?: string }): Promise<void>;
   saveResult(name: string, content: Uint8Array): Promise<WorkspaceRuntimeSaveResult>;
-  detachExec(id: string, options?: { backend?: string }): Promise<boolean>;
+  detachExec(id: string, options?: WorkspaceRuntimeDetachOptions): Promise<boolean>;
+  attachExec(id: string, options?: { backend?: string }): Promise<boolean>;
   pending(): Promise<WorkspaceRuntimePendingCall[]>;
 }
 
@@ -327,9 +334,11 @@ function makeRuntimeClient(
   const disposeExec = (id: string, options?: { backend?: string }) =>
     runtime.disposeExec(id, options);
   // Plain data both ways, so these need no rehydrating. The exec tool
-  // needs both to detach.
-  const detachExec = (id: string, options?: { backend?: string }) =>
+  // needs them to detach.
+  const detachExec = (id: string, options?: WorkspaceRuntimeDetachOptions) =>
     runtime.detachExec(id, options);
+  const attachExec = (id: string, options?: { backend?: string }) =>
+    runtime.attachExec(id, options);
   const pending = () => runtime.pending();
   // Frozen so a caller that edits the list cannot change what later
   // tool sets see.
@@ -343,6 +352,7 @@ function makeRuntimeClient(
     disposeExec,
     saveResult: (name: string, content: Uint8Array) => runtime.saveResult(name, content),
     detachExec,
+    attachExec,
     pending,
     backends: () => snapshot,
   } as WorkspaceRuntimeClient;

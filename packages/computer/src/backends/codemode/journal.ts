@@ -39,7 +39,7 @@ export const JOURNAL_VERSION = 1;
  * them. A test notices when the isolate's code changes and asks for
  * this check, but nothing notices a host-side change.
  */
-export const REPLAY_VERSION = 2;
+export const REPLAY_VERSION = 3;
 
 /**
  * How many attempts an execution gets, since it last journaled a call,
@@ -79,6 +79,12 @@ export interface ResumeStart {
    * adding it left `JOURNAL_VERSION` as it was.
    */
   readonly metadata?: Record<string, string>;
+  /**
+   * The kind and state of each exported codemode object the run's modules describe, by ref,
+   * with `encodeValue()`, so a resume rebuilds the objects its saved modules name. A run saved
+   * before this existed resumes with the backend's own.
+   */
+  readonly exports?: string;
 }
 
 export interface ResumeState {
@@ -333,15 +339,32 @@ export function answerCall(
   return waiting;
 }
 
+/**
+ * Whether a run has a call that was answered, which the run hasn't made
+ * again since: it's to start again for its answers.
+ */
+export function hasAnsweredCall(db: Database, backend: string, id: string): boolean {
+  return (
+    db.one(
+      `SELECT 1 AS answered FROM workspace_runtime_journal
+       WHERE backend = ? AND execution_id = ? AND state = 'answered' LIMIT 1`,
+      backend,
+      id,
+    ) !== undefined
+  );
+}
+
 /** Every call of this backend's runs that's waiting for an answer. */
-export function waitingCalls(db: Database, backend: string): WaitingCall[] {
+export function waitingCalls(db: Database, backend: string, id?: string): WaitingCall[] {
+  // One run's calls, when it's given, without reading every other run's.
+  const run = id === undefined ? "" : "AND execution_id = ?";
   return db
     .all<{ execution_id: string; seq: number; interrupt_payload: string; waiting_since: number }>(
       `SELECT execution_id, seq, interrupt_payload, waiting_since
        FROM workspace_runtime_journal
-       WHERE backend = ? AND state = 'waiting'
+       WHERE backend = ? AND state = 'waiting' ${run}
        ORDER BY waiting_since, execution_id, seq`,
-      backend,
+      ...(id === undefined ? [backend] : [backend, id]),
     )
     .map((row) => ({
       id: row.execution_id,

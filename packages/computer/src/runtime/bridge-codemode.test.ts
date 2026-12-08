@@ -4,6 +4,7 @@ import { decodeValue, encodeValue } from "../backends/codemode/journal";
 
 import { type BridgeJournal, type BridgeResponse, WorkspaceRuntimeBridge } from "./bridge";
 import type { WorkspaceRuntimeCapability } from "./capability";
+import { codemodeError } from "./codemode-error";
 import {
   codemodeModuleDefinition,
   createCodemodeModule,
@@ -12,6 +13,8 @@ import {
 import { unsafeToRepeat } from "./replay-safety";
 
 const OBJECT_MARKER = "\u0000codemode";
+
+const ToolError = codemodeError("ToolError", { props: ["code", "actionId"] });
 
 // A journal that behaves like ExecutionJournal: entries are found by
 // name and arguments, responses are stored with the journal's own
@@ -79,6 +82,14 @@ function jobsModule() {
       events.push(`charge ${id}`);
       return "charged";
     }),
+    // Unsafe to repeat only for large amounts, say ones it can't deduplicate.
+    refund: unsafeToRepeat(
+      async ([cents]) => {
+        events.push(`refund ${id} ${String(cents)}`);
+        return "refunded";
+      },
+      ([cents]) => Number(cents) > 100,
+    ),
     [Symbol.asyncDispose]: async (end: WorkspaceModuleScopeEnd) => {
       events.push(`dispose ${id} ${end.reason}`);
     },
@@ -143,6 +154,16 @@ function jobsModule() {
     timer: async () => Timer({ at: new Date(42) }),
     url: async () => new URL("https://example.test/x") as never,
     urlState: async () => Timer({ at: new URL("https://example.test/x") as never }),
+    failTool: async () => {
+      throw new ToolError("github.create_issue: owner is required", {
+        code: "failed",
+        actionId: new Date(3),
+      });
+    },
+    // The convention before error classes: an own name, which stays a property.
+    failNamed: async () => {
+      throw Object.assign(new Error("named"), { name: "ToolError", code: "failed" });
+    },
     failRich: async () => {
       throw Object.assign(new RangeError("too far"), {
         code: "EFAR",
@@ -319,6 +340,28 @@ describe("WorkspaceRuntimeBridge codemode modules", () => {
     expect(second.events).toEqual(["wait build/main"]);
   });
 
+  it("runs a method again after an interruption only for the calls its mark lets through", async () => {
+    const memory = memoryJournal();
+    const first = setup({ journal: memory.journal });
+    await first.bridge.call("host/codemode:jobs.createJob", ["build"]);
+    await first.bridge.call("host/codemode:jobs#1:0.start", ["main"]);
+    // Both refunds began, and neither response was journaled.
+    memory.journal.begin("host/codemode:jobs#2:0.refund", [50]);
+    memory.journal.begin("host/codemode:jobs#2:0.refund", [500]);
+
+    memory.restart();
+    const second = setup({ journal: memory.journal });
+    await second.bridge.call("host/codemode:jobs.createJob", ["build"]);
+    await second.bridge.call("host/codemode:jobs#1:0.start", ["main"]);
+    expect(result(await second.bridge.call("host/codemode:jobs#2:0.refund", [50]))).toBe(
+      "refunded",
+    );
+    expect(errorOf(await second.bridge.call("host/codemode:jobs#2:0.refund", [500]))).toMatch(
+      /isn't safe to repeat/,
+    );
+    expect(second.events).toEqual(["refund build/main 50"]);
+  });
+
   it("won't run an unsafe object method again after an interruption", async () => {
     const memory = memoryJournal();
     const first = setup({ journal: memory.journal });
@@ -437,6 +480,112 @@ describe("WorkspaceRuntimeBridge codemode modules", () => {
     });
     const at = "error" in replayed ? (replayed.error.props as { at: unknown }).at : undefined;
     expect(at).toBeInstanceOf(Date);
+  });
+
+  it("carries a declared error class and its props, live and on replay", async () => {
+    const memory = memoryJournal();
+    const first = setup({ journal: memory.journal });
+    const live = await first.bridge.call("host/codemode:jobs.failTool", []);
+    expect(live).toEqual({
+      error: {
+        message: "github.create_issue: owner is required",
+        code: "failed",
+        class: "ToolError",
+        props: { code: "failed", actionId: new Date(3) },
+      },
+      at: 0,
+      ordinal: 1,
+    });
+
+    memory.restart();
+    const second = setup({ journal: memory.journal });
+    const replayed = await second.bridge.call("host/codemode:jobs.failTool", []);
+    expect(replayed).toMatchObject({ error: { class: "ToolError", props: { code: "failed" } } });
+  });
+
+  it("carries only a declared class's declared props, from any host module", async () => {
+    const decorate = (error: Error) =>
+      Object.assign(error, { request: { headers: { authorization: "Bearer secret" } } });
+    const definition = codemodeModuleDefinition(
+      createCodemodeModule().module({
+        fail: async () => {
+          throw decorate(new ToolError("refused", { code: "denied" }));
+        },
+      }),
+    );
+    if (definition === undefined) throw new Error("not a codemode module");
+    const bridge = new WorkspaceRuntimeBridge(
+      { access: "read-write" } as WorkspaceRuntimeCapability,
+      {
+        codemodeModules: new Map([["codemode:agent", { definition, connection: new Map() }]]),
+        hostModules: new Map([
+          [
+            "codemode:plain",
+            {
+              fail: async () => {
+                throw decorate(new ToolError("refused", { code: "denied" }));
+              },
+            },
+          ],
+        ]),
+      },
+    );
+    const refused = {
+      error: { message: "refused", code: "denied", class: "ToolError", props: { code: "denied" } },
+    };
+    expect(await bridge.call("host/codemode:agent.fail", [])).toEqual(refused);
+    expect(await bridge.call("host/codemode:plain.fail", [])).toEqual(refused);
+  });
+
+  it("carries an undeclared error as before, own name and all", async () => {
+    const { bridge } = setup();
+    expect(await bridge.call("host/codemode:jobs.failNamed", [])).toEqual({
+      error: { message: "named", code: "failed", props: { name: "ToolError", code: "failed" } },
+    });
+  });
+
+  it("carries a declared error class from a host module that isn't a codemode module", async () => {
+    const bridge = new WorkspaceRuntimeBridge(
+      { access: "read-write" } as WorkspaceRuntimeCapability,
+      {
+        hostModules: new Map([
+          [
+            "codemode:plain",
+            {
+              failTool: async () => {
+                throw new ToolError("refused", { code: "denied" });
+              },
+              failRange: async () => {
+                throw Object.assign(new RangeError("too far"), { code: "EFAR", extra: 1 });
+              },
+            },
+          ],
+        ]),
+      },
+    );
+    expect(await bridge.call("host/codemode:plain.failTool", [])).toEqual({
+      error: { message: "refused", code: "denied", class: "ToolError", props: { code: "denied" } },
+    });
+    // Its other errors keep only their message, code and path, as before.
+    expect(await bridge.call("host/codemode:plain.failRange", [])).toEqual({
+      error: { message: "too far", code: "EFAR" },
+    });
+  });
+
+  it("doesn't call an exported error class as a host function", async () => {
+    const definition = codemodeModuleDefinition(
+      createCodemodeModule().module({ go: async () => null, ToolError }),
+    );
+    if (definition === undefined) throw new Error("not a codemode module");
+    const bridge = new WorkspaceRuntimeBridge(
+      { access: "read-write" } as WorkspaceRuntimeCapability,
+      {
+        codemodeModules: new Map([["codemode:agent", { definition, connection: new Map() }]]),
+      },
+    );
+    expect(errorOf(await bridge.call("host/codemode:agent.ToolError", ["x"]))).toBe(
+      'Unknown Workspace host module call "host/codemode:agent.ToolError".',
+    );
   });
 
   it("counts a plain result in a replayable run as a plain host module would", async () => {

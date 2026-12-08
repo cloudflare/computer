@@ -121,8 +121,13 @@ mod tests {
             Which::Begin(b) => {
                 let b = b.unwrap();
                 assert_eq!(b.get_protocol(), PROTOCOL);
-                json!({ "type": "begin", "id": b.get_id().unwrap().to_str().unwrap(), "root": b.get_root().unwrap().to_str().unwrap(),
-                        "lock": b.get_lock(), "lockTimeoutMs": b.get_lock_timeout_ms() })
+                let mut begin = json!({ "type": "begin", "id": b.get_id().unwrap().to_str().unwrap(), "root": b.get_root().unwrap().to_str().unwrap(),
+                        "lock": b.get_lock(), "lockTimeoutMs": b.get_lock_timeout_ms() });
+                // As TypeScript describes it: only when detachable.
+                if b.get_retention_ms() > 0 {
+                    begin["retentionMs"] = json!(b.get_retention_ms());
+                }
+                begin
             }
             Which::Push(p) => {
                 let p = p.unwrap();
@@ -158,15 +163,33 @@ mod tests {
                     );
                 }
                 let pull = p.get_pull().unwrap();
-                json!({ "type": "prepare",
-                        "spec": { "argv": text_list_json(spec.get_argv().unwrap()), "cwd": spec.get_cwd().unwrap().to_str().unwrap(),
-                                  "env": env, "user": spec.get_user().unwrap().to_str().unwrap() },
+                let mut spec_json = json!({ "argv": text_list_json(spec.get_argv().unwrap()), "cwd": spec.get_cwd().unwrap().to_str().unwrap(),
+                                  "env": env, "user": spec.get_user().unwrap().to_str().unwrap() });
+                // As TypeScript describes them: only a kept command's, and only when set.
+                if spec.get_stdin() {
+                    spec_json["stdin"] = json!(true);
+                }
+                if spec.get_merge_stderr() {
+                    spec_json["mergeStderr"] = json!(true);
+                }
+                if spec.get_ignore_stdout() {
+                    spec_json["ignoreStdout"] = json!(true);
+                }
+                if spec.get_ignore_stderr() {
+                    spec_json["ignoreStderr"] = json!(true);
+                }
+                json!({ "type": "prepare", "spec": spec_json,
                         "pull": { "root": pull.get_root().unwrap().to_str().unwrap(), "globs": text_list_json(pull.get_globs().unwrap()) } })
             }
             Which::AwaitStart(()) => json!({ "type": "awaitStart" }),
             Which::Signal(s) => json!({ "type": "signal", "signal": s }),
             Which::Pull(()) => json!({ "type": "pull" }),
             Which::Close(()) => json!({ "type": "close" }),
+            Which::Reattach(r) => {
+                let r = r.unwrap();
+                assert_eq!(r.get_protocol(), PROTOCOL);
+                json!({ "type": "reattach", "stdoutFrom": r.get_stdout_from(), "stderrFrom": r.get_stderr_from() })
+            }
         }
     }
 
@@ -246,6 +269,18 @@ mod tests {
                 e.set_errno(v["errno"].as_i64().unwrap() as i32);
             }
             "closed" => r.set_closed(()),
+            "reattached" => {
+                let mut b = r.init_reattached();
+                b.set_protocol(v["protocol"].as_u64().unwrap() as u16);
+                b.set_version(v["version"].as_str().unwrap());
+                b.set_token(&unhex(v["token"].as_str().unwrap()).unwrap());
+                b.set_pid(v["pid"].as_u64().unwrap() as u32);
+                b.set_exited(v["exited"].as_bool().unwrap());
+                b.set_exit_code(v["exitCode"].as_i64().unwrap() as i32);
+                b.set_stdout_length(v["stdoutLength"].as_u64().unwrap());
+                b.set_stderr_length(v["stderrLength"].as_u64().unwrap());
+                b.set_stdin_open(v["stdinOpen"].as_bool().unwrap());
+            }
             other => panic!("unknown response type {other}"),
         }
         to_bytes(&message)

@@ -1,5 +1,15 @@
-import { assertHostModuleExports } from "./export-names";
+import { deserialize, serialize } from "capnweb";
+
+import {
+  type CodemodeErrorClass,
+  type CodemodeErrorDeclaration,
+  codemodeErrorDeclaration,
+  isErrorClass,
+} from "./codemode-error";
+import { assertExportNames } from "./export-names";
+import { isUnsafeToRepeat, unsafeToRepeat } from "./replay-safety";
 import type {
+  WorkspaceRuntimeValue,
   WorkspaceModuleCallContext,
   WorkspaceModuleExecution,
   WorkspaceModuleFunction,
@@ -14,6 +24,25 @@ declare const codemodeModuleBrand: unique symbol;
 const CODEMODE_MODULE = Symbol.for("@cloudflare/computer/codemode-module");
 const DEFINITION = Symbol.for("@cloudflare/computer/codemode-module-definition");
 const OBJECT = Symbol.for("@cloudflare/computer/codemode-object");
+
+/**
+ * The key of an object's fallback: a function that answers any key that isn't one of the
+ * object's fields or members, such as a tool name only known at run time. It takes the key and
+ * returns the member for it: a method, or a `callable()`. Every key it answers must get the same
+ * kind of member, with the same methods.
+ *
+ * ```ts
+ * const Server = tools.define("Server", ({ name }) => ({
+ *   [fallback]: (tool) => async (args, ctx) => mcp.call(name, tool, args, ctx),
+ * }));
+ * ```
+ *
+ * In code, `server.list_issues(args)` and `server["files.read"](args)` both call it. `then`,
+ * `toJSON`, `constructor`, `toString`, `toLocaleString`, `valueOf` and symbols never reach it, so
+ * awaiting, logging or turning an object into a string makes no host call. A key can be any
+ * string code writes, such as `__proto__`, so look it up with `Object.hasOwn()` or a `Map`.
+ */
+export const fallback: unique symbol = Symbol.for("@cloudflare/computer/codemode-fallback");
 
 // Names every host call's ctx already uses, so a context can't take them.
 const RESERVED_CONTEXT_NAMES = new Set([
@@ -73,19 +102,37 @@ export interface WorkspaceModuleScope extends WorkspaceModuleExecution {
 const MEMBER = Symbol.for("@cloudflare/computer/codemode-member");
 
 /**
- * An object member that isn't a method: a value, a promise or a stream. Make one with `field()`,
- * `promised()`, `readable()` or `writable()`.
+ * What a promise or a readable stream is told when it's settled or opened: how many bytes code
+ * has already read from each of the object's `readable()` members, by member name. A member code
+ * hasn't read from is missing. It's 0s for an object code just got. For one rebuilt after a
+ * restart, in a replayed run, it counts what the journal gave code back, so a stream opened now
+ * should start after those bytes: a host whose source can resume from an offset, such as a
+ * command's output kept on disk, carries on exactly where code is. The counts come from the
+ * isolate, so they're only what code says: use them to pick an offset in data the run may read
+ * anyway, never to decide what it may read.
+ */
+export interface CodemodeMemberInfo {
+  readonly delivered: Readonly<Record<string, number>>;
+  /** The `readable()` members code has cancelled: it reads no more of them. */
+  readonly cancelled: readonly string[];
+}
+
+/**
+ * An object member that isn't a plain method: a value, a promise, a stream, or a method with
+ * methods of its own. Make one with `field()`, `promised()`, `readable()`, `writable()` or
+ * `callable()`, or a method that returns an async iterator, made with `iterable()`.
  */
 export type CodemodeMember =
   | { readonly [MEMBER]: "field"; readonly value: unknown }
   | {
       readonly [MEMBER]: "promise";
-      readonly settle: (ctx: WorkspaceModuleCallContext) => unknown;
+      readonly settle: (ctx: WorkspaceModuleCallContext, info: CodemodeMemberInfo) => unknown;
     }
   | {
       readonly [MEMBER]: "readable";
       readonly open: (
         ctx: WorkspaceModuleCallContext,
+        info: CodemodeMemberInfo,
       ) => ReadableStream<Uint8Array> | Promise<ReadableStream<Uint8Array>>;
     }
   | {
@@ -93,7 +140,44 @@ export type CodemodeMember =
       readonly open: (
         ctx: WorkspaceModuleCallContext,
       ) => WritableStream<Uint8Array> | Promise<WritableStream<Uint8Array>>;
-    };
+    }
+  | CodemodeCallableMember
+  | CodemodeIterableMember;
+
+/** A member made by `callable()`. */
+export interface CodemodeCallableMember {
+  readonly [MEMBER]: "callable";
+  readonly call: WorkspaceModuleFunction;
+  readonly members: Readonly<Record<string, WorkspaceModuleFunction | CodemodeIterableMember>>;
+}
+
+/** A member made by `iterable()`. */
+export type CodemodeIterableMember = { readonly [MEMBER]: "iterator" } & CodemodeIterable<
+  unknown,
+  unknown
+>;
+
+/**
+ * An iterator's host side. `start` turns the call's arguments into the iterator's first state,
+ * and `next` reads one value from a state and gives the state after it, or says it's done.
+ * `close` runs when code stops early, with `break` or `return()`. A state must be what object
+ * state can be, and is all the iterator keeps: the journal holds the one each step gives, and a
+ * run that carries on live after a restart calls `next` with the last one journaled.
+ */
+export interface CodemodeIterable<State, Value> {
+  start(
+    args: readonly WorkspaceRuntimeValue[],
+    ctx: WorkspaceModuleCallContext,
+  ): State | Promise<State>;
+  next(
+    state: State,
+    ctx: WorkspaceModuleCallContext,
+  ):
+    | { value: Value; state: State }
+    | { done: true }
+    | Promise<{ value: Value; state: State } | { done: true }>;
+  close?(state: State, ctx: WorkspaceModuleCallContext): void | Promise<void>;
+}
 
 /** What a member is, as an object's descriptor names it. */
 export type CodemodeMemberKind = CodemodeMember[typeof MEMBER];
@@ -114,7 +198,9 @@ export function field<T>(value: T): CodemodeMember {
  * of those calls is journaled, and a replay answers them again; a run resumed live after a
  * restart calls `settle` again, on the object rebuilt from its state.
  */
-export function promised(settle: (ctx: WorkspaceModuleCallContext) => unknown): CodemodeMember {
+export function promised(
+  settle: (ctx: WorkspaceModuleCallContext, info: CodemodeMemberInfo) => unknown,
+): CodemodeMember {
   if (typeof settle !== "function") throw new TypeError("promised() takes a function.");
   return Object.freeze({ [MEMBER]: "promise" as const, settle });
 }
@@ -124,11 +210,13 @@ export function promised(settle: (ctx: WorkspaceModuleCallContext) => unknown): 
  * code reads from it, once per object, and the stream's chunks travel as host calls made only as
  * code reads, so backpressure reaches the host stream. In a replayable run each chunk is
  * journaled, and counts against the backend's `maxStreamBytes` rather than its call and byte
- * budgets.
+ * budgets. `info` says how much of each of the object's streams code already has: see
+ * `CodemodeMemberInfo`.
  */
 export function readable(
   open: (
     ctx: WorkspaceModuleCallContext,
+    info: CodemodeMemberInfo,
   ) => ReadableStream<Uint8Array> | Promise<ReadableStream<Uint8Array>>,
 ): CodemodeMember {
   if (typeof open !== "function") throw new TypeError("readable() takes a function.");
@@ -149,6 +237,69 @@ export function writable(
   return Object.freeze({ [MEMBER]: "writable" as const, open });
 }
 
+/**
+ * A method that has methods of its own, such as a tool that returns one page, with `all` to
+ * return every page. In code it's a function, `list(args)`, with its methods as properties,
+ * `list.all(args)`. Each is called as `(args, ctx)`, like any method, in a host call of its own.
+ */
+export function callable(
+  call: WorkspaceModuleFunction,
+  members: Readonly<Record<string, WorkspaceModuleFunction | CodemodeIterableMember>> = {},
+): CodemodeCallableMember {
+  if (typeof call !== "function") throw new TypeError("callable() takes a function.");
+  for (const [name, member] of Object.entries(members)) {
+    // A member's name travels in the host calls that use it, which split on ".", ":" and "/".
+    if (!IDENTIFIER.test(name)) {
+      throw new Error(
+        `callable()'s member ${JSON.stringify(name)} must be named like a JavaScript identifier.`,
+      );
+    }
+    // The isolate's function would then be awaitable, and awaiting it would call the host.
+    if (name === "then") {
+      throw new Error(`callable()'s member "then" would make the function awaitable.`);
+    }
+    if (typeof member !== "function" && codemodeMemberKind(member) !== "iterator") {
+      throw new TypeError(
+        `callable()'s member ${JSON.stringify(name)} must be a method or an iterable().`,
+      );
+    }
+  }
+  return Object.freeze({
+    [MEMBER]: "callable" as const,
+    call,
+    members: Object.freeze({ ...members }),
+  });
+}
+
+/**
+ * A method that returns an async iterator of values in code, such as the pages of a listing.
+ * `for await (const page of server.list_issues.pages(args))` calls `start` once, then `next` in
+ * a host call of its own for each value, and `close` if the loop stops early. A call that would
+ * wait for its value past its deadline answers to say so, and the isolate asks again.
+ */
+export function iterable<State, Value>(
+  definition: CodemodeIterable<State, Value>,
+): CodemodeIterableMember {
+  if (typeof definition?.start !== "function" || typeof definition.next !== "function") {
+    throw new TypeError("iterable() takes start and next functions.");
+  }
+  if (definition.close !== undefined && typeof definition.close !== "function") {
+    throw new TypeError("An iterable()'s close must be a function.");
+  }
+  // Bound to the definition, keeping an unsafeToRepeat() mark, which the bridge checks before
+  // it runs a step again.
+  const bind = <F extends (...args: never[]) => unknown>(fn: F): F => {
+    const bound = fn.bind(definition) as F;
+    return isUnsafeToRepeat(fn) ? (unsafeToRepeat(bound as never) as F) : bound;
+  };
+  return Object.freeze({
+    [MEMBER]: "iterator" as const,
+    start: bind(definition.start),
+    next: bind(definition.next),
+    ...(definition.close === undefined ? {} : { close: bind(definition.close) }),
+  }) as unknown as CodemodeIterableMember;
+}
+
 /** The member a value is, or undefined for a method or anything else. */
 export function codemodeMember(value: unknown): CodemodeMember | undefined {
   return typeof value === "object" &&
@@ -164,11 +315,32 @@ export function codemodeMemberKind(value: unknown): CodemodeMemberKind | undefin
 }
 
 /**
- * The members of an object a codemode module defines: methods, called as `(args, ctx)`, and
- * fields, promises and streams made with `field()`, `promised()`, `readable()` and `writable()`.
+ * The members of an object a codemode module defines: methods, called as `(args, ctx)`; fields,
+ * promises and streams made with `field()`, `promised()`, `readable()` and `writable()`; methods
+ * with methods of their own, made with `callable()`; and methods that return async iterators,
+ * made with `iterable()`. Its `fallback` answers any other key.
  */
 export type CodemodeObjectMethods = Readonly<
   Record<string, WorkspaceModuleFunction | CodemodeMember>
+> & {
+  /** Answers any other key. See `fallback`. */
+  readonly [fallback]?: CodemodeFallback;
+};
+
+/**
+ * An object's fallback: the member for a key the object doesn't otherwise have, a method or a
+ * `callable()`, or a method that returns an async iterator, made with `iterable()`.
+ */
+export type CodemodeFallback = (
+  key: string,
+) => WorkspaceModuleFunction | CodemodeCallableMember | CodemodeIterableMember;
+
+/**
+ * What a codemode module exports: functions, called as `(args, ctx)`, objects made by the same
+ * builder's kinds, and error classes made by `codemodeError()`.
+ */
+export type CodemodeModuleExports = Readonly<
+  Record<string, WorkspaceModuleFunction | CodemodeObjectMethods | CodemodeErrorClass<never>>
 >;
 
 /**
@@ -217,9 +389,14 @@ export interface CodemodeModuleOptions {
 export interface CodemodeModuleBuilder {
   /**
    * Define a kind of object the module can return. The builder makes an
-   * object of methods from its state, and may add fields, promises and
-   * streams with `field()`, `promised()`, `readable()` and `writable()`.
-   * The state must be JSON, and must be enough to make the object again.
+   * object of methods from its state, and may add fields, promises,
+   * streams, callables and iterators with `field()`, `promised()`,
+   * `readable()`, `writable()`, `callable()` and `iterable()`, and a
+   * `fallback` for any other key. The state must be something a
+   * replayable run carries, and must be enough to make the object again.
+   * It may also hold an `AbortSignal` the module was given as an argument:
+   * an object made again after a restart gets that signal back, which the
+   * replayed run's code aborts.
    */
   define<State, Methods extends CodemodeObjectMethods>(
     kind: string,
@@ -239,8 +416,12 @@ export interface CodemodeModuleBuilder {
     create: (scope: WorkspaceModuleScope, host: WorkspaceModuleHost) => Value | Promise<Value>,
     options: CodemodeScopedContextOptions<Value>,
   ): CodemodeModuleBuilder;
-  /** Make the module from its exported functions. */
-  module(functions: WorkspaceModuleFunctions): CodemodeModule;
+  /**
+   * Make the module from its exports: functions, error classes made by `codemodeError()`, and
+   * objects this builder's kinds made. An exported object lives as long as the backend, so its
+   * kind can't have a disposer, and its fields must be JSON.
+   */
+  module(exports: CodemodeModuleExports): CodemodeModule;
 }
 
 /** A host module made by `createCodemodeModule()`. */
@@ -248,6 +429,10 @@ export interface CodemodeModule {
   readonly description?: string;
   /** The names code can import. */
   readonly exports: readonly string[];
+  /** The exports that are objects. */
+  readonly objects: readonly string[];
+  /** The exports that are error classes made by `codemodeError()`. */
+  readonly errors: readonly string[];
   readonly [codemodeModuleBrand]: true;
 }
 
@@ -264,8 +449,19 @@ export interface CodemodeModuleDefinition {
   /** Identifies the builder, so objects from another module are refused. */
   readonly owner: object;
   readonly functions: WorkspaceModuleFunctions;
+  /** Exported objects, each with the state it's rebuilt from. */
+  readonly objects: readonly CodemodeExportedObject[];
+  /** The error classes it exports, by export name. */
+  readonly errors: ReadonlyMap<string, CodemodeErrorDeclaration>;
   readonly kinds: ReadonlyMap<string, (state: unknown) => CodemodeObjectMethods>;
   readonly contexts: readonly CodemodeContextDefinition[];
+}
+
+/** An object a codemode module exports. */
+export interface CodemodeExportedObject {
+  readonly name: string;
+  readonly kind: string;
+  readonly state: unknown;
 }
 
 /** What a defined object remembers about itself. */
@@ -369,23 +565,74 @@ export function createCodemodeModule(options: CodemodeModuleOptions = {}): Codem
       return builder;
     },
 
-    module(functions: WorkspaceModuleFunctions) {
+    module(exports: CodemodeModuleExports) {
       if (made && options.name === undefined) {
         throw new Error(
           "This codemode module builder already made its module. Give the builder a name to make another.",
         );
       }
-      assertHostModuleExports(options.name ?? "createCodemodeModule()", functions);
+      const label = JSON.stringify(options.name ?? "createCodemodeModule()");
+      const names = Object.keys(exports);
+      assertExportNames(options.name ?? "createCodemodeModule()", names);
+      // Without a prototype, so an export named __proto__ is a key like any other.
+      const functions: Record<string, WorkspaceModuleFunction> = Object.create(null);
+      const objects: CodemodeExportedObject[] = [];
+      const errors = new Map<string, CodemodeErrorDeclaration>();
+      for (const name of names) {
+        const value = exports[name];
+        const what = `Host module ${label} export ${JSON.stringify(name)}`;
+        if (typeof value === "function") {
+          // An error class is made in code, so it isn't a host call.
+          const declaration = codemodeErrorDeclaration(value);
+          if (declaration !== undefined) {
+            errors.set(name, declaration);
+          } else if (isErrorClass(value)) {
+            // As a host call it would only throw that a class needs `new`.
+            throw new Error(
+              `${what} is an Error class that codemodeError() didn't make. Declare it with codemodeError(), so code gets the class instead of a function that fails.`,
+            );
+          } else {
+            functions[name] = value as WorkspaceModuleFunction;
+          }
+          continue;
+        }
+        const info = codemodeObjectInfo(value);
+        if (info === undefined) {
+          throw new Error(`${what} must be a function or an object this module defines.`);
+        }
+        if (info.owner !== owner) throw new Error(`${what} is an object from another module.`);
+        // Code can't release it, and nothing else ends it before the backend does.
+        const disposable = value as { [Symbol.asyncDispose]?: unknown; [Symbol.dispose]?: unknown };
+        if (
+          disposable[Symbol.asyncDispose] !== undefined ||
+          disposable[Symbol.dispose] !== undefined
+        ) {
+          throw new Error(
+            `${what} can't have a disposer: an exported object lasts as long as the backend.`,
+          );
+        }
+        objects.push(
+          Object.freeze({
+            name,
+            kind: info.kind,
+            state: snapshotState(info.kind, info.state ?? null),
+          }),
+        );
+      }
       made = true;
       const definition: CodemodeModuleDefinition = Object.freeze({
         owner,
-        functions: Object.freeze({ ...functions }),
+        functions: Object.freeze(functions),
+        objects: Object.freeze(objects),
+        errors,
         kinds,
         contexts,
       });
       const module = {
         ...(options.description === undefined ? {} : { description: options.description }),
-        exports: Object.freeze(Object.keys(functions)),
+        exports: Object.freeze(names),
+        objects: Object.freeze(objects.map((object) => object.name)),
+        errors: Object.freeze([...errors.keys()]),
         [CODEMODE_MODULE]: true,
       };
       Object.defineProperty(module, DEFINITION, { value: definition });
@@ -406,11 +653,22 @@ export function isCodemodeModule(module: unknown): module is CodemodeModule {
   );
 }
 
+type OlderDefinition = Omit<CodemodeModuleDefinition, "objects" | "errors"> &
+  Partial<Pick<CodemodeModuleDefinition, "objects" | "errors">>;
+
 /** A codemode module's definition, for the backend. */
 export function codemodeModuleDefinition(module: unknown): CodemodeModuleDefinition | undefined {
-  return isCodemodeModule(module)
-    ? (module as unknown as { [DEFINITION]: CodemodeModuleDefinition })[DEFINITION]
-    : undefined;
+  if (!isCodemodeModule(module)) return undefined;
+  // A module made by an older copy of this package has no objects or error classes.
+  const definition = (module as unknown as { [DEFINITION]: OlderDefinition })[DEFINITION];
+  if (definition.objects !== undefined && definition.errors !== undefined) {
+    return definition as CodemodeModuleDefinition;
+  }
+  return {
+    ...definition,
+    objects: definition.objects ?? [],
+    errors: definition.errors ?? new Map(),
+  };
 }
 
 /** What a defined object remembers about itself, or undefined for anything else. */
@@ -419,4 +677,30 @@ export function codemodeObjectInfo(value: unknown): CodemodeObjectInfo | undefin
     return undefined;
   const info = (value as { [OBJECT]?: CodemodeObjectInfo })[OBJECT];
   return info === undefined ? undefined : info;
+}
+
+// Whether a value holds a URL, which Workers RPC can't carry.
+export function containsUrl(value: unknown, seen: Set<object>): boolean {
+  if (typeof value !== "object" || value === null) return false;
+  if (value instanceof URL) return true;
+  if (seen.has(value)) return false;
+  seen.add(value);
+  const children = Array.isArray(value) ? value : Object.values(value);
+  return children.some((child) => containsUrl(child, seen));
+}
+
+/** A copy of an object's state, or another, named by `what`, as the journal will keep it. */
+export function snapshotState(
+  kind: string,
+  state: unknown,
+  what = `Codemode object ${JSON.stringify(kind)}'s state`,
+): unknown {
+  try {
+    if (containsUrl(state, new Set())) throw new Error("Workers RPC can't carry a URL.");
+    return deserialize(serialize(state));
+  } catch (error) {
+    throw new Error(
+      `${what} must be serializable: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
 }

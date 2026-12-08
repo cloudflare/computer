@@ -8,6 +8,7 @@ import {
   type ModuleExecutionEnvelope,
   type WorkspaceModuleBackendHandle,
   type WorkspaceRegisteredBackend,
+  type WorkspaceRuntimeDetachOptions,
   type WorkspaceRuntimeDisposeOptions,
   type WorkspaceRuntimeEvent,
   type WorkspaceRuntimeExecHandle,
@@ -234,11 +235,13 @@ export class WorkspaceRuntime {
    * Note that nothing waits on the exec any more, and leave it running.
    * Once it exits, its backend's `onDetachedExit` hears how it ended.
    * Returns false, and changes nothing, if the exec has already exited:
-   * read its result from `getExec()` instead. Needs a backend that can
-   * detach, such as a `CodemodeBackend` with `onDetachedExit`.
+   * read its result from `getExec()` instead. With `keepUntilAttached`,
+   * the backend keeps it once it exits, until `attachExec()` takes it
+   * back, so whoever comes back reads its whole result. Needs a backend
+   * that can detach, such as a `CodemodeBackend` with `onDetachedExit`.
    * Experimental: it may change in any release.
    */
-  async detachExec(id: string, options: { backend?: string } = {}): Promise<boolean> {
+  async detachExec(id: string, options: WorkspaceRuntimeDetachOptions = {}): Promise<boolean> {
     assertExecutionId(id);
     const backend = this.#backend(options.backend);
     const registered = this.#options.backends.get(backend);
@@ -252,7 +255,38 @@ export class WorkspaceRuntime {
         `Backend ${backend} can't detach execs: it needs somewhere to send their exits, such as CodemodeBackend's onDetachedExit.`,
       );
     }
-    return handle.detachExec({ id });
+    return handle.detachExec(
+      options.keepUntilAttached === true ? { id, keepUntilAttached: true } : { id },
+    );
+  }
+
+  /**
+   * Take back an exec that `detachExec()` detached, so its exit goes to
+   * whoever reads it, as `getExec()` does, and not to `onDetachedExit`.
+   * Returns false, and changes nothing, if the exec already exited while
+   * detached: its exit goes to `onDetachedExit`, so don't act on its
+   * result as well. An exec kept with `keepUntilAttached` returns true
+   * even once it has exited, and its result is the reader's; the backend
+   * stops keeping it then. An exec that was never detached returns true. Call
+   * it before reading a run that may have been detached, such as one a
+   * caller left waiting for an answer and comes back to. Needs a backend
+   * that can detach. Experimental: it may change in any release.
+   */
+  async attachExec(id: string, options: { backend?: string } = {}): Promise<boolean> {
+    assertExecutionId(id);
+    const backend = this.#backend(options.backend);
+    const registered = this.#options.backends.get(backend);
+    const handle = await this.#options.backendHandle(backend);
+    if (
+      registered === undefined ||
+      !this.#detachable(registered) ||
+      handle.attachExec === undefined
+    ) {
+      throw new Error(
+        `Backend ${backend} can't detach execs: it needs somewhere to send their exits, such as CodemodeBackend's onDetachedExit.`,
+      );
+    }
+    return handle.attachExec({ id });
   }
 
   async killExec(id: string, options: WorkspaceRuntimeKillOptions = {}): Promise<void> {

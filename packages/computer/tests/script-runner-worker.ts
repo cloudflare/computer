@@ -7,12 +7,18 @@ import type {
   WorkspaceExecutionMetadata,
   WorkspaceRuntimePendingCall,
   WorkspaceRuntimeExecExit,
+  WorkspaceRuntimePausedExec,
+  WorkspaceRuntimeResumedExec,
   WorkspaceRuntimeValue,
   WorkspaceStub,
 } from "../src/index";
 import {
+  callable,
+  codemodeError,
   createCodemodeModule,
+  fallback,
   field,
+  iterable,
   promised,
   readable,
   unsafeToRepeat,
@@ -77,6 +83,17 @@ function fakeContainerBackend(): WorkspaceBackend {
 const durableCalls = new Map<string, number>();
 // Each call onWait was told about.
 const waits: WorkspaceRuntimePendingCall[] = [];
+// Each run onPaused was told about, with the session events and host calls the run had
+// made by then, and whether each call into its Dynamic Worker had ended.
+const pauses: Array<{
+  exec: WorkspaceRuntimePausedExec;
+  events: string[];
+  calls: Record<string, number>;
+  evaluations: boolean[];
+}> = [];
+
+// Each run onResumed was told about, with the session events the run had made by then.
+const resumes: Array<{ exec: WorkspaceRuntimeResumedExec; events: string[] }> = [];
 // Each exit onDetachedExit was handed, as often as it was handed it.
 const exits: WorkspaceRuntimeExecExit[] = [];
 // Execs whose next onDetachedExit call throws, as a hook that couldn't
@@ -100,6 +117,45 @@ const sessionCounts = new Map<string, number>();
 
 // Paused closes held until the test lets them go, by execution id.
 const heldCloses = new Map<string, () => void>();
+
+// Each call into a watched backend's Dynamic Workers, by the `RUN` in its run's env, and whether
+// it has ended. One that never ends keeps the Durable Object in memory.
+const evaluations: Array<{ run: string; ended: boolean }> = [];
+
+// The Worker Loader, noting each `evaluate()` call in `evaluations`.
+function watchedLoader(loader: WorkerLoader): CodemodeBackendOptions["loader"] {
+  type Entrypoint = {
+    evaluate(
+      input: unknown,
+      host: unknown,
+      context: { env: Record<string, string> },
+    ): Promise<void>;
+  } & Partial<Disposable>;
+  return {
+    load(code) {
+      const worker = loader.load(code) as ReturnType<WorkerLoader["load"]> & Partial<Disposable>;
+      return {
+        getEntrypoint(name, options) {
+          const entrypoint = worker.getEntrypoint(name, options) as unknown as Entrypoint;
+          return {
+            evaluate(input: unknown, host: unknown, context: { env: Record<string, string> }) {
+              const evaluation = { run: context.env.RUN ?? "", ended: false };
+              evaluations.push(evaluation);
+              const done = entrypoint.evaluate(input, host, context);
+              const end = () => {
+                evaluation.ended = true;
+              };
+              done.then(end, end);
+              return done;
+            },
+            [Symbol.dispose]: () => entrypoint[Symbol.dispose]?.(),
+          };
+        },
+        [Symbol.dispose]: () => worker[Symbol.dispose]?.(),
+      };
+    },
+  };
+}
 
 function countCall(name: string): number {
   const count = (durableCalls.get(name) ?? 0) + 1;
@@ -236,6 +292,37 @@ const testJobs = jobsModule.module({
   },
 });
 
+// Error classes: two codemode modules export the same ToolError, and each throws it. A plain
+// host module throws it too, and both throw an error that only names itself ToolError.
+const TestToolError = codemodeError("ToolError", { props: ["code", "actionId"] });
+const testAgent = createCodemodeModule().module({
+  failTool: async () => {
+    countCall("agent failTool");
+    throw new TestToolError("owner is required", { code: "failed", actionId: "a1" });
+  },
+  failNamed: async () => {
+    throw Object.assign(new Error("named"), { name: "ToolError", code: "failed" });
+  },
+  ToolError: TestToolError,
+});
+const testTools = createCodemodeModule().module({
+  failTool: async () => {
+    countCall("tools failTool");
+    throw new TestToolError("denied", { code: "denied" });
+  },
+  ToolError: TestToolError,
+});
+
+// The root module, imported as "codemode", whose objects and error class work as any module's.
+const rootModule = createCodemodeModule({ description: "The test root." });
+const RootGreeter = rootModule.define("Greeter", ({ name }: { name: string }) => ({
+  say: async () => `hello ${name}`,
+}));
+const testRoot = rootModule.module({
+  greet: async ([name]) => RootGreeter({ name: String(name) }),
+  ToolError: TestToolError,
+});
+
 // A process-like object for members that aren't methods: `pid` and `name` fields, an
 // `exitCode` promise that settles after a moment, a `stdout` of three chunks, one larger than a
 // call carries, and a `stdin` whose writes go in `streamInputs` by run. Each open and settle is
@@ -280,10 +367,84 @@ const StreamProc = streamsModule.define("Proc", ({ id, run }: { id: string; run:
     sessionEvents.push({ id: run, event: `dispose ${id} ${end.reason}` });
   },
 }));
+// Objects that take a moment to let go, as closing a real resource would: a stream whose
+// cancel waits, and an object whose disposal waits. Each start and end of either goes in
+// sessionEvents under the run.
+const lettingGo = async (run: string, what: string) => {
+  sessionEvents.push({ id: run, event: `start ${what}` });
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  sessionEvents.push({ id: run, event: `end ${what}` });
+};
+const SlowStream = streamsModule.define(
+  "SlowStream",
+  ({ id, run }: { id: string; run: string }) => ({
+    stdout: readable(
+      () =>
+        new ReadableStream<Uint8Array>({
+          pull(controller) {
+            controller.enqueue(new TextEncoder().encode("line\n"));
+          },
+          cancel: () => lettingGo(run, `cancel ${id}`),
+        }),
+    ),
+  }),
+);
+const SlowDispose = streamsModule.define(
+  "SlowDispose",
+  ({ id, run }: { id: string; run: string }) => ({
+    name: field(id),
+    [Symbol.asyncDispose]: (end: WorkspaceModuleScopeEnd) =>
+      lettingGo(run, `dispose ${id} ${end.reason}`),
+  }),
+);
+// A scoped context, and a stream whose cancel waits for it to close, as a
+// stream served by a scoped connection would. Each tap close, and each
+// start and end of the stream's cancel, goes in sessionEvents under the run.
+const tapsClosed = new Map<string, { closed: Promise<void>; close: () => void }>();
+streamsModule.context(
+  "tap",
+  async ({ id }) => {
+    let close!: () => void;
+    const closed = new Promise<void>((resolve) => (close = resolve));
+    tapsClosed.set(id, { closed, close });
+    return { id };
+  },
+  {
+    scoped: true,
+    async dispose({ id }, end) {
+      sessionEvents.push({ id, event: `close tap ${end.reason}` });
+      tapsClosed.get(id)?.close();
+    },
+  },
+);
+const TappedStream = streamsModule.define(
+  "TappedStream",
+  ({ id, run }: { id: string; run: string }) => ({
+    stdout: readable(
+      () =>
+        new ReadableStream<Uint8Array>({
+          pull(controller) {
+            controller.enqueue(new TextEncoder().encode("line\n"));
+          },
+          async cancel() {
+            sessionEvents.push({ id: run, event: `start cancel ${id}` });
+            await tapsClosed.get(run)?.closed;
+            sessionEvents.push({ id: run, event: `end cancel ${id}` });
+          },
+        }),
+    ),
+  }),
+);
 const testStreams = streamsModule.module({
   spawn: async ([name], ctx) => {
     countCall(`spawn ${String(name)}`);
     return StreamProc({ id: String(name), run: ctx.execution.id });
+  },
+  slowStream: async ([name], ctx) => SlowStream({ id: String(name), run: ctx.execution.id }),
+  slowDispose: async ([name], ctx) => SlowDispose({ id: String(name), run: ctx.execution.id }),
+  tappedStream: async ([name], ctx) => {
+    await (ctx as unknown as { tap: Promise<unknown> }).tap;
+    return TappedStream({ id: String(name), run: ctx.execution.id });
   },
   // Reads a stream argument to its end, as text.
   upload: async ([stream]) => {
@@ -304,6 +465,195 @@ const testStreams = streamsModule.module({
   received: async (_args, ctx) => (streamInputs.get(ctx.execution.id) ?? []).join("").length,
 });
 
+// Exported objects: `main` and `other` are Servers, like an MCP host's, with a field, a method,
+// a fallback that answers any tool name, and a Client of their own in `$`. Each call is counted.
+const objectsModule = createCodemodeModule({
+  description: "Test objects: `main` and `other` answer any tool.",
+});
+const TestClient = objectsModule.define("Client", ({ name }: { name: string }) => ({
+  server: field(name),
+  describe: async ([tool]) => {
+    countCall(`describe ${name}`);
+    return `${name} has ${String(tool)}`;
+  },
+}));
+const TestServer = objectsModule.define("Server", ({ name }: { name: string }) => ({
+  name: field(name),
+  $: field(TestClient({ name })),
+  ping: async () => {
+    countCall(`ping ${name}`);
+    return `pong ${name}`;
+  },
+  [fallback]: (tool: string) =>
+    callable(
+      async (args) => {
+        countCall(`tool ${name}.${tool}`);
+        return { tool, args: [...args] };
+      },
+      {
+        raw: async (args) => {
+          countCall(`raw ${name}.${tool}`);
+          return { raw: tool, args: [...args] };
+        },
+        all: async (args) => {
+          countCall(`all ${name}.${tool}`);
+          return { all: tool, args: [...args] };
+        },
+        // Three pages, each read counted, and a close counted with the cursor it stopped at.
+        pages: iterable<{ cursor: number }, { cursor: number; tool: string }>({
+          start: () => ({ cursor: 0 }),
+          next: async ({ cursor }) => {
+            if (cursor >= 3) return { done: true };
+            if (tool === "fails_at_1" && cursor === 1) throw new Error("page 1 is unavailable");
+            countCall(`page ${name}.${tool} ${cursor}`);
+            return { value: { cursor, tool }, state: { cursor: cursor + 1 } };
+          },
+          close: async ({ cursor }) => {
+            countCall(`close ${name}.${tool} ${cursor}`);
+          },
+        }),
+      },
+    ),
+}));
+// A catalog whose `list` returns a page, or with `all` every item. Its `name` is a method,
+// like any other.
+const TestCatalog = objectsModule.define("Catalog", () => ({
+  list: callable(async ([cursor]) => ({ page: cursor ?? "first" }), {
+    all: async () => ["a", "b"],
+    name: async () => "catalog",
+  }),
+}));
+// An iterator whose state holds what only the host should see.
+const TestPager = objectsModule.define("Pager", () => ({
+  items: iterable<{ cursor: number; token: string }, number>({
+    start: () => ({ cursor: 0, token: "host-only" }),
+    next: async ({ cursor, token }) =>
+      cursor >= 2 ? { done: true } : { value: cursor, state: { cursor: cursor + 1, token } },
+  }),
+}));
+// A field whose data has an own "__proto__" key, which must stay a key.
+const TestOdd = objectsModule.define("Odd", () => ({
+  info: field(JSON.parse('{"__proto__": {"admin": true}, "ok": 1}') as unknown),
+}));
+const testObjects = objectsModule.module({
+  main: TestServer({ name: "main" }),
+  other: TestServer({ name: "other" }),
+  plain: async () => "plain",
+  catalog: TestCatalog({}),
+  pager: TestPager({}),
+  odd: TestOdd({}),
+  makeOdd: async () => TestOdd({}),
+  connect: async ([name]) => TestServer({ name: String(name) }),
+});
+
+// The interface codemode modules are meant to build, under scheme "agent": a root module with
+// `help`, `search`, a `resources` object whose `list` is callable, and `ToolError`, and
+// `agent:tools`, whose `github` answers any tool, with `.raw`, `.all` and `.pages`, and has its
+// client as `$`. Every call counts itself, prefixed "agent".
+const AgentToolError = codemodeError("ToolError", { props: ["code", "server", "tool"] });
+const agentCore = createCodemodeModule({
+  description: "The agent: `help()`, `search(words)`, `resources` and `ToolError`.",
+});
+const AgentResources = agentCore.define("Resources", () => ({
+  list: callable(
+    async () => {
+      countCall("agent resources.list");
+      return { items: ["r1"], next: "c1" };
+    },
+    {
+      all: async () => {
+        countCall("agent resources.list.all");
+        return ["r1", "r2"];
+      },
+    },
+  ),
+}));
+const agentRoot = agentCore.module({
+  help: async () => {
+    countCall("agent help");
+    return "Call tools as server.tool(args).";
+  },
+  search: async ([words]) => {
+    countCall("agent search");
+    return [{ server: "github", tool: "list_issues", words: String(words) }];
+  },
+  resources: AgentResources({}),
+  ToolError: AgentToolError,
+});
+const agentToolsModule = createCodemodeModule({ description: "Each MCP server's tools." });
+const AgentClient = agentToolsModule.define("Client", ({ name }: { name: string }) => ({
+  describe: async ([tool]) => {
+    countCall(`agent describe ${name}`);
+    return `${name}.${String(tool)}`;
+  },
+}));
+const AgentServer = agentToolsModule.define("Server", ({ name }: { name: string }) => ({
+  $: field(AgentClient({ name })),
+  [fallback]: (tool: string) =>
+    callable(
+      async ([args]) => {
+        countCall(`agent call ${name}.${tool}`);
+        if (tool === "create_issue") {
+          throw new AgentToolError(`${name}.${tool}: owner is required`, {
+            code: "failed",
+            server: name,
+            tool,
+          });
+        }
+        return { tool, args: args ?? null };
+      },
+      {
+        raw: async () => {
+          countCall(`agent raw ${name}.${tool}`);
+          return { content: [{ type: "text", text: tool }] };
+        },
+        all: async () => {
+          countCall(`agent all ${name}.${tool}`);
+          return { items: [1, 2, 3, 4, 5, 6] };
+        },
+        pages: iterable<{ page: number }, { page: number; items: number[] }>({
+          start: () => ({ page: 0 }),
+          next: async ({ page }) => {
+            if (page >= 3) return { done: true };
+            countCall(`agent page ${name}.${tool} ${page}`);
+            return {
+              value: { page, items: [page * 2 + 1, page * 2 + 2] },
+              state: { page: page + 1 },
+            };
+          },
+          close: async ({ page }) => {
+            countCall(`agent close ${name}.${tool} ${page}`);
+          },
+        }),
+      },
+    ),
+}));
+const agentTools = agentToolsModule.module({ github: AgentServer({ name: "github" }) });
+const AGENT_BACKEND = "agent";
+
+function agentBackend(env: Env) {
+  return new CodemodeBackend({
+    id: AGENT_BACKEND,
+    loader: env.LOADER,
+    scheme: "agent",
+    maxStdioBytes: 4096,
+    onWait: (call) => void waits.push(call),
+    modules: {
+      agent: agentRoot,
+      "agent:tools": agentTools,
+      "agent:host": {
+        async approve(args, ctx) {
+          const action = String(args[0]);
+          countCall(`agent ask:${action}`);
+          const answer = await ctx.interrupt({ kind: "approval", action });
+          countCall(`agent answered:${action}`);
+          return answer;
+        },
+      },
+    },
+  });
+}
+
 // The Worker Loader resolves imports differently under the legacy and
 // the new module registry, so the same backend runs on both.
 const NEW_REGISTRY_BACKEND = "codemode-new-registry";
@@ -313,6 +663,30 @@ const NETWORK_BACKEND = "codemode-network";
 const REPLAY_BACKEND = "codemode-replay";
 // A backend whose runs may stream only 8 KiB.
 const SMALL_STREAMS_BACKEND = "codemode-small-streams";
+// A backend whose calls into its Dynamic Workers are noted in `evaluations`.
+const WATCHED_BACKEND = "codemode-watched";
+
+// Set while a test needs a run's isolate not to start: the Worker Loader
+// refuses it ("load"), or its entrypoint fails before the runner gets to
+// run anything ("evaluate").
+let refuseLoads: "load" | "evaluate" | undefined;
+
+function refusableLoader(
+  loader: CodemodeBackendOptions["loader"],
+): CodemodeBackendOptions["loader"] {
+  return {
+    load(code) {
+      if (refuseLoads === "load") throw new Error("The loader refused the run.");
+      if (refuseLoads === "evaluate") {
+        const refused = {
+          evaluate: () => Promise.reject(new Error("The isolate refused the run.")),
+        };
+        return { getEntrypoint: () => refused } as unknown as ReturnType<typeof loader.load>;
+      }
+      return loader.load(code);
+    },
+  };
+}
 
 function codemodeBackend(
   env: Env,
@@ -330,11 +704,25 @@ function codemodeBackend(
   > = {},
 ) {
   return new CodemodeBackend({
-    loader: env.LOADER,
     ...overrides,
+    loader: refusableLoader(overrides.loader ?? env.LOADER),
     maxStdioBytes: overrides.maxStdioBytes ?? 64,
     maxCapabilityBytes: 1024,
     onWait: (call) => void waits.push(call),
+    onPaused: (exec) =>
+      void pauses.push({
+        exec,
+        events: sessionEvents.filter((item) => item.id === exec.id).map((item) => item.event),
+        calls: Object.fromEntries(durableCalls),
+        evaluations: evaluations
+          .filter((evaluation) => evaluation.run === exec.id)
+          .map((evaluation) => evaluation.ended),
+      }),
+    onResumed: (exec) =>
+      void resumes.push({
+        exec,
+        events: sessionEvents.filter((item) => item.id === exec.id).map((item) => item.event),
+      }),
     onDetachedExit: (exec) => {
       if (refuseExit.delete(exec.id)) throw new Error("the app is away");
       exits.push(exec);
@@ -351,6 +739,10 @@ function codemodeBackend(
       "codemode:browser": testBrowser,
       "codemode:test-jobs": testJobs,
       "codemode:test-streams": testStreams,
+      "codemode:test-objects": testObjects,
+      "codemode:test-agent": testAgent,
+      codemode: testRoot,
+      "codemode:test-tools": testTools,
       "codemode:test-host": {
         async echo(args) {
           return { args: [...args] };
@@ -400,6 +792,12 @@ function codemodeBackend(
         async invalidResult() {
           // SAFETY: The test hands the bridge a non-JSON value on purpose to check that it rejects it.
           return new Date() as never;
+        },
+        async failTool() {
+          throw new TestToolError("from a host module", { code: "host" });
+        },
+        async failNamed() {
+          throw Object.assign(new Error("named"), { name: "ToolError", code: "failed" });
         },
         async largeError() {
           throw new Error("x".repeat(5000));
@@ -479,6 +877,12 @@ export class HostDO extends DurableObject<Env> {
           maxStdioBytes: 4096,
         }),
         codemodeBackend(env, { id: SMALL_STREAMS_BACKEND, maxStreamBytes: 8192 }),
+        codemodeBackend(env, {
+          id: WATCHED_BACKEND,
+          loader: watchedLoader(env.LOADER),
+          onInterrupt: "replay",
+        }),
+        agentBackend(env),
         fakeContainerBackend(),
       ],
     });
@@ -536,10 +940,10 @@ export class HostDO extends DurableObject<Env> {
     return handle.id;
   }
 
-  async getRuntime(id: string, resume?: "tail", network?: boolean) {
+  async getRuntime(id: string, resume?: "tail", network?: boolean, backend?: string) {
     try {
       const handle = await this.#workspace.runtime.getExec(id, {
-        backend: network === true ? NETWORK_BACKEND : "codemode",
+        backend: backend ?? (network === true ? NETWORK_BACKEND : "codemode"),
         encoding: "utf8",
         resume,
       });
@@ -586,11 +990,14 @@ export class HostDO extends DurableObject<Env> {
     onInterrupt?: "fail" | "restart" | "replay";
     timeoutMs?: number;
     metadata?: Record<string, string>;
+    backend?: string;
+    env?: Record<string, string>;
   }) {
     durableCalls.clear();
     waits.length = 0;
     const handle = await this.#workspace.runtime.exec(input.source, {
-      backend: "codemode",
+      backend: input.backend ?? "codemode",
+      env: input.env,
       id: input.id,
       onInterrupt: input.onInterrupt ?? "replay",
       timeoutMs: input.timeoutMs,
@@ -608,6 +1015,18 @@ export class HostDO extends DurableObject<Env> {
     return waits;
   }
 
+  pauses(id: string) {
+    return pauses.filter((pause) => pause.exec.id === id);
+  }
+
+  resumes(id: string) {
+    return resumes.filter((resume) => resume.exec.id === id);
+  }
+
+  evaluations(run: string) {
+    return evaluations.filter((evaluation) => evaluation.run === run);
+  }
+
   // Runs source through the exec tool with `detach`, as an agent would,
   // and returns the tool's last reply.
   async execDetached(source: string, metadata: Record<string, string>) {
@@ -616,6 +1035,41 @@ export class HostDO extends DurableObject<Env> {
       backends: { [REPLAY_BACKEND]: {} },
       metadata,
       detach: true,
+    });
+    let reply: ExecToolOutput | undefined;
+    for await (const snapshot of exec.execute({ command: source })) reply = snapshot;
+    return reply;
+  }
+
+  // Runs source through the exec tool with `detach`, as run `id`, and
+  // reads that run again when it's already there, as a host does that
+  // calls the tool again for a run it left waiting. `sameCall` detaches
+  // as a host that makes the same call again does.
+  async execReattaching(source: string, id: string, sameCall = false) {
+    const runtime = this.#workspace.runtime;
+    const exec = defineExec({
+      workspace: {
+        runtime: {
+          exec: async (command, options) => {
+            try {
+              return await runtime.getExec(id, {
+                backend: REPLAY_BACKEND,
+                encoding: "utf8",
+                output: options.output,
+              });
+            } catch (error) {
+              if ((error as { code?: string }).code !== "ENOENT") throw error;
+              return runtime.exec(command, { ...options, backend: REPLAY_BACKEND, id });
+            }
+          },
+          pending: () => runtime.pending(),
+          detachExec: (execId, options) => runtime.detachExec(execId, options),
+          attachExec: (execId, options) => runtime.attachExec(execId, options),
+          backends: () => runtime.backends(),
+        },
+      },
+      backends: { [REPLAY_BACKEND]: {} },
+      detach: sameCall ? { reattach: "same-call" } : true,
     });
     let reply: ExecToolOutput | undefined;
     for await (const snapshot of exec.execute({ command: source })) reply = snapshot;
@@ -634,13 +1088,15 @@ export class HostDO extends DurableObject<Env> {
     return this.#workspace.runtime.detachExec(id, { backend });
   }
 
-  async respond(id: string, callId: string, value: WorkspaceRuntimeValue) {
+  async respond(id: string, callId: string, value: WorkspaceRuntimeValue, backend?: string) {
     try {
       // Answer on the backend the call waits on, which pending() names.
-      const backend = (await this.#workspace.runtime.pending()).find(
-        (call) => call.id === id && call.callId === callId,
-      )?.backend;
-      await this.#workspace.runtime.respond(id, callId, value, { backend });
+      const target =
+        backend ??
+        (await this.#workspace.runtime.pending()).find(
+          (call) => call.id === id && call.callId === callId,
+        )?.backend;
+      await this.#workspace.runtime.respond(id, callId, value, { backend: target });
       return { ok: true as const };
     } catch (error) {
       return { ok: false as const, code: (error as { code?: string }).code };
@@ -648,6 +1104,10 @@ export class HostDO extends DurableObject<Env> {
   }
 
   // Restart the object, as a deploy or crash would.
+  refuseLoads(refuse: "load" | "evaluate" | undefined) {
+    refuseLoads = refuse;
+  }
+
   restart(open?: string) {
     gateOpen = true;
     if (open !== undefined) opened.add(open);
@@ -676,8 +1136,8 @@ export class HostDO extends DurableObject<Env> {
     return release !== undefined;
   }
 
-  killRuntime(id: string) {
-    return this.#workspace.runtime.killExec(id, { backend: "codemode" });
+  killRuntime(id: string, backend?: string) {
+    return this.#workspace.runtime.killExec(id, { backend: backend ?? "codemode" });
   }
 
   disposeRuntime(id: string) {
@@ -911,6 +1371,7 @@ export default class extends WorkerEntrypoint<Env> {
           url.searchParams.get("id") ?? "missing",
           url.searchParams.get("resume") === "tail" ? "tail" : undefined,
           url.searchParams.has("network"),
+          url.searchParams.get("backend") ?? undefined,
         );
         return response.ok
           ? Response.json(response.result)
@@ -932,6 +1393,12 @@ export default class extends WorkerEntrypoint<Env> {
         });
       }
 
+      if (url.pathname === "/refuse-loads") {
+        const refuse = url.searchParams.get("refuse");
+        await stub.refuseLoads(refuse === "load" || refuse === "evaluate" ? refuse : undefined);
+        return new Response(null, { status: 204 });
+      }
+
       if (url.pathname === "/durable-restart") {
         await stub.restart(url.searchParams.get("open") ?? undefined).catch(() => undefined);
         return new Response(null, { status: 204 });
@@ -951,9 +1418,23 @@ export default class extends WorkerEntrypoint<Env> {
               onInterrupt?: "fail" | "restart" | "replay";
               timeoutMs?: number;
               metadata?: Record<string, string>;
+              backend?: string;
+              env?: Record<string, string>;
             },
           ),
         });
+      }
+
+      if (url.pathname === "/interrupt-pauses") {
+        return Response.json(await stub.pauses(url.searchParams.get("id") ?? ""));
+      }
+
+      if (url.pathname === "/interrupt-resumes") {
+        return Response.json(await stub.resumes(url.searchParams.get("id") ?? ""));
+      }
+
+      if (url.pathname === "/evaluations") {
+        return Response.json(await stub.evaluations(url.searchParams.get("run") ?? ""));
       }
 
       if (url.pathname === "/interrupt-waits") {
@@ -966,6 +1447,13 @@ export default class extends WorkerEntrypoint<Env> {
           metadata: Record<string, string>;
         };
         return Response.json(await stub.execDetached(body.source, body.metadata));
+      }
+
+      if (url.pathname === "/exec-reattaching") {
+        const body = (await request.json()) as { source: string; id: string; sameCall?: boolean };
+        return Response.json(
+          await stub.execReattaching(body.source, body.id, body.sameCall === true),
+        );
       }
 
       if (url.pathname === "/exits") {
@@ -996,8 +1484,9 @@ export default class extends WorkerEntrypoint<Env> {
           id: string;
           callId: string;
           value: WorkspaceRuntimeValue;
+          backend?: string;
         };
-        return Response.json(await stub.respond(body.id, body.callId, body.value));
+        return Response.json(await stub.respond(body.id, body.callId, body.value, body.backend));
       }
 
       if (url.pathname === "/session-release") {
@@ -1017,7 +1506,10 @@ export default class extends WorkerEntrypoint<Env> {
       }
 
       if (url.pathname === "/runtime-kill") {
-        await stub.killRuntime(url.searchParams.get("id") ?? "missing");
+        await stub.killRuntime(
+          url.searchParams.get("id") ?? "missing",
+          url.searchParams.get("backend") ?? undefined,
+        );
         return new Response(null, { status: 204 });
       }
 

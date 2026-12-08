@@ -173,7 +173,7 @@ export class RunSpec extends $.Struct {
   static readonly _capnp = {
     displayName: "RunSpec",
     id: "f1e42d5ef49dc613",
-    size: new $.ObjectSize(0, 4),
+    size: new $.ObjectSize(8, 4),
   };
   static _Env: $.ListCtor<RunSpec_EnvVar>;
   _adoptArgv(value: $.Orphan<$.List<string>>): void {
@@ -224,6 +224,8 @@ export class RunSpec extends $.Struct {
   }
   /**
    * "uid:gid" or ""
+   * With a keeper only (Begin.retentionMs > 0), whose command otherwise gets /dev/null as stdin
+   * and its own stderr:
    *
    */
   get user(): string {
@@ -231,6 +233,44 @@ export class RunSpec extends $.Struct {
   }
   set user(value: string) {
     $.utils.setText(3, value, this);
+  }
+  /**
+   * run's stdin carries the command's, framed: chunks of a u32
+   * little-endian length and that many bytes, then a 0 length for the
+   * end. EOF without it is a disconnect, which leaves stdin open.
+   *
+   */
+  get stdin(): boolean {
+    return $.utils.getBit(0, this);
+  }
+  set stdin(value: boolean) {
+    $.utils.setBit(0, value, this);
+  }
+  /**
+   * stderr goes to stdout's pipe, so one spool keeps them interleaved
+   *
+   */
+  get mergeStderr(): boolean {
+    return $.utils.getBit(1, this);
+  }
+  set mergeStderr(value: boolean) {
+    $.utils.setBit(1, value, this);
+  }
+  /**
+   * the stream goes to /dev/null, not to a spool nobody reads
+   *
+   */
+  get ignoreStdout(): boolean {
+    return $.utils.getBit(2, this);
+  }
+  set ignoreStdout(value: boolean) {
+    $.utils.setBit(2, value, this);
+  }
+  get ignoreStderr(): boolean {
+    return $.utils.getBit(3, this);
+  }
+  set ignoreStderr(value: boolean) {
+    $.utils.setBit(3, value, this);
   }
   toString(): string {
     return "RunSpec_" + super.toString();
@@ -413,7 +453,7 @@ export class Request_Begin extends $.Struct {
   static readonly _capnp = {
     displayName: "Begin",
     id: "a9b131d351e74811",
-    size: new $.ObjectSize(8, 2),
+    size: new $.ObjectSize(16, 2),
   };
   get id(): string {
     return $.utils.getText(0, this);
@@ -445,8 +485,52 @@ export class Request_Begin extends $.Struct {
   set protocol(value: number) {
     $.utils.setUint16(2, value, this);
   }
+  /**
+   * 0: the command dies with the call (protocol 1). Otherwise a keeper
+   * owns it, spools its output, and keeps it this long for a reattach
+   * after the host goes.
+   *
+   */
+  get retentionMs(): number {
+    return $.utils.getUint32(8, this);
+  }
+  set retentionMs(value: number) {
+    $.utils.setUint32(8, value, this);
+  }
   toString(): string {
     return "Request_Begin_" + super.toString();
+  }
+}
+export class Request_Reattach extends $.Struct {
+  static readonly _capnp = {
+    displayName: "Reattach",
+    id: "c4b6b407d7f09fd6",
+    size: new $.ObjectSize(24, 0),
+  };
+  get protocol(): number {
+    return $.utils.getUint16(0, this);
+  }
+  set protocol(value: number) {
+    $.utils.setUint16(0, value, this);
+  }
+  /**
+   * bytes of stdout the host already has; the spool resumes there
+   *
+   */
+  get stdoutFrom(): bigint {
+    return $.utils.getUint64(8, this);
+  }
+  set stdoutFrom(value: bigint) {
+    $.utils.setUint64(8, value, this);
+  }
+  get stderrFrom(): bigint {
+    return $.utils.getUint64(16, this);
+  }
+  set stderrFrom(value: bigint) {
+    $.utils.setUint64(16, value, this);
+  }
+  toString(): string {
+    return "Request_Reattach_" + super.toString();
   }
 }
 export class Request_Push extends $.Struct {
@@ -589,6 +673,11 @@ export const Request_Which = {
   SIGNAL: 6,
   PULL: 7,
   CLOSE: 8,
+  /**
+   * first request on `session --attach`, instead of Begin
+   *
+   */
+  REATTACH: 9,
 } as const;
 export type Request_Which = (typeof Request_Which)[keyof typeof Request_Which];
 export class Request extends $.Struct {
@@ -601,7 +690,9 @@ export class Request extends $.Struct {
   static readonly SIGNAL = Request_Which.SIGNAL;
   static readonly PULL = Request_Which.PULL;
   static readonly CLOSE = Request_Which.CLOSE;
+  static readonly REATTACH = Request_Which.REATTACH;
   static readonly Begin = Request_Begin;
+  static readonly Reattach = Request_Reattach;
   static readonly Push = Request_Push;
   static readonly Prepare = Request_Prepare;
   static readonly _capnp = {
@@ -744,11 +835,129 @@ export class Request extends $.Struct {
   set close(_: true) {
     $.utils.setUint16(0, 8, this);
   }
+  _adoptReattach(value: $.Orphan<Request_Reattach>): void {
+    $.utils.setUint16(0, 9, this);
+    $.utils.adopt(value, $.utils.getPointer(0, this));
+  }
+  _disownReattach(): $.Orphan<Request_Reattach> {
+    return $.utils.disown(this.reattach);
+  }
+  /**
+   * first request on `session --attach`, instead of Begin
+   *
+   */
+  get reattach(): Request_Reattach {
+    $.utils.testWhich("reattach", $.utils.getUint16(0, this), 9, this);
+    return $.utils.getStruct(0, Request_Reattach, this);
+  }
+  _hasReattach(): boolean {
+    return !$.utils.isNull($.utils.getPointer(0, this));
+  }
+  _initReattach(): Request_Reattach {
+    $.utils.setUint16(0, 9, this);
+    return $.utils.initStructAt(0, Request_Reattach, this);
+  }
+  get _isReattach(): boolean {
+    return $.utils.getUint16(0, this) === 9;
+  }
+  set reattach(value: Request_Reattach) {
+    $.utils.setUint16(0, 9, this);
+    $.utils.copyFrom(value, $.utils.getPointer(0, this));
+  }
   toString(): string {
     return "Request_" + super.toString();
   }
   which(): Request_Which {
     return $.utils.getUint16(0, this) as Request_Which;
+  }
+}
+export class Response_Reattached extends $.Struct {
+  static readonly _capnp = {
+    displayName: "Reattached",
+    id: "fd8173ccc6b10760",
+    size: new $.ObjectSize(32, 2),
+  };
+  get protocol(): number {
+    return $.utils.getUint16(0, this);
+  }
+  set protocol(value: number) {
+    $.utils.setUint16(0, value, this);
+  }
+  get version(): string {
+    return $.utils.getText(0, this);
+  }
+  set version(value: string) {
+    $.utils.setText(0, value, this);
+  }
+  _adoptToken(value: $.Orphan<$.Data>): void {
+    $.utils.adopt(value, $.utils.getPointer(1, this));
+  }
+  _disownToken(): $.Orphan<$.Data> {
+    return $.utils.disown(this.token);
+  }
+  /**
+   * 16 bytes, for `remote-exec run`, then awaitStart, as after prepared
+   *
+   */
+  get token(): $.Data {
+    return $.utils.getData(1, this);
+  }
+  _hasToken(): boolean {
+    return !$.utils.isNull($.utils.getPointer(1, this));
+  }
+  _initToken(length: number): $.Data {
+    return $.utils.initData(1, length, this);
+  }
+  set token(value: $.Data) {
+    $.utils.copyFrom(value, $.utils.getPointer(1, this));
+  }
+  get pid(): number {
+    return $.utils.getUint32(4, this);
+  }
+  set pid(value: number) {
+    $.utils.setUint32(4, value, this);
+  }
+  get exited(): boolean {
+    return $.utils.getBit(16, this);
+  }
+  set exited(value: boolean) {
+    $.utils.setBit(16, value, this);
+  }
+  get exitCode(): number {
+    return $.utils.getInt32(8, this);
+  }
+  set exitCode(value: number) {
+    $.utils.setInt32(8, value, this);
+  }
+  /**
+   * spooled so far
+   *
+   */
+  get stdoutLength(): bigint {
+    return $.utils.getUint64(16, this);
+  }
+  set stdoutLength(value: bigint) {
+    $.utils.setUint64(16, value, this);
+  }
+  get stderrLength(): bigint {
+    return $.utils.getUint64(24, this);
+  }
+  set stderrLength(value: bigint) {
+    $.utils.setUint64(24, value, this);
+  }
+  /**
+   * the command's framed stdin hasn't ended: what was in flight when
+   * the host went is lost, so it can't be carried on exactly
+   *
+   */
+  get stdinOpen(): boolean {
+    return $.utils.getBit(17, this);
+  }
+  set stdinOpen(value: boolean) {
+    $.utils.setBit(17, value, this);
+  }
+  toString(): string {
+    return "Response_Reattached_" + super.toString();
   }
 }
 export class Response_Begun extends $.Struct {
@@ -792,7 +1001,7 @@ export class Response_Error extends $.Struct {
     size: new $.ObjectSize(8, 2),
   };
   /**
-   * protocol, busy, attach-timeout, spawn, io, limit
+   * protocol, busy, attach-timeout, spawn, io, limit, gone, exists, unstarted, lost
    *
    */
   get code(): string {
@@ -837,6 +1046,7 @@ export const Response_Which = {
   PULL_END: 8,
   ERROR: 9,
   CLOSED: 10,
+  REATTACHED: 11,
 } as const;
 export type Response_Which = (typeof Response_Which)[keyof typeof Response_Which];
 export class Response extends $.Struct {
@@ -851,6 +1061,8 @@ export class Response extends $.Struct {
   static readonly PULL_END = Response_Which.PULL_END;
   static readonly ERROR = Response_Which.ERROR;
   static readonly CLOSED = Response_Which.CLOSED;
+  static readonly REATTACHED = Response_Which.REATTACHED;
+  static readonly Reattached = Response_Reattached;
   static readonly Begun = Response_Begun;
   static readonly Error = Response_Error;
   static readonly _capnp = {
@@ -1088,6 +1300,31 @@ export class Response extends $.Struct {
   }
   set closed(_: true) {
     $.utils.setUint16(0, 10, this);
+  }
+  _adoptReattached(value: $.Orphan<Response_Reattached>): void {
+    $.utils.setUint16(0, 11, this);
+    $.utils.adopt(value, $.utils.getPointer(0, this));
+  }
+  _disownReattached(): $.Orphan<Response_Reattached> {
+    return $.utils.disown(this.reattached);
+  }
+  get reattached(): Response_Reattached {
+    $.utils.testWhich("reattached", $.utils.getUint16(0, this), 11, this);
+    return $.utils.getStruct(0, Response_Reattached, this);
+  }
+  _hasReattached(): boolean {
+    return !$.utils.isNull($.utils.getPointer(0, this));
+  }
+  _initReattached(): Response_Reattached {
+    $.utils.setUint16(0, 11, this);
+    return $.utils.initStructAt(0, Response_Reattached, this);
+  }
+  get _isReattached(): boolean {
+    return $.utils.getUint16(0, this) === 11;
+  }
+  set reattached(value: Response_Reattached) {
+    $.utils.setUint16(0, 11, this);
+    $.utils.copyFrom(value, $.utils.getPointer(0, this));
   }
   toString(): string {
     return "Response_" + super.toString();

@@ -136,16 +136,33 @@ export interface WorkspaceModuleFactory {
  * - `createCodemodeModule()` makes a host module that can return objects
  *   with methods, and give its functions shared context, including state
  *   for one scope of a run, such as a session the run opens and must close.
+ *   It can also export objects, and error classes made by `codemodeError()`.
+ * - `{ source, description }` is source too, described for a model by
+ *   its `description`.
  *
  * Host modules must use a `codemode:*` specifier, or one under the scheme
- * the backend's `scheme` names instead. Source may use a simple one
- * too, for a library the host provides.
+ * the backend's `scheme` names instead. One host module may be named the
+ * scheme itself, such as `codemode`, for the root module code imports as
+ * `import { help } from "codemode"`. Source may use a simple specifier
+ * under the scheme too, for a library the host provides.
  */
 export type WorkspaceModule =
   | string
+  | WorkspaceSourceModule
   | WorkspaceModuleFunctions
   | WorkspaceModuleFactory
   | CodemodeModule;
+
+/** JavaScript source bundled into the isolate, with what it offers. */
+export interface WorkspaceSourceModule {
+  readonly source: string;
+  /**
+   * What the module does and how to call it, for a model. Without it,
+   * the backend calls it a bundled library, or a library the host
+   * provides.
+   */
+  readonly description?: string;
+}
 
 export type WorkspaceRuntimeValue =
   | null
@@ -371,6 +388,63 @@ export interface WorkspaceRuntimePendingCall {
   readonly since: number;
   /** The `metadata` the run was started with, or an empty object. */
   readonly metadata: WorkspaceExecutionMetadata;
+  /**
+   * Whether the run has paused to wait: its other calls have finished, its
+   * isolate has stopped, the call into its Dynamic Worker has returned,
+   * and its scope has closed, so nothing of the run
+   * is left running. The backend waits for that cleanup up to its host
+   * call limit, and cleanup that runs longer is left to finish while the
+   * run counts as paused. False while it's still pausing. A run
+   * waiting across a restart is paused.
+   */
+  readonly paused: boolean;
+}
+
+/**
+ * A run that has paused to wait in `ctx.interrupt()`, as a backend's
+ * `onPaused` hears it. Experimental: it may change in any release.
+ */
+export interface WorkspaceRuntimePausedExec {
+  /** The exec that paused. */
+  readonly id: string;
+  readonly backend: string;
+  /** The `metadata` the run was started with, or an empty object. */
+  readonly metadata: WorkspaceExecutionMetadata;
+  /** The run's calls waiting for an answer, as `pending()` lists them. */
+  readonly waiting: readonly WorkspaceRuntimePendingCall[];
+}
+
+/**
+ * Options for `runtime.detachExec()`. Experimental: they may change in
+ * any release.
+ */
+export interface WorkspaceRuntimeDetachOptions {
+  /** The backend the exec runs on. Defaults to the default backend. */
+  readonly backend?: string;
+  /**
+   * Keep the exec, with all its output and its result, after it exits,
+   * until `attachExec()` takes it back, so whoever comes back to it reads
+   * its result as if it had read it live. Its exit still goes to
+   * `onDetachedExit`, which tells the caller to come back. A kept exec
+   * doesn't count against the backend's retention. It's dropped once
+   * it has been taken back and retention drops it, once `killExec()` or
+   * `disposeExec()` is called on it, or once more kept execs than the
+   * backend retains have exited after it.
+   */
+  readonly keepUntilAttached?: boolean;
+}
+
+/**
+ * A run that starts again once its calls waiting in `ctx.interrupt()`
+ * are answered, as a backend's `onResumed` hears it. Experimental: it
+ * may change in any release.
+ */
+export interface WorkspaceRuntimeResumedExec {
+  /** The exec that resumed. */
+  readonly id: string;
+  readonly backend: string;
+  /** The `metadata` the run was started with, or an empty object. */
+  readonly metadata: WorkspaceExecutionMetadata;
 }
 
 /**
@@ -428,7 +502,11 @@ export interface WorkspaceModuleBackendHandle {
   recover?(): Promise<void>;
   // Note that nothing waits on the exec any more, so its exit goes to
   // the backend's `onDetachedExit`. False if it has already exited.
-  detachExec?(input: { id: string }): Promise<boolean>;
+  // `keepUntilAttached` keeps it once it exits, until it's taken back.
+  detachExec?(input: { id: string; keepUntilAttached?: boolean }): Promise<boolean>;
+  // Take a detached exec back, so its exit goes to whoever reads it. False
+  // if it exited detached, so its exit goes to `onDetachedExit`.
+  attachExec?(input: { id: string }): Promise<boolean>;
   // Calls waiting for an answer, and answering one.
   pending?(): Promise<Omit<WorkspaceRuntimePendingCall, "backend">[]>;
   respond?(input: { id: string; callId: string; answer: WorkspaceRuntimeValue }): Promise<void>;

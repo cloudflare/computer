@@ -194,6 +194,22 @@ if (!(await workspace.runtime.detachExec(exec.id))) {
 
 `detachExec()` returns `false`, and changes nothing, if the exec has already exited. It checks and marks the exec in one step, so every exec ends up either attached, with its result going to whoever reads it, or detached, with its exit going to `onDetachedExit`, never both and never neither. The [`exec` tool](./09_tool_interface.md#detaching) detaches this way when it's built with `detach`. `detachExec()` throws for an exec on a backend that can't detach, and `runtime.backends()` lists which backends can, as `detachable`.
 
+Pass `keepUntilAttached: true` when you will come back for the run's result, such as a host that repeats the same tool call. The backend keeps the exec and all its output after it exits until `attachExec()` takes it back. Reading it then gives the same result as reading it live. Retention leaves a kept exec alone up to `maxRetainedExecutions` kept execs. Past that limit, the backend drops the oldest one. `killExec()` and `disposeExec()` drop it too. `onDetachedExit` still receives the exit so you know to come back.
+
+`attachExec()` undoes a `detachExec()` call when you return to read a detached run, for example when retrying a tool call after an approval arrives. Like `detachExec()`, it checks and clears the detached mark in one atomic step. Call it before `getExec()`:
+
+- Returns `true` if the run is still active or was never detached. Its exit now goes to your reader instead of `onDetachedExit`.
+- Returns `true` if the run already exited and was detached with `keepUntilAttached`. You can read its result, and the backend does not call `onDetachedExit` if it has not called it yet. Retention starts counting from that point.
+- Returns `false` without changing anything if the run already exited while detached and was not kept. Its exit goes to `onDetachedExit`, so do not handle its result twice.
+
+```ts
+if (await workspace.runtime.attachExec(id)) {
+  const result = await (await workspace.runtime.getExec(id)).result();
+} else {
+  // It ended while detached: onDetachedExit has it.
+}
+```
+
 `status` is `"completed"`, `"failed"` or `"cancelled"`, and `stdout` and `stderr` hold the last 16 KiB of each. The backend saves this in the same transaction that ends the exec, and deletes it once `onDetachedExit` returns. If `onDetachedExit` throws, or the object restarts before it returns, it's called again the next time the backend connects or `runtime.recover()` runs. So `onDetachedExit` may hear about an exec more than once, and should treat its `id` as the key. A quick `onDetachedExit` that saves the exit to the app's own storage, and acts on it from there, keeps the window for a repeat small. Until `onDetachedExit` takes an exit, its exec's id stays taken, even once the exec is disposed or pruned, so a new exec can't reuse it and replace the exit. Execs that were never detached save nothing.
 
 Nothing wakes a Durable Object after a deploy, so an app with detached execs should call `recover()` from an alarm while it has some it hasn't heard back from.

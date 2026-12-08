@@ -180,6 +180,8 @@ A replayable run also gets versions of a few APIs that would otherwise differ be
 
 A replay has to take the same path as the first attempt: the same calls, with the same arguments, printing the same output. If it doesn't, the run fails with a message saying where it went differently. Everything saved for a run is deleted when it settles.
 
+A run that resumes on an older version of this package, after a rollback, is answered from its journal as on any version, up to its first live call. A live call that uses something the older version doesn't have isn't a divergence there: a call to an exported codemode object fails with `Unknown codemode object`, and one to a fallback, a callable member or an iterator fails with `Unknown Workspace host module call`, as a call to a function that doesn't exist does. Code that catches the error carries on.
+
 ### Calls that mustn't run twice
 
 A call still running when the object restarted never returned, so the replay runs it again. Each host module call gets a `context.callId` that stays the same when that happens, so a function can pass it on as an idempotency key. A function that can't, such as one that charges a card, can be wrapped in `unsafeToRepeat()`, and an interruption during it fails the run instead:
@@ -193,6 +195,14 @@ modules: {
     refund: async ([order], { callId }) => billing.refund(order, { idempotencyKey: callId }),
   },
 }
+```
+
+A second argument narrows the mark to some calls: given the call's arguments, it says whether this
+one is unsafe, and throwing counts as yes. `codemode:exec`'s `exec` uses it, since only commands that
+can't [reattach](./20_remote_exec.md#surviving-restarts) are unsafe to start twice:
+
+```ts
+send: unsafeToRepeat(sendMessage, ([message]) => message.idempotencyKey === undefined),
 ```
 
 ### Waiting for an answer
@@ -221,13 +231,18 @@ for (const call of await workspace.runtime.pending()) {
 
 To hear about a wait when it starts, for example to message whoever answers, give the backend an `onWait` function. It gets the same fields, at most once per wait, so `pending()` stays the source of truth. A Worker that calls the object can reach `pending()` and `respond()` through `workspace.stub().runtime`.
 
+Each entry from `pending()` includes a `paused` boolean. It is `false` while the run finishes other in-flight calls and stops its isolate, and `true` once nothing is left running. The backend waits up to `maxHostCallMs` for the call into the run's Dynamic Worker to return, the run's streams to cancel, the objects it disposed early to finish disposing, and its scope to close. If any of those take longer, the backend logs an error with `console.error`, leaves it to finish, and marks the run as paused anyway. Slow cleanup can still run after `paused` is `true`. Pass an `onPaused` callback to the backend to hear when a run finishes pausing, for example to release resources serving its host calls. It receives `{ id, backend, metadata, waiting }` at most once per pause. If all answers arrive before the run finishes pausing, the run continues without calling `onPaused`.
+
 Once none of its calls are waiting, the run replays to the call and the function runs again with the same `callId`. This time `interrupt()` returns the answer straight away, and the function carries on. Anything it does before `interrupt()` runs twice, so keep that part safe to repeat. A waiting run survives a deploy like any interrupted run, and `killExec()` ends one.
+
+Pass an `onResumed` callback to the backend to hear when a waiting run starts again, for example to reconnect resources serving its host calls. It receives `{ id, backend, metadata }` after the last waiting call gets an answer, no matter how that answer arrived, and the isolate restarts. It fires before the run makes its next host call. The run does not wait for an async `onResumed` callback to settle, so the next host call can arrive before setup finishes. Handlers serving those calls should await their own setup, for example when initializing a scoped context. The backend calls `onResumed` at least once when a run starts again, and can call it more than once for the same answers. If the Durable Object restarts before the run reaches the answered call, the run restarts and the backend calls `onResumed` again. Treat it as a wake-up, not a count of resumes.
 
 - A call can interrupt once. A second `interrupt()` in the same call throws.
 - Only a run with `onInterrupt: "replay"` can wait. Anywhere else, `interrupt()` throws, so a Workspace with modules that interrupt should make `"replay"` its backend's default.
 - A run is released once each call in flight has finished or is waiting too, and those waits are answered together. A call the run makes after the first interrupt is held until it resumes, so a call that interrupts straight away can leave the next one to wait for a later round.
 - `respond()` throws `ENOTWAITING` for a call that isn't waiting, such as one already answered, so answering twice changes nothing.
 - Every answer replays the run from the top.
+- Once a waiting run releases its isolate, it holds nothing open in the Durable Object. The runtime can evict the Durable Object while the run waits. Pending calls inside the stopped isolate fail with a cancellation error, and the backend never journals that error. When the run resumes, it gets the real answer. If code catches that error and keeps running, for example by awaiting a timer, it keeps the isolate call open and holds the Durable Object in memory until it returns.
 
 ### Detaching a run that waits
 
@@ -279,7 +294,7 @@ Caller source can import four kinds of module, and all of them are fixed when th
 | --- | --- | --- | --- |
 | Built in | Always installed | The isolate, backed by the Workspace | `node:fs`, `node:fs/promises` |
 | Node.js | `nodejs_compat` in `compatibilityFlags`, the default | The isolate, provided by the runtime | `node:path`, `node:crypto` |
-| Source | `modules: { name: "source" }` | The isolate | a bundled library |
+| Source | `modules: { name: "source" }`, or `{ source, description }` | The isolate | a bundled library |
 | Host | `modules: { "codemode:name": { fn } }`, a factory, or `createCodemodeModule()` | The Durable Object | `codemode:git`, `codemode:container`, `codemode:tools`, `codemode:browser`, your own |
 
 ```ts
@@ -328,7 +343,7 @@ Modules code can import:
 - Node.js built-ins: `node:path`, `node:url`, ... Bare names such as `path` work too.
 ```
 
-A factory adds its own text through a `description` property, as the prebuilt modules do. The backend reads it each time it describes itself, not once when it is constructed, so a factory can define `description` as a getter and describe something that exists only later, as `codemode:tools` does with the agent's tools. A codemode module takes `description` as an option. An object of functions, or a codemode module without a description, is listed by its export names; say more about it in the `exec` tool's backend description if the model needs it.
+A factory adds its own text through a `description` property, as the prebuilt modules do. The backend reads it each time it describes itself, not once when it is constructed, so a factory can define `description` as a getter and describe something that exists only later, as `codemode:tools` does with the agent's tools. A codemode module takes `description` as an option. An object of functions, or a codemode module without a description, is listed by its export names, with a codemode module's objects marked `(an object)` and its error classes `(an error class)`; say more about it in the `exec` tool's backend description if the model needs it.
 
 ### Built-in filesystem
 
@@ -344,7 +359,7 @@ await fs.writeFile("/workspace/output.txt", text.toUpperCase());
 
 Supported promise APIs are `readFile`, `writeFile`, `mkdir`, `rm`, `chmod`, `symlink`, `readlink`, `readdir`, `stat`, `lstat`, `access`, and `open`. `readFile` returns bytes when encoding is omitted and supports `"utf8"` / `"utf-8"` for text; other encodings are rejected. `writeFile` supports the default `"w"` flag and exclusive `"wx"`; other Node flags are rejected, and—as in Node—the parent directory must already exist. Relative symlink targets are preserved by `readlink`, while reads and writes through symlinks are rejected by the Workspace confinement boundary. Synchronous and callback-style Node filesystem APIs are intentionally unavailable because every operation crosses the isolate-to-Workspace capability boundary.
 
-Path confinement rejects lexical escapes and every symlink component before an operation. These checks are not an atomic inode-style “resolve beneath root” primitive: do not treat one isolate capability as a security boundary against a separate, more privileged principal concurrently replacing paths in the same mutable Workspace. Deployments requiring that adversarial concurrency need a future transactional DOFS primitive or separate Workspace identities.
+Path confinement rejects lexical escapes and every symlink component before an operation, except a symlink as the last component of `lstat`, `readlink`, and `rm`, which act on the link itself: `rm` deletes a link, dangling or not, and leaves its target. These checks are not an atomic inode-style “resolve beneath root” primitive: do not treat one isolate capability as a security boundary against a separate, more privileged principal concurrently replacing paths in the same mutable Workspace. Deployments requiring that adversarial concurrency need a future transactional DOFS primitive or separate Workspace identities.
 
 #### Large files
 
@@ -385,11 +400,22 @@ modules: {
 }
 ```
 
+Either kind can say what it offers. Give `{ source, description }` instead of the text, and the backend's description shows `description` in place of "a bundled library" or "a library the host provides". It takes no other keys, so an object of functions can't be mistaken for source:
+
+```ts
+modules: {
+  "codemode:weather": {
+    source: WEATHER_FACADE,
+    description: "Weather: `weather.forecast(city)` returns the next three days.",
+  },
+}
+```
+
 Source modules live together in the module directory, not beside the caller's files. A source module may import another source module by its bare name (or its `codemode:*` name) or as `./name`, a configured host module, or a built-in module, but not a Workspace file; an import of one fails before the Worker is created and names the module. A computed dynamic import in a source module resolves by name at run time among the other source modules.
 
 ### Host modules
 
-A host module runs in the Durable Object, and each of its functions becomes a named export in the isolate. Host modules must use a simple `codemode:*` specifier, or one under the backend's [module scheme](#module-scheme). Nothing under `codemode:` is installed unless you configure it.
+A host module runs in the Durable Object, and each of its functions becomes a named export in the isolate. Host modules must use a simple `codemode:*` specifier, or one under the backend's [module scheme](#module-scheme), or be the [root module](#root-module). Nothing under `codemode:` is installed unless you configure it.
 
 Pass an object of functions:
 
@@ -480,6 +506,23 @@ new CodemodeBackend({
 
 The prebuilt modules work under any specifier. `createBrowserModule()` tells the model which specifier to import it from, and not to reach the browser tool through `codemode:tools`, so pass it `specifier` and `toolsSpecifier` when it's served under other names.
 
+##### Root module
+
+One host module can be named the scheme itself: `codemode`, or `agent` with `scheme: "agent"`. Code imports it as `import { help } from "agent"`. It's an ordinary host module in every other way: an object of functions, a factory or a codemode module, listed in the backend's description like any other, and source modules can import it by name. A host that offers one main API beside several `agent:*` modules can put it there:
+
+```ts
+new CodemodeBackend({
+  loader: env.LOADER,
+  scheme: "agent",
+  modules: {
+    agent: core.module({ help, search, ToolError }),
+    "agent:tools": tools.module({ /* ... */ }),
+  },
+});
+```
+
+The root's name is only taken when a module uses it. Source named the scheme itself, such as `agent: "export const help = ..."`, is still a bundled library, as before.
+
 #### Codemode modules
 
 `createCodemodeModule()` builds a host module that can return objects with methods, and give its functions shared context. Define the kinds of object the module returns, add context, then make the module:
@@ -516,7 +559,7 @@ const { status } = await run.wait();
 
 `define(kind, build)` returns a constructor. Calling `Run({ id })` builds the object and remembers its kind and its state. The state can hold anything a replayable run carries, listed below, and must be enough to build the object again: after a pause or a restart, the backend calls the same builder with the saved state. So an object is whatever its state rebuilds. Kind names are strings, stored with the module's specifier, such as `codemode:jobs#Run`, so don't use a class or variable name a minifier could change.
 
-Each method is called as `(args, ctx)`, like an exported function, with its own context: `callId`, `signal`, `deadline`, `access` and `interrupt()`. A method call is a host call like any other, so it counts toward the limits, is journaled, and replays. In program code an object is a proxy whose methods make those calls. Awaiting, logging or serializing it doesn't call the host. Its `Symbol.dispose` and `Symbol.asyncDispose` release it: the host object's own `Symbol.asyncDispose` (or `Symbol.dispose`) runs with reason `"disposed"`, and the proxy refuses calls after that. A ref the run wasn't given is refused.
+Each method is called as `(args, ctx)`, like an exported function, with its own context: `callId`, `signal`, `deadline`, `access` and `interrupt()`. A method call is a host call like any other, so it counts toward the limits, is journaled, and replays. In program code an object is a proxy whose methods make those calls. Awaiting, logging, serializing or inspecting it doesn't call the host. Its fields are its own properties, so `in`, `Object.keys()`, spread and `JSON.stringify()` see them, and nothing else. `String()`, a template literal and `console.log()` show its kind and fields as JSON, such as `Client {"server":"github"}`, and a method or callable as `[Function: Server.list_issues]`; `node:util`'s `inspect()` shows them the same way. Code can't set, define or delete any of their properties: it gets a `TypeError`. Its `Symbol.dispose` and `Symbol.asyncDispose` release it: the host object's own `Symbol.asyncDispose` (or `Symbol.dispose`) runs with reason `"disposed"`, and the proxy refuses calls after that. A ref the run wasn't given is refused.
 
 ##### Fields, promises and streams
 
@@ -534,7 +577,7 @@ const Proc = procs.define("Proc", ({ id, pid }) => ({
 }));
 ```
 
-- **`field(value)`** travels with the object, so reading it makes no host call. Its value must be something a result could hold, and can't be another object.
+- **`field(value)`** travels with the object, so reading it makes no host call. Its value must be something a result could hold. It can hold other objects from the same module, anywhere in it, such as a server's client in `$: field(Client({ name }))`, and code reads each as an object of its own, `server.$.describe()`. They travel with it, each with its own state, so the journal can rebuild every one. An object whose fields lead back to itself is refused.
 - **`promised(settle)`** runs `settle` on the host the first time code reads the property. The backend then waits for it across as many host calls as it takes: a call about to reach its deadline answers "not yet", and the isolate calls again. So a promise that settles after `maxHostCallMs` still arrives, and code just awaits it.
 - **`readable(open)`** opens the host stream on the first read. Its chunks travel as host calls made only as code reads, so backpressure reaches the host stream. A chunk larger than one call can carry arrives in pieces.
 - **`writable(open)`** opens the host stream on the first write. A write is accepted once the host stream has room, and closing or aborting reaches the host stream. A write's failure shows on the next write or the close.
@@ -544,6 +587,112 @@ const Proc = procs.define("Proc", ({ id, pid }) => ({
 In a replayable run, every one of these calls is journaled. A replay answers them again without running `settle` or `open`, so chunks read before a pause or a restart come back exactly as they were. A run that carries on live afterwards rebuilds the object from its state, and its first live member call runs `settle` or `open` again. For a process that died with the scope, that's where the error shows.
 
 Stream calls don't count against `maxCapabilityCalls` or the capability byte budgets, which a command's output would use up on its own. Each call is still bounded by `maxCapabilityBytes` and by the concurrency limit. In a replayable run, the bytes they journal, in and out together, count against `maxStreamBytes` (64 MiB by default). A run that doesn't replay journals nothing, so its streams are bounded only per call.
+
+##### Exported objects
+
+A module can export objects beside its functions, so code imports one rather than calling a function to get it:
+
+```ts
+const tools = createCodemodeModule({ description: "MCP servers: `github`, `linear`." });
+const Server = tools.define("Server", ({ name }) => ({
+  name: field(name),
+  ping: async (_args, ctx) => mcp.ping(name, ctx),
+}));
+modules: {
+  "codemode:tools": tools.module({ github: Server({ name: "github" }), linear: Server({ name: "linear" }) }),
+}
+```
+
+```js
+import { github } from "codemode:tools";
+await github.ping();
+```
+
+An exported object must come from one of the same builder's kinds. `module()` keeps a copy of its state, and the backend builds it again from that state, once, to describe it to code, so importing it makes no host call and works at module scope. Its fields go into the module's source, so they must be JSON. Its ref, `codemode:tools#export-github:0`, never comes from a call, and calls on it are journaled and replayed like calls on any object. An object in its fields is named by where it sits there, such as `codemode:tools#export-github:0/$`, so a deploy that adds or moves another field doesn't change it. A run keeps the kind and state of every exported object from when it started, as it keeps its modules' source, so a run resumed after a deploy that changes them rebuilds the objects its code was given. An exported object lasts as long as the backend: `Symbol.dispose` on it does nothing, and the backend refuses one whose kind, or that of an object in its fields, has a disposer. If a later deploy stops exporting it, a new run that imports it no longer loads, but a resumed run carries on with the object it started with, as long as its module still defines the object's kind. The model's description of a module without its own `description` marks each exported object.
+
+##### Fallback members
+
+An object can answer keys it doesn't know until run time, such as a server's tool names, with a `fallback`. It takes the key and returns the method for it, or a callable (below):
+
+```ts
+import { createCodemodeModule, fallback } from "@cloudflare/computer";
+
+const Server = tools.define("Server", ({ name }) => ({
+  ping: async (_args, ctx) => mcp.ping(name, ctx),
+  [fallback]: (tool) => async (args, ctx) => mcp.call(name, tool, args[0], ctx),
+}));
+```
+
+```js
+await github.list_issues({ owner, repo });
+await github["files.read"]({ path });   // keys needn't be identifiers
+```
+
+Code reaches the fallback for any key that isn't one of the object's fields, members or own methods. The key travels as the call's first argument, `host/<ref>.@any:` with `[key, ...args]`, so a key may hold dots or dashes. The fallback isn't journaled; it's asked again, on the object rebuilt from its state, for each call. It's also asked for one key it may not know when its object is described, to learn what it answers with, so it must answer any key, and fail when the member is called rather than when it's made. Every key must get the same kind of member, and the host refuses a call whose member isn't. `then`, `toJSON`, `constructor`, `toString`, `toLocaleString`, `valueOf` and symbols never reach the fallback, so awaiting, logging, serializing or turning an object into a string still makes no host call; reach a tool with one of those names another way, such as a method that takes the tool's name. Keys can be any string code writes, `__proto__` and `hasOwnProperty` included, so look them up with `Object.hasOwn()` or a `Map`. An object without a fallback works as before: an unknown key is a method by that name, which the host refuses when the object has no such method.
+
+##### Callable members
+
+A member can be a method with methods of its own, made with `callable(call, methods)`. In code it's a function, with its methods as properties, so one tool can return a page by default and every page with `all`:
+
+```ts
+import { callable } from "@cloudflare/computer";
+
+const Resources = tools.define("Resources", () => ({
+  list: callable(listPage, { all: listAll }),
+}));
+const Server = tools.define("Server", ({ name }) => ({
+  [fallback]: (tool) =>
+    callable((args, ctx) => mcp.call(name, tool, args[0], ctx), {
+      raw: (args, ctx) => mcp.raw(name, tool, args[0], ctx),
+      all: (args, ctx) => pages.all(name, tool, args[0], ctx),
+    }),
+}));
+```
+
+```js
+await resources.list();
+await resources.list.all();
+await github.list_issues.all({ owner, repo });
+typeof github.list_issues;       // "function"
+```
+
+Each call is a host call of its own, journaled and replayed like any method: `@call:list` and `@call:list/all` for a named member, `@any:` and `@any:all` with the key first for a fallback's. The function is made once per object and key, its methods' names must be JavaScript identifiers, and it has no `then`, so awaiting it without calling it makes no host call. A fallback that answers with a callable must give every key one with the same methods.
+
+##### Value iterators
+
+`iterable({ start, next, close })` makes a method that returns an async iterator of values in code, such as a listing's pages. Its state is explicit, so a run can pick it up from the journal:
+
+```ts
+import { iterable } from "@cloudflare/computer";
+
+const pages = (name, tool) =>
+  iterable({
+    start: ([args]) => ({ args, cursor: null }),
+    next: async ({ args, cursor }, ctx) => {
+      if (cursor === undefined) return { done: true };
+      const page = await mcp.call(name, tool, { ...args, cursor }, ctx);
+      return { value: page, state: { args, cursor: page.nextCursor } };
+    },
+    close: async (state, ctx) => {},     // optional: when code stops early
+  });
+const Server = tools.define("Server", ({ name }) => ({
+  [fallback]: (tool) => callable(call(name, tool), { pages: pages(name, tool) }),
+}));
+```
+
+```js
+for await (const page of github.list_issues.pages({ owner, repo })) {
+  if (page.issues.some(isTheOne)) break;   // break calls close
+}
+```
+
+An iterator can be an object's member, a callable's (as here), or what a fallback answers with. The first `next()` starts it: `start` gets the method's arguments and returns the first state. Then each `next()` is one host call, `next(state, ctx)` on the host, which returns `{ value, state }` for the next value and the state after it, or `{ done: true }`. `break`, or `return()`, calls `close` with the latest state. So does a `next` that throws, which ends the iterator as a throw ends a generator, and the end of the run, completed, failed or cancelled, for every iterator still open, once a `next` it's running has finished, with the state that `next` gave. A pause doesn't close one, since the run carries on from its state when it resumes. Code's calls on one iterator go one at a time.
+
+The state must be something object state can be, no larger than `maxCapabilityBytes`. The journal keeps it with every answer, and like an object's state it never reaches the isolate, so code can't read it and it doesn't count against the response budget. A replay answers every `next()` from the journal without calling `next`, and a run that carries on live after a pause or a restart calls `next` with the last state it journaled, so it picks up where it was. No value is read twice, except by a step that was running when the run was interrupted, which runs again, as an interrupted call does. Mark `next`, `start` or `close` with `unsafeToRepeat()` for the run to fail there instead, as for a method. The iterator keeps nothing else, so it needn't be rebuilt. Each `next()` counts against `maxCapabilityCalls` and the capability byte budgets like any call, and one that would answer past `maxHostCallMs` says so, and the isolate asks again while `next` carries on. A call answered that way reads nothing, so it doesn't count against `maxCapabilityCalls`, though its bytes do count. A `next` that calls `ctx.interrupt()` then waits in the call asking for its value at that moment, so it gets its answer however many calls it took. On the wire, `@iter:<path>` starts one and answers its id, `<ref>~<call>`; `@next:<path>` and `@return:<path>` take the id. The path is the member's name, `<member>/<iterator>` for a callable's, and `*` or `*/<iterator>` for a fallback's, whose key comes first in `@iter`'s arguments.
+
+To read every page in one call, give the callable a plain method that loops `start` and `next` on the host and returns the merged result, such as `all`. A replay answers that from the journal in one step, without reading any page again.
+
+##### Context and scopes
 
 `context(name, create)` adds `ctx[name]` to every function and method in the module. Without options it's made once, when the backend connects, from the services a factory gets. With `{ scoped: true }` it's made once for each scope of a run, from `({ id, metadata, signal }, host)`, the first time a method reads it, and `ctx[name]` is then a promise of the value:
 
@@ -580,11 +729,49 @@ When a scope ends, every scoped context that started, and every live object with
 
 A run killed while it waits has nothing open, so nothing is disposed. If the Durable Object restarts during a scope, what the scope held goes with it, undisposed. Everything closes at once, with a `signal` and a `deadline`, and the backend waits up to `maxHostCallMs`. A disposer that throws or runs late is reported with `console.error`, and the run goes on.
 
+##### Values a run can pass
+
 In a run that doesn't replay, a codemode module can also take callbacks, and return streams and live RPC stubs, which Workers RPC carries as they are. A callback lasts for the call it was passed to. A replayable run refuses them, since the journal can't keep them, with one exception: a `ReadableStream` passed as an argument, anywhere in plain data. The isolate sends its chunks in journaled calls of their own, each once the host has room, and the function gets an ordinary `ReadableStream`. If the function returns without starting to read it, the stream is cancelled, and the isolate stops sending. Return a stream from a replayable run with `readable()`.
 
 An `AbortSignal` can be passed to a codemode module in any run, anywhere in plain data, although Workers RPC can't carry one. The isolate sends its abort as a call of its own, journaled in a replayable run, and the function gets an ordinary `AbortSignal` that aborts with an `AbortError` carrying the reason's message. A signal that was already aborted arrives aborted.
 
-In a replayable run, arguments, results and object state can be JSON plus `Date`, `bigint`, byte arrays, `ArrayBuffer` and other typed arrays, `Headers`, `NaN` and `Infinity`, and errors. The journal stores them with [Cap'n Web](https://github.com/cloudflare/capnweb)'s encoding, and plain JSON keeps the format older journals use. In results, `undefined` follows JSON's rules in every run: an `undefined` field is left out, and an `undefined` array item or result becomes `null`. `URL`, `Map`, `Set` and `RegExp` can't be used there: Workers RPC can't carry a `URL`, and Cap'n Web can't encode the others yet. A thrown error keeps its standard name, such as `RangeError`, and its own properties, live and on replay. A builder makes one module, unless it has a `name`. Codemode modules are experimental and may change in any release.
+In a replayable run, arguments, results and object state can be JSON plus `Date`, `bigint`, byte arrays, `ArrayBuffer` and other typed arrays, `Headers`, `NaN` and `Infinity`, and errors. The journal stores them with [Cap'n Web](https://github.com/cloudflare/capnweb)'s encoding, and plain JSON keeps the format older journals use. In results, `undefined` follows JSON's rules in every run: an `undefined` field is left out, and an `undefined` array item or result becomes `null`. `URL`, `Map`, `Set` and `RegExp` can't be used there: Workers RPC can't carry a `URL`, and Cap'n Web can't encode the others yet. A thrown error keeps its standard name, such as `RangeError`, and its own properties, live and on replay, and one of a [declared class](#error-classes) arrives as that class. A builder makes one module, unless it has a `name`. Codemode modules are experimental and may change in any release.
+
+##### Error classes
+
+`codemodeError(name, { props })` declares an error class that code can import and test with `instanceof`. Throw it from host code, and export it from any codemode module that should offer it:
+
+```ts
+import { codemodeError, createCodemodeModule } from "@cloudflare/computer";
+
+export const ToolError = codemodeError("ToolError", { props: ["code", "actionId"] });
+
+const tools = createCodemodeModule({ description: "..." });
+const agent = createCodemodeModule({ description: "..." });
+modules: {
+  "codemode:tools": tools.module({
+    create_issue: async ([args]) => {
+      if (!args?.owner) throw new ToolError("create_issue: owner is required", { code: "failed" });
+      return github.createIssue(args);
+    },
+    ToolError,
+  }),
+  "codemode:agent": agent.module({ help: async () => HELP, ToolError }),
+}
+```
+
+```js
+import { create_issue, ToolError } from "codemode:tools";
+try {
+  await create_issue({});
+} catch (error) {
+  if (error instanceof ToolError) console.log(error.code); // "failed"
+}
+```
+
+The class is an `Error` subclass whose `name` is the class's name. Its constructor takes the message and an object of props: it sets each declared prop it's given as an own property, and passes `cause` on. Code gets one class of that name, made in the isolate, however many modules export it, so an error thrown by any module matches the class imported from any other, and code can make one itself with `new ToolError(message, { code })`. An error of the class arrives with its declared props, live and on replay, from a codemode module or an object of functions alike. Only those cross: a property host code adds to the error, such as the request that failed, stays on the host, and so does a declared prop the journal can't keep. Its `code` and `path`, when they're strings, also arrive as any host module error's do. Code gets the class even when it imports none of the modules that export it.
+
+An exported class is made in code, not called on the host, and is listed with the module's exports. Names must be JavaScript identifiers, and can't be a built-in error's, such as `TypeError`. Props can't be `message`, `stack`, `name` or `cause`. Two different classes with the same name are refused when the backend is constructed: declare each class once and export that one. Only a codemode module can export a class. An object of functions or a factory that exports one is refused, since its exports are all host calls, and so is an `Error` class that `codemodeError()` didn't make, which code could only call as a host function that fails. An error that isn't of a declared class arrives as before, so one that only sets an own `name` keeps it as a property and stays an `Error`.
 
 ### `codemode:git`
 
@@ -603,7 +790,8 @@ import { clone, push } from "codemode:git";
 export default async function () {
   const { remote } = await get("site");
   const { plaintext } = await createToken("site", "write", "15m");
-  const headers = { Authorization: `Bearer ${plaintext}` };
+  // The plaintext ends in an `?expires=` hint that isn't part of the token.
+  const headers = { Authorization: `Bearer ${plaintext.split("?expires=")[0]}` };
   await clone({ url: remote, dir: "site", headers });
   // ...change and commit files...
   return push({ dir: "site", ref: "main", headers });

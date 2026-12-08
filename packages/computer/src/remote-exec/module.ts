@@ -19,10 +19,17 @@ import {
   readable,
   writable,
 } from "../runtime/codemode-module";
-import type { CodemodeModule } from "../runtime/codemode-module";
+import type { CodemodeMemberInfo, CodemodeModule } from "../runtime/codemode-module";
 import { unsafeToRepeat } from "../runtime/replay-safety";
-import type { WorkspaceModuleCallContext } from "../runtime/types";
-import { remoteExec, type RemoteExecOptions, type RemoteProcess, DEFAULT_AGENT_PATH } from "./exec";
+import type { WorkspaceModuleCallContext, WorkspaceRuntimeValue } from "../runtime/types";
+import {
+  attachRemoteExec,
+  remoteExec,
+  type RemoteExecOptions,
+  type RemoteProcess,
+  DEFAULT_AGENT_PATH,
+  unlessAborted,
+} from "./exec";
 import type { SyncFs } from "./fs";
 import { ensureRemoteExec, type RemoteExecBinaries } from "./install";
 import {
@@ -33,6 +40,7 @@ import {
   type Truncation,
   type WorkspaceOutputOptions,
 } from "./output";
+import type { ReattachOptions } from "./reattach";
 import { RemoteExecError } from "./session";
 import type { SyncLimits, SyncReport } from "./sync";
 import type { ExecTarget, ResolveTarget } from "./target";
@@ -64,6 +72,12 @@ export interface ExecModuleOptions {
    * what's true of your containers, such as their environment or how long a command may run.
    */
   description?: string;
+  /**
+   * How commands outlive a reset of either Durable Object, such as a deploy of its Worker: see
+   * `RemoteExecConfig.reattach`. Reattaching goes through a fresh `target(context)` unless the
+   * options name a target of their own.
+   */
+  reattach?: ReattachOptions;
 }
 
 /** What `output()` resolves with: the platform's `ExecOutput`, plus remote exec's own reports. */
@@ -98,6 +112,16 @@ export const EXEC_DESCRIPTION = [
 const GONE =
   "exec: this command is no longer running here: it was stopped when the run paused, or when the Durable Object restarted.";
 
+/** How many bytes of `stream` code says it has, from a member's info. */
+function deliveredOf(info: CodemodeMemberInfo | undefined, stream: "stdout" | "stderr"): number {
+  return info?.delivered[stream] ?? 0;
+}
+
+/** Whether code has cancelled `stream`, from a member's info: it reads no more of it. */
+function cancelledOf(info: CodemodeMemberInfo | undefined, stream: "stdout" | "stderr"): boolean {
+  return info?.cancelled.includes(stream) ?? false;
+}
+
 /** A command this module started, while its scope lasts. */
 interface Running {
   readonly proc: RemoteProcess;
@@ -110,6 +134,25 @@ interface Running {
   exited: boolean;
   /** The pipes as code's streams read them, once code has opened them. */
   readonly opened: Partial<Record<"stdout" | "stderr", ReadableStream<Uint8Array>>>;
+  /** For a command reattached after a restart: the byte each pipe starts at. */
+  readonly from?: { readonly stdout: number; readonly stderr: number };
+}
+
+/** `source` without its first `count` bytes. */
+function skipBytes(source: ReadableStream<Uint8Array>, count: number): ReadableStream<Uint8Array> {
+  let left = count;
+  return source.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        if (left >= chunk.byteLength) {
+          left -= chunk.byteLength;
+          return;
+        }
+        controller.enqueue(left === 0 ? chunk : chunk.subarray(left));
+        left = 0;
+      },
+    }),
+  );
 }
 
 /**
@@ -146,6 +189,17 @@ interface ProcessState {
   readonly stdin: boolean;
   readonly stdout: boolean;
   readonly stderr: boolean;
+  /**
+   * A keeper in the container holds the command, so a process rebuilt after a restart picks it up
+   * again by `id`. Its `pull` and `cwd` are kept so it pulls back as it would have. Missing in
+   * state from before every command had a keeper.
+   */
+  readonly detachable?: {
+    readonly pull: readonly string[];
+    readonly cwd: string | null;
+    /** The command's `signal`, which the bridge gives back after a restart, still aborting it. */
+    readonly signal?: AbortSignal;
+  };
 }
 
 function record(value: unknown, what: string): Record<string, unknown> {
@@ -195,13 +249,8 @@ const OPTION_KEYS = new Set([
   "lockTimeoutMs",
 ]);
 
-/** The options code passed, with a string `stdin` kept apart: it's made into a stream per attempt. */
-interface ParsedOptions {
-  readonly options: RemoteExecOptions;
-  readonly stdinText: string | undefined;
-}
-
-function parseOptions(raw: unknown): ParsedOptions {
+/** The options code passed; a string `stdin` other than "pipe" is the command's `input`. */
+function parseOptions(raw: unknown): RemoteExecOptions {
   const o = record(raw, "options");
   for (const key of Object.keys(o))
     if (!OPTION_KEYS.has(key)) throw new TypeError(`exec: unknown option ${JSON.stringify(key)}`);
@@ -237,18 +286,8 @@ function parseOptions(raw: unknown): ParsedOptions {
   if (signal instanceof AbortSignal) options.signal = signal;
   if (typeof o.lockTimeoutMs === "number") options.lockTimeoutMs = o.lockTimeoutMs;
   // "pipe" asks for a writable stdin; any other string is the command's input.
-  return { options, stdinText: typeof stdin === "string" && stdin !== "pipe" ? stdin : undefined };
-}
-
-/** A string as a stream of its UTF-8 bytes, for a command's stdin. */
-function textStream(text: string): ReadableStream<Uint8Array> {
-  const bytes = new TextEncoder().encode(text);
-  return new ReadableStream<Uint8Array>({
-    start(controller) {
-      if (bytes.byteLength > 0) controller.enqueue(bytes);
-      controller.close();
-    },
-  });
+  if (typeof stdin === "string" && stdin !== "pipe") options.input = stdin;
+  return options;
 }
 
 function readOnlyOptions(options: RemoteExecOptions): RemoteExecOptions {
@@ -274,15 +313,35 @@ function arrayBuffer(bytes: Uint8Array): ArrayBuffer {
   return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
 }
 
-/** Read both pipes to the end, keeping their tails, then wait for the exit and the pull. */
-async function takeOutput(running: Running): Promise<RemoteExecOutput> {
+/**
+ * Read both pipes to the end, keeping their tails, then wait for the exit and the pull. If `signal`
+ * aborts first, because the run was cancelled or the call passed its deadline, nobody is left to
+ * read the output: the command is killed, which skips its pull, and this settles as soon as it has
+ * exited. A bridge that's cancelling a run waits for its calls to settle, so a call that waited for
+ * the command to exit on its own would hold the cancel up for as long as the command ran.
+ */
+async function takeOutput(running: Running, signal: AbortSignal): Promise<RemoteExecOutput> {
   if (running.outputTaken) throw new TypeError("exec: output() can only be called once");
   if (running.streamed)
     throw new TypeError(
       "exec: output() reads stdout and stderr, so it can't be called once either has been read",
     );
   running.outputTaken = true;
-  const { proc, fs, settings, id } = running;
+  const { proc } = running;
+  const kill = () => {
+    if (!running.exited) proc.abort();
+  };
+  if (signal.aborted) kill();
+  else signal.addEventListener("abort", kill, { once: true });
+  try {
+    return await readOutput(running);
+  } finally {
+    signal.removeEventListener("abort", kill);
+  }
+}
+
+/** Both pipes' tails, the exit code and the sync reports, once the command has exited. */
+async function readOutput({ proc, fs, settings, id }: Running): Promise<RemoteExecOutput> {
   const capture = async (
     stream: ReadableStream<Uint8Array> | undefined,
     which: string,
@@ -307,12 +366,28 @@ async function takeOutput(running: Running): Promise<RemoteExecOutput> {
   };
 }
 
+/** A command's job id: the call's id, hashed to a short, plain name. */
+async function jobId(callId: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(callId));
+  return `j${[...new Uint8Array(digest).slice(0, 16)].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
+}
+
 export function createExecModule(options: ExecModuleOptions): CodemodeModule {
   const settings = outputSettings(options.output);
   const agentPath = options.agentPath ?? DEFAULT_AGENT_PATH;
+  const reattach = options.reattach ?? {};
+  /**
+   * exec()'s calls with a stream as stdin, which aren't safe to repeat: a replay answers the
+   * stream's chunks from the journal and sends them nowhere, so a command started again would
+   * never get them. Bad options count as such.
+   */
+  const streamsStdin = ([, rawOptions]: readonly WorkspaceRuntimeValue[]) =>
+    parseOptions(rawOptions).stdin instanceof ReadableStream;
   // The commands this module is running, by id, while the scopes that started them last. A
   // process rebuilt in a later scope, or after a restart, finds nothing here.
   const running = new Map<string, Running>();
+  // The commands their scopes let go of, here: they were killed, and mustn't be reattached to.
+  const released = new Set<string>();
   let installed: Promise<unknown> | undefined;
 
   const target = async (context: WorkspaceModuleCallContext): Promise<ExecTarget> => {
@@ -327,38 +402,124 @@ export function createExecModule(options: ExecModuleOptions): CodemodeModule {
 
   const module = createCodemodeModule({ description: options.description ?? EXEC_DESCRIPTION });
 
+  // Reattaches in progress, by command id, so a stream, the exit code and output() opened at
+  // once share one.
+  const attaching = new Map<string, Promise<Running>>();
+
   const Process = module.define("Process", (state: ProcessState) => {
-    const live = (): Running => {
+    /**
+     * The command, from this module's memory or, for one rebuilt after the Durable Object
+     * restarted, by reattaching to its keeper. `info` says how much of each stream code
+     * already has (a replayed run gets those bytes from its journal), so the streams carry on
+     * from there; a method, which has no info, reattaches from the start.
+     */
+    const live = async (
+      context: WorkspaceModuleCallContext,
+      info?: CodemodeMemberInfo,
+    ): Promise<Running> => {
       const entry = running.get(state.id);
-      if (entry === undefined) throw new Error(GONE);
-      return entry;
+      if (entry !== undefined) return entry;
+      if (state.detachable === undefined || released.has(state.id)) throw new Error(GONE);
+      const pending = attaching.get(state.id);
+      if (pending !== undefined) return pending;
+      const detachable = state.detachable;
+      const attached = (async () => {
+        const fs = options.fs();
+        // Where this call says code is: no further on in either stream than the call that opens
+        // it, which may come later and skips ahead.
+        const from = { stdout: deliveredOf(info, "stdout"), stderr: deliveredOf(info, "stderr") };
+        // A stream code cancelled before the restart was being drained: its output is ignored
+        // now, as nothing would read it, and it mustn't hold the command's exit back.
+        const wants = (which: "stdout" | "stderr") =>
+          state[which] && !cancelledOf(info, which) ? "pipe" : "ignore";
+        const proc = await attachRemoteExec(
+          {
+            target: await target(context),
+            fs,
+            agentPath,
+            reattach: { target: () => options.target(context), ...reattach },
+            ...(options.workspaceRoot ? { workspaceRoot: options.workspaceRoot } : {}),
+            ...(options.containerRoot ? { containerRoot: options.containerRoot } : {}),
+            ...(options.limits ? { limits: options.limits } : {}),
+          },
+          state.id,
+          {
+            stdout: wants("stdout"),
+            stderr: wants("stderr"),
+            pull: [...detachable.pull],
+            ...(detachable.cwd === null ? {} : { cwd: detachable.cwd }),
+            ...(detachable.signal === undefined ? {} : { signal: detachable.signal }),
+            from,
+          },
+        );
+        const rebuilt: Running = {
+          proc,
+          settings,
+          fs,
+          id: state.id,
+          streamed: false,
+          outputTaken: false,
+          exited: false,
+          opened: {},
+          from,
+        };
+        const exited = () => {
+          rebuilt.exited = true;
+        };
+        proc.exitCode.then(exited, exited);
+        running.set(state.id, rebuilt);
+        return rebuilt;
+      })();
+      attaching.set(state.id, attached);
+      try {
+        return await attached;
+      } finally {
+        attaching.delete(state.id);
+      }
     };
-    const pipe = (which: "stdout" | "stderr") => () => {
-      const entry = live();
-      if (entry.outputTaken) throw new TypeError(`exec: output() has already read ${which}`);
-      const stream = entry.proc[which];
-      if (stream === undefined) throw new TypeError(`exec: ${which} isn't piped`);
-      entry.streamed = true;
-      return (entry.opened[which] ??= drainOnCancel(stream));
-    };
+    const pipe =
+      (which: "stdout" | "stderr") =>
+      async (context: WorkspaceModuleCallContext, info: CodemodeMemberInfo) => {
+        const entry = await live(context, info);
+        if (entry.outputTaken) throw new TypeError(`exec: output() has already read ${which}`);
+        let stream = entry.proc[which];
+        // Cancelled before a restart, so reattached without it: nothing is left for code to read.
+        if (stream === undefined && entry.from !== undefined && state[which])
+          return (entry.opened[which] ??= new ReadableStream<Uint8Array>({
+            start: (controller) => controller.close(),
+          }));
+        if (stream === undefined) throw new TypeError(`exec: ${which} isn't piped`);
+        entry.streamed = true;
+        if (entry.opened[which] === undefined && entry.from !== undefined) {
+          // Reattached from what an earlier call said code had: this stream's own call knows
+          // better, and code gets the bytes between from its journal.
+          const skip = deliveredOf(info, which) - entry.from[which];
+          if (skip < 0)
+            throw new Error(`exec: ${which} can't go back ${-skip} bytes after a restart`);
+          if (skip > 0) stream = skipBytes(stream, skip);
+        }
+        return (entry.opened[which] ??= drainOnCancel(stream));
+      };
     return {
       pid: field(state.pid),
       isPty: field(false),
       stdin: state.stdin
-        ? writable(() => {
-            const stream = live().proc.stdin;
-            if (stream === undefined) throw new TypeError('exec: stdin isn\'t "pipe"');
+        ? writable(async (context) => {
+            const stream = (await live(context)).proc.stdin;
+            // Rebuilt after a restart: the command carried on only because its stdin had ended.
+            if (stream === undefined)
+              throw new TypeError("exec: this command's stdin ended before the restart");
             return stream;
           })
         : field(null),
       stdout: state.stdout ? readable(pipe("stdout")) : field(null),
       stderr: state.stderr ? readable(pipe("stderr")) : field(null),
       // After the pull, so its files are in the workspace by then.
-      exitCode: promised(() => live().proc.exitCode),
-      output: async () => takeOutput(live()) as never,
-      kill: async ([signal]) => {
+      exitCode: promised(async (context, info) => (await live(context, info)).proc.exitCode),
+      output: async (_args, context) => takeOutput(await live(context), context.signal) as never,
+      kill: async ([signal], context) => {
         const number = signalOf(signal);
-        live().proc.kill(number);
+        (await live(context)).proc.kill(number);
         return null;
       },
       resize: async () => {
@@ -371,6 +532,7 @@ export function createExecModule(options: ExecModuleOptions): CodemodeModule {
         const entry = running.get(state.id);
         if (entry === undefined) return;
         running.delete(state.id);
+        released.add(state.id);
         if (!entry.exited) entry.proc.abort();
         for (const which of ["stdout", "stderr"] as const) {
           const opened = entry.opened[which];
@@ -387,13 +549,15 @@ export function createExecModule(options: ExecModuleOptions): CodemodeModule {
   });
 
   return module.module({
-    // A command can't be run twice safely: an interruption during this call fails the run.
+    // A command's id comes from the call's alone, so running the call again finds the keeper the
+    // first attempt started, and reattaches to it instead. Only a stream as stdin can't be sent
+    // again: an interruption while such a command starts fails the run.
     exec: unsafeToRepeat(async ([argv, rawOptions], context) => {
       if (!options.readOnly && context.access !== "read-write")
         throw new Error("codemode:exec requires Workspace write access.");
       const args = strings(argv, "argv");
       if (!args?.length) throw new TypeError("exec: argv must be a non-empty array of strings");
-      const { options: parsed, stdinText } = parseOptions(rawOptions);
+      const parsed = parseOptions(rawOptions);
       const own = options.readOnly ? readOnlyOptions(parsed) : parsed;
       const execOptions: RemoteExecOptions = {
         ...own,
@@ -405,41 +569,79 @@ export function createExecModule(options: ExecModuleOptions): CodemodeModule {
         error.name = "AbortError";
         throw error;
       }
+      // Until it has started, the command is this call's: when the call is aborted, because the
+      // run was cancelled or the call passed its deadline, the start is given up, as an abort of
+      // code's own signal gives it up. Once it has started, its Process is what stops it.
+      const starting = new AbortController();
+      const giveUp = () => starting.abort(context.signal.reason);
+      if (context.signal.aborted) giveUp();
+      else context.signal.addEventListener("abort", giveUp, { once: true });
+      const signal =
+        execOptions.signal === undefined
+          ? starting.signal
+          : AbortSignal.any([execOptions.signal, starting.signal]);
       const fs = options.fs();
-      const id = `x${context.callId.replace(/[^A-Za-z0-9]/g, "").slice(-40)}${Math.random().toString(36).slice(2, 8)}`;
-      const run = async () =>
-        remoteExec(
-          {
-            target: await target(context),
-            fs,
-            agentPath,
-            id,
-            ...(options.workspaceRoot ? { workspaceRoot: options.workspaceRoot } : {}),
-            ...(options.containerRoot ? { containerRoot: options.containerRoot } : {}),
-            ...(options.limits ? { limits: options.limits } : {}),
-          },
-          args,
-          // A string's stream is made for each attempt, so unlike a caller's stream it can retry.
-          stdinText === undefined ? execOptions : { ...execOptions, stdin: textStream(stdinText) },
-        );
+      const id = await jobId(context.callId);
+      const run = async () => {
+        const config = {
+          target: await unlessAborted(target(context), signal),
+          fs,
+          agentPath,
+          id,
+          reattach: { target: () => options.target(context), ...reattach },
+          ...(options.workspaceRoot ? { workspaceRoot: options.workspaceRoot } : {}),
+          ...(options.containerRoot ? { containerRoot: options.containerRoot } : {}),
+          ...(options.limits ? { limits: options.limits } : {}),
+        };
+        for (let attempt = 1; ; attempt++) {
+          try {
+            return await remoteExec(config, args, { ...execOptions, signal });
+          } catch (error) {
+            if (!(error instanceof RemoteExecError && error.code === "exists")) throw error;
+          }
+          // An earlier attempt of this call got as far as the keeper, and lost the answer (the
+          // Durable Object restarted meanwhile, say): carry on with its command. Code has read
+          // nothing, and written nothing: one whose stdin was still open is stopped. If the
+          // command never started, the keeper lets go of the id: start it here.
+          try {
+            return await attachRemoteExec(config, id, {
+              stdout: execOptions.stdout ?? "pipe",
+              stderr: execOptions.stderr ?? "pipe",
+              pull: execOptions.pull ?? [],
+              ...(execOptions.cwd === undefined ? {} : { cwd: execOptions.cwd }),
+              signal,
+            });
+          } catch (error) {
+            if (!(error instanceof RemoteExecError && error.code === "unstarted") || attempt >= 3)
+              throw error;
+          }
+        }
+      };
+      const start = async (): Promise<RemoteProcess> => {
+        try {
+          return await run();
+        } catch (error) {
+          // A container replaced since the last install (a fresh image, a lost snapshot) no longer
+          // has the binary: forget that it was installed and try once more. Errors about the call
+          // itself (a bad option, a command that can't start, an abort) aren't retried. A stream
+          // passed as stdin can only be read once, so neither is a call that took one.
+          if (
+            error instanceof TypeError ||
+            (error instanceof Error && error.name === "AbortError") ||
+            (error instanceof RemoteExecError && error.code !== "session") ||
+            execOptions.stdin instanceof ReadableStream
+          ) {
+            throw error;
+          }
+          installed = undefined;
+          return await run();
+        }
+      };
       let proc: RemoteProcess;
       try {
-        proc = await run();
-      } catch (error) {
-        // A container replaced since the last install (a fresh image, a lost snapshot) no longer
-        // has the binary: forget that it was installed and try once more. Errors about the call
-        // itself (a bad option, a command that can't start, an abort) aren't retried. A stream
-        // passed as stdin can only be read once, so neither is a call that took one.
-        if (
-          error instanceof TypeError ||
-          (error instanceof Error && error.name === "AbortError") ||
-          (error instanceof RemoteExecError && error.code !== "session") ||
-          execOptions.stdin instanceof ReadableStream
-        ) {
-          throw error;
-        }
-        installed = undefined;
-        proc = await run();
+        proc = await start();
+      } finally {
+        context.signal.removeEventListener("abort", giveUp);
       }
       const entry: Running = {
         proc,
@@ -462,8 +664,13 @@ export function createExecModule(options: ExecModuleOptions): CodemodeModule {
         stdin: execOptions.stdin === "pipe",
         stdout: (execOptions.stdout ?? "pipe") === "pipe",
         stderr: (execOptions.stderr ?? "pipe") === "pipe",
+        detachable: {
+          pull: execOptions.pull ?? [],
+          cwd: execOptions.cwd ?? null,
+          ...(execOptions.signal === undefined ? {} : { signal: execOptions.signal }),
+        },
       });
-    }),
+    }, streamsStdin),
   });
 }
 
