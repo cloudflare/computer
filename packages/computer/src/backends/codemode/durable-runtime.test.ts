@@ -41,8 +41,9 @@ function load(
     DOMException,
     Request,
     Response,
+    ReadableStream,
   });
-  const source = durableRuntimeModule().replace(/export function/g, "function");
+  const source = durableRuntimeModule(1024 * 1024).replace(/export function/g, "function");
   const durable = vm.runInContext(
     `${source}\n({ install, request, failed, deliver, takeLog });`,
     context,
@@ -214,7 +215,8 @@ describe("durable runtime", () => {
       status: 302,
       statusText: "Found",
       headers: [],
-      body: null,
+      first: new Uint8Array(0),
+      done: true,
     }));
     const { run } = load([], undefined, call);
     const status = await run<Promise<number>>(
@@ -249,7 +251,8 @@ describe("durable runtime", () => {
       status: 200,
       statusText: "OK",
       headers: [],
-      body: null,
+      first: new Uint8Array(0),
+      done: true,
     }));
     const { run } = load([], undefined, call);
     const signals = run<Record<string, AbortSignal>>(`

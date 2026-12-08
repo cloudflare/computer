@@ -1788,6 +1788,41 @@ describe("durable executions", () => {
     expect(await calls()).toEqual({ fetch: 1, gate: 2 });
   });
 
+  it("streams a replayable run's fetch body larger than one call carries, and replays it", async () => {
+    await start("durable-fetch-stream", {
+      source: `
+        import { gate } from "codemode:test-host";
+        export default async function () {
+          const response = await fetch("https://gateway.test/bytes/200000");
+          const reader = response.body.getReader();
+          let total = 0;
+          for (;;) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            total += value.byteLength;
+          }
+          const refused = await fetch("https://gateway.test/bytes/200000")
+            .then((response) => response.text())
+            .then(() => "read", (error) => error.message);
+          await gate();
+          return { total, refused };
+        }
+      `,
+      onInterrupt: "replay",
+      network: true,
+    });
+    const settled = await result("durable-fetch-stream", { network: true });
+    expect(settled).toMatchObject({
+      status: "completed",
+      value: {
+        total: 200000,
+        refused:
+          "fetch response body exceeds 1024 bytes; read response.body as a stream for larger responses.",
+      },
+    });
+    expect(await calls()).toEqual({ fetch: 2, gate: 2 });
+  });
+
   it("doesn't count a replayable run's fetches toward its capability calls", async () => {
     await start("durable-many-fetches", {
       source: `

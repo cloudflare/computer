@@ -284,6 +284,12 @@ export interface CodemodeBackendOptions {
    * nothing, so its streams are bounded only per call.
    */
   maxStreamBytes?: number;
+  /**
+   * The most bytes a replayable run's `fetch` response reads with `arrayBuffer()`, `bytes()`,
+   * `text()`, `json()`, `blob()` or `formData()`. Defaults to `maxCapabilityBytes`. Its
+   * `body` streams any size, a chunk per capability call, within `maxStreamBytes`.
+   */
+  maxFetchBufferBytes?: number;
   /** Maximum entries returned by one isolated directory read. Defaults to 1024. */
   maxDirectoryEntries?: number;
   /** Maximum live replay subscribers per execution. Defaults to 8. */
@@ -330,6 +336,7 @@ type ResolvedCodemodeBackendOptions = Required<
     | "maxCapabilityRequestBytes"
     | "maxCapabilityResponseBytes"
     | "maxStreamBytes"
+    | "maxFetchBufferBytes"
     | "maxDirectoryEntries"
     | "maxExecutionSubscribers"
     | "retentionMs"
@@ -471,6 +478,10 @@ export class CodemodeBackend implements WorkspaceModuleBackend {
       "maxCapabilityResponseBytes",
     );
     assertPositiveFinite(options.maxStreamBytes ?? 64 * 1024 * 1024, "maxStreamBytes");
+    assertPositiveFinite(
+      options.maxFetchBufferBytes ?? options.maxCapabilityBytes ?? 1024 * 1024,
+      "maxFetchBufferBytes",
+    );
     assertPositiveInteger(options.maxDirectoryEntries ?? 1024, "maxDirectoryEntries");
     assertPositiveInteger(options.maxExecutionSubscribers ?? 8, "maxExecutionSubscribers");
     assertPositiveFinite(options.retentionMs ?? 60 * 60_000, "retentionMs");
@@ -520,6 +531,7 @@ export class CodemodeBackend implements WorkspaceModuleBackend {
       maxCapabilityRequestBytes: options.maxCapabilityRequestBytes ?? 8 * 1024 * 1024,
       maxCapabilityResponseBytes: options.maxCapabilityResponseBytes ?? 8 * 1024 * 1024,
       maxStreamBytes: options.maxStreamBytes ?? 64 * 1024 * 1024,
+      maxFetchBufferBytes: options.maxFetchBufferBytes ?? options.maxCapabilityBytes ?? 1024 * 1024,
       maxDirectoryEntries: options.maxDirectoryEntries ?? 1024,
       maxExecutionSubscribers: options.maxExecutionSubscribers ?? 8,
       retentionMs: options.retentionMs ?? 60 * 60_000,
@@ -1498,6 +1510,7 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
         nodeModules: hasNodeModules(this.#options.compatibilityFlags),
         maxSourceBytes: this.#options.maxSourceBytes,
         maxCapabilityBytes: this.#options.maxCapabilityBytes,
+        maxFetchBufferBytes: this.#options.maxFetchBufferBytes,
         scheme: this.#options.scheme,
       });
       if (this.#closed) {
