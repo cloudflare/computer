@@ -32,13 +32,13 @@ removed in a future release; each one names its replacement.
 | `ContainerBackend` and `withWorkspaceContainer` | `@cloudflare/computer/backends/container` | Experimental |
 | `LegacyContainerBackend` and `withLegacyWorkspaceContainer` | `@cloudflare/computer/backends/container-legacy` | Deprecated: use `ContainerBackend` |
 | Resuming interrupted isolate JavaScript: `onInterrupt: "restart"` and `"replay"`, `workspace.runtime.recover()`, `unsafeToRepeat()`, and waiting for answers with `ctx.interrupt()`, `pending()` and `respond()` | `@cloudflare/computer`, `@cloudflare/computer/backends/codemode` | Experimental |
-| Detaching execs: `CodemodeBackend`'s `onDetachedExit` and `workspace.runtime.detachExec()` | `@cloudflare/computer`, `@cloudflare/computer/backends/codemode` | Experimental |
+| Detaching execs: `CodemodeBackend`'s `onDetachedExit`, `workspace.runtime.detachExec()` and `attachExec()` | `@cloudflare/computer`, `@cloudflare/computer/backends/codemode` | Experimental |
 | Detaching the `exec` tool from a run that waits, with `exec: { detach }` | `@cloudflare/computer/tools/*` | Experimental |
 | `WorkerShellBackend` and the shell command groups | `@cloudflare/computer/backends/worker-shell`, `@cloudflare/computer/shell/*` | Experimental |
 | The `codemode:container` host module | `@cloudflare/computer/modules/container` | Experimental |
 | The `codemode:browser` host module | `@cloudflare/computer/modules/browser` | Experimental |
 | Remote exec: the `codemode:exec` module, `executor()` and `ExecSandbox`, the `remoteExec()` Vite plugin, and the `remote-exec` binary and its image | `@cloudflare/computer/remote-exec`, `@cloudflare/computer/vite`, `ghcr.io/cloudflare/computer-remote-exec` | Experimental |
-| Codemode modules: `createCodemodeModule()`, with objects and scoped context | `@cloudflare/computer`, `@cloudflare/computer/backends/codemode` | Experimental |
+| Codemode modules: `createCodemodeModule()`, with objects, scoped context and `codemodeError()` error classes | `@cloudflare/computer`, `@cloudflare/computer/backends/codemode` | Experimental |
 | `workspace.push()`, `workspace.pull()`, and the sync protocol between the durable object and `computerd` | `@cloudflare/computer` | Experimental |
 | The `computerd` daemon and its container image | `ghcr.io/cloudflare/computer-computerd-linux-x64` | Experimental |
 | The RPC wire protocol between the durable object and `computerd` (`@cloudflare/computer-rpc`) | Internal | Experimental |
@@ -388,7 +388,7 @@ your image from the image of the same version, also at
 `registry.cloudflare.com/library/computer-remote-exec`:
 
 ```dockerfile
-FROM ghcr.io/cloudflare/computer-remote-exec:0.11.4 AS remote-exec
+FROM ghcr.io/cloudflare/computer-remote-exec:0.11.5 AS remote-exec
 FROM debian:stable-slim
 COPY --from=remote-exec /usr/local/bin/remote-exec /usr/local/bin/remote-exec
 CMD ["sleep", "infinity"]

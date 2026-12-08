@@ -80,6 +80,10 @@ function fakeRuntime(promisedProperties = false) {
         calls.push({ command: `detach:${id}`, options });
         return Promise.resolve(true);
       },
+      attachExec(id: string, options?: Record<string, unknown>) {
+        calls.push({ command: `attach:${id}`, options });
+        return Promise.resolve(false);
+      },
       pending() {
         calls.push({ command: "pending", options: undefined });
         return Promise.resolve([]);
@@ -295,12 +299,14 @@ describe("getWorkspace — remote dispatch", () => {
     await ws.runtime.killExec("run-1", { signal: "SIGINT" });
     await ws.runtime.disposeExec("run-1", { backend: "container-shell" });
     expect(await ws.runtime.detachExec("run-1", { backend: "codemode" })).toBe(true);
+    expect(await ws.runtime.attachExec("run-1", { backend: "codemode" })).toBe(false);
     expect(await ws.runtime.pending()).toEqual([]);
     expect(calls).toEqual([
       { command: "get:run-1", options: { resume: "tail" } },
       { command: "kill:run-1", options: { signal: "SIGINT" } },
       { command: "dispose:run-1", options: { backend: "container-shell" } },
       { command: "detach:run-1", options: { backend: "codemode" } },
+      { command: "attach:run-1", options: { backend: "codemode" } },
       { command: "pending", options: undefined },
     ]);
   });

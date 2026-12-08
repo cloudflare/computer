@@ -3,15 +3,22 @@ import { SQLiteTestStorage } from "@cloudflare/dofs/testing";
 import { describe, expect, it, vi } from "vitest";
 
 import { createGitModule } from "../../modules/git";
-import { createCodemodeModule, type WorkspaceModuleScopeEnd } from "../../runtime/codemode-module";
+import { codemodeError } from "../../runtime/codemode-error";
+import {
+  type CodemodeModule,
+  createCodemodeModule,
+  field,
+  type WorkspaceModuleScopeEnd,
+} from "../../runtime/codemode-module";
 import type {
   WorkspaceModule,
   WorkspaceRuntimeExecExit,
   WorkspaceRuntimeLoader,
 } from "../../runtime/types";
+import { defineExec, type ExecWorkspaceLike } from "../../tools/common/exec";
 import { createPiTools } from "../../tools/pi-ai";
 import { Workspace } from "../../workspace";
-import { runtimeCode, CodemodeBackend } from "./codemode";
+import { runtimeCode, CodemodeBackend, type CodemodeBackendOptions } from "./codemode";
 import { ExecutionJournal, fingerprint, loadResume, type ResumeStart, saveResume } from "./journal";
 
 function throwingLoader(message: string) {
@@ -31,8 +38,15 @@ async function evaluateResult(
     attachOutput(readable: ReadableStream<Uint8Array>): Promise<void>;
   },
   value: unknown,
+  stdout?: string,
 ): Promise<void> {
   const frames: string[] = [];
+  if (stdout !== undefined) {
+    const bytes = new TextEncoder().encode(stdout);
+    let binary = "";
+    for (const byte of bytes) binary += String.fromCharCode(byte);
+    frames.push(JSON.stringify({ name: "stdout", b64: btoa(binary) }));
+  }
   try {
     await host.assertResult(value);
     frames.push(JSON.stringify({ name: "exit", code: 0, result: value }));
@@ -305,9 +319,10 @@ describe("CodemodeBackend", () => {
   });
 
   describe("detaching", () => {
-    // A loader whose runs return `value` once `release` is called, so a
-    // test can act while the run is still going.
-    function gatedLoader(value: unknown) {
+    // A loader whose runs print `stdout`, if given, and return `value`
+    // once `release` is called, so a test can act while the run is still
+    // going.
+    function gatedLoader(value: unknown, stdout?: string) {
       let release!: () => void;
       const gate = new Promise<void>((resolve) => (release = resolve));
       const load = vi.fn<WorkspaceRuntimeLoader["load"]>(() => ({
@@ -321,7 +336,7 @@ describe("CodemodeBackend", () => {
               },
             ) => {
               await gate;
-              await evaluateResult(host, value);
+              await evaluateResult(host, value, stdout);
             },
           };
         },
@@ -329,18 +344,27 @@ describe("CodemodeBackend", () => {
       return { load, release: () => release() };
     }
 
-    async function detachedWorkspace(value: unknown, detachable = true) {
+    async function detachedWorkspace(
+      value: unknown,
+      detachable = true,
+      maxExecutionSubscribers = 8,
+      overrides: Partial<CodemodeBackendOptions> & { stdout?: string } = {},
+    ) {
       const storage = new SQLiteTestStorage();
       const exits: WorkspaceRuntimeExecExit[] = [];
-      const { load, release } = gatedLoader(value);
+      const { stdout, ...options } = overrides;
+      const { load, release } = gatedLoader(value, stdout);
       const workspace = new Workspace({
         storage,
         backends: [
           new CodemodeBackend({
             loader: { load },
+            maxExecutionSubscribers,
             ...(detachable ? { onDetachedExit: (exec) => void exits.push(exec) } : {}),
+            ...options,
           }),
         ],
+        output: { dir: "/workspace/.output" },
       });
       await workspace.fs.mkdir("/workspace", { recursive: true });
       const savedExits = () =>
@@ -429,12 +453,314 @@ describe("CodemodeBackend", () => {
       await again.result();
     });
 
+    it("takes back a detached exec, so its exit goes to whoever reads it", async () => {
+      const { workspace, exits, release, savedExits } = await detachedWorkspace({ answer: 42 });
+
+      const handle = await workspace.runtime.exec("export default null");
+      expect(await workspace.runtime.detachExec(handle.id)).toBe(true);
+      expect(await workspace.runtime.attachExec(handle.id)).toBe(true);
+      release();
+
+      expect(await handle.result()).toMatchObject({ exitCode: 0, value: { answer: 42 } });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(exits).toEqual([]);
+      expect(savedExits()).toBe(0);
+    });
+
+    it("won't take back an exec that exited detached, and hands its exit on once", async () => {
+      const { workspace, exits, release } = await detachedWorkspace(null);
+
+      const handle = await workspace.runtime.exec("export default null");
+      await workspace.runtime.detachExec(handle.id);
+      release();
+      await vi.waitFor(() => expect(exits).toHaveLength(1));
+
+      expect(await workspace.runtime.attachExec(handle.id)).toBe(false);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(exits).toMatchObject([{ id: handle.id, status: "completed" }]);
+    });
+
+    it("hands an exit that lands as an exec is taken back to exactly one of them", async () => {
+      for (let attempt = 0; attempt < 30; attempt += 1) {
+        const { workspace, exits, release } = await detachedWorkspace({ attempt });
+        const handle = await workspace.runtime.exec("export default null");
+        await workspace.runtime.detachExec(handle.id);
+        // The exit and the attach land in either order, closer together each time.
+        release();
+        for (let turn = 0; turn < 30 - attempt; turn += 1) await Promise.resolve();
+        const attached = await workspace.runtime.attachExec(handle.id);
+        await handle.result();
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        expect(exits).toHaveLength(attached ? 0 : 1);
+      }
+    });
+
+    it("leaves a detached exec's exit to onDetachedExit when the exec tool can't read it again", async () => {
+      const { workspace, exits, release } = await detachedWorkspace({ answer: 7 }, true, 1);
+      const { runtime } = workspace;
+      // The first reader, left open by whoever started the run, takes the only slot.
+      const handle = await runtime.exec("export default null");
+      expect(await runtime.detachExec(handle.id)).toBe(true);
+      // A host that makes the same call again reads the run it detached.
+      const reattaching: ExecWorkspaceLike = {
+        runtime: {
+          exec: (_command, options) =>
+            runtime.getExec(handle.id, { encoding: "utf8", backend: options.backend }),
+          pending: () => runtime.pending(),
+          detachExec: (id, options) => runtime.detachExec(id, options),
+          attachExec: (id, options) => runtime.attachExec(id, options),
+          backends: () => runtime.backends(),
+        },
+      };
+      const tool = defineExec({ workspace: reattaching, detach: { reattach: "same-call" } });
+      let reply: unknown;
+      for await (const output of tool.execute({ command: "export default null" })) reply = output;
+      expect(reply).toMatchObject({
+        error: expect.stringContaining("too many active event subscribers"),
+      });
+
+      release();
+      await vi.waitFor(() =>
+        expect(exits).toMatchObject([{ id: handle.id, result: { answer: 7 } }]),
+      );
+    });
+
+    // Finished runs, enough to push any run retention would drop out.
+    async function runOthers(workspace: Workspace, count: number) {
+      for (let index = 0; index < count; index += 1) {
+        const other = await workspace.runtime.exec("export default null");
+        await other.result();
+      }
+    }
+
+    it("keeps a run detached to be kept, past retention, until it's taken back", async () => {
+      const { workspace, exits, release } = await detachedWorkspace({ answer: 42 }, true, 8, {
+        maxRetainedExecutions: 1,
+        retentionMs: 1,
+      });
+      const { runtime } = workspace;
+      const handle = await runtime.exec("export default null", { id: "kept" });
+      expect(await runtime.detachExec(handle.id, { keepUntilAttached: true })).toBe(true);
+      release();
+      // Still told, so the host knows to come back for it.
+      await vi.waitFor(() => expect(exits).toMatchObject([{ id: "kept", result: { answer: 42 } }]));
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      await runOthers(workspace, 3);
+
+      // As the exec tool does: the handle first, then the run taken back.
+      const again = await runtime.getExec("kept");
+      expect(await runtime.attachExec("kept")).toBe(true);
+      expect(await again.result()).toMatchObject({ exitCode: 0, value: { answer: 42 } });
+      // Taken back, it's kept no longer than any other run.
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      await runOthers(workspace, 1);
+      await expect(runtime.getExec("kept")).rejects.toMatchObject({ code: "ENOENT" });
+    });
+
+    it("doesn't tell onDetachedExit about a kept run taken back before it heard", async () => {
+      const storage = new SQLiteTestStorage();
+      const exits: WorkspaceRuntimeExecExit[] = [];
+      let away = true;
+      const { load, release } = gatedLoader(null);
+      const workspace = new Workspace({
+        storage,
+        backends: [
+          new CodemodeBackend({
+            loader: { load },
+            onDetachedExit: (exec) => {
+              if (away) throw new Error("the app is away");
+              exits.push(exec);
+            },
+          }),
+        ],
+      });
+      await workspace.fs.mkdir("/workspace", { recursive: true });
+      const handle = await workspace.runtime.exec("export default null", { id: "kept-early" });
+      await workspace.runtime.detachExec(handle.id, { keepUntilAttached: true });
+      release();
+      await handle.result();
+
+      expect(await workspace.runtime.attachExec("kept-early")).toBe(true);
+      away = false;
+      await workspace.runtime.recover();
+      expect(exits).toEqual([]);
+    });
+
+    it("stops keeping a kept run once it's killed", async () => {
+      const { workspace, exits, release } = await detachedWorkspace(null, true, 8, {
+        maxRetainedExecutions: 1,
+        retentionMs: 1,
+      });
+      const { runtime } = workspace;
+      const handle = await runtime.exec("export default null", { id: "kept-killed" });
+      await runtime.detachExec(handle.id, { keepUntilAttached: true });
+      release();
+      await vi.waitFor(() => expect(exits).toHaveLength(1));
+
+      await runtime.killExec("kept-killed");
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      await runOthers(workspace, 1);
+      await expect(runtime.getExec("kept-killed")).rejects.toMatchObject({ code: "ENOENT" });
+    });
+
+    // A workspace whose runs each wait for their own release, in the
+    // order they start, and keep at most one kept run.
+    async function oneKeptWorkspace() {
+      const gates: Array<() => void> = [];
+      const load = vi.fn<WorkspaceRuntimeLoader["load"]>(() => {
+        const gate = new Promise<void>((resolve) => gates.push(resolve));
+        return {
+          getEntrypoint() {
+            return {
+              evaluate: async (
+                _input: unknown,
+                host: {
+                  assertResult(value: unknown): Promise<void>;
+                  attachOutput(readable: ReadableStream<Uint8Array>): Promise<void>;
+                },
+              ) => {
+                await gate;
+                await evaluateResult(host, null);
+              },
+            };
+          },
+        };
+      });
+      const exits: WorkspaceRuntimeExecExit[] = [];
+      const workspace = new Workspace({
+        storage: new SQLiteTestStorage(),
+        backends: [
+          new CodemodeBackend({
+            loader: { load },
+            maxRetainedExecutions: 1,
+            onDetachedExit: (exec) => void exits.push(exec),
+          }),
+        ],
+      });
+      await workspace.fs.mkdir("/workspace", { recursive: true });
+      const { runtime } = workspace;
+      // A kept run that has ended, waiting to be taken back.
+      const first = await runtime.exec("export default null", { id: "kept-first" });
+      await runtime.detachExec(first.id, { keepUntilAttached: true });
+      await vi.waitFor(() => expect(gates).toHaveLength(1));
+      gates[0]?.();
+      await vi.waitFor(() => expect(exits).toHaveLength(1));
+      const second = await runtime.exec("export default null", { id: "kept-second" });
+      await runtime.detachExec(second.id, { keepUntilAttached: true });
+      await vi.waitFor(() => expect(gates).toHaveLength(2));
+      return { runtime, second, releaseSecond: () => gates[1]?.() };
+    }
+
+    it("doesn't keep a run taken back while it's still running", async () => {
+      const { runtime, second, releaseSecond } = await oneKeptWorkspace();
+      expect(await runtime.attachExec("kept-second")).toBe(true);
+      releaseSecond();
+      await second.result();
+      // Reading a run drops what retention drops.
+      await runtime.getExec("kept-second");
+      // The run its reader already has takes no place from the one waiting.
+      expect(await runtime.attachExec("kept-first")).toBe(true);
+    });
+
+    it("doesn't let a kept run killed while running push out another", async () => {
+      const { runtime } = await oneKeptWorkspace();
+      await runtime.killExec("kept-second");
+      expect(await runtime.attachExec("kept-first")).toBe(true);
+    });
+
+    it("says a kept run taken back is still the caller's when it's taken back again", async () => {
+      const { runtime } = await oneKeptWorkspace();
+      expect(await runtime.attachExec("kept-first")).toBe(true);
+      expect(await runtime.attachExec("kept-first")).toBe(true);
+    });
+
+    it("keeps at most maxRetainedExecutions kept runs, dropping the oldest", async () => {
+      const { workspace, exits, release } = await detachedWorkspace(null, true, 8, {
+        maxRetainedExecutions: 2,
+      });
+      const { runtime } = workspace;
+      const handles = [];
+      for (const id of ["kept-1", "kept-2", "kept-3"]) {
+        const handle = await runtime.exec("export default null", { id });
+        expect(await runtime.detachExec(handle.id, { keepUntilAttached: true })).toBe(true);
+        handles.push(handle);
+      }
+      release();
+      for (const handle of handles) await handle.result();
+      await vi.waitFor(() => expect(exits).toHaveLength(3));
+      await runOthers(workspace, 2);
+
+      await expect(runtime.getExec("kept-1")).rejects.toMatchObject({ code: "ENOENT" });
+      expect(await runtime.attachExec("kept-2")).toBe(true);
+      expect(await runtime.attachExec("kept-3")).toBe(true);
+    });
+
+    it("gives a same-call exec tool a kept run's whole result, as reading it live would", async () => {
+      const printed = `${"line of output\n".repeat(10_000)}done\n`;
+      const { workspace, exits, release } = await detachedWorkspace({ answer: 42 }, true, 8, {
+        maxRetainedExecutions: 1,
+        retentionMs: 1,
+        stdout: printed,
+      });
+      const { runtime } = workspace;
+      const handle = await runtime.exec("export default null", { id: "kept-tool" });
+      expect(await runtime.detachExec(handle.id, { keepUntilAttached: true })).toBe(true);
+      release();
+      await vi.waitFor(() => expect(exits).toHaveLength(1));
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      await runOthers(workspace, 2);
+
+      // A host that makes the same call again reads the run it detached.
+      const reattaching: ExecWorkspaceLike = {
+        runtime: {
+          exec: (_command, options) =>
+            runtime.getExec("kept-tool", {
+              encoding: "utf8",
+              backend: options.backend,
+              output: options.output,
+            }),
+          pending: () => runtime.pending(),
+          detachExec: (id, options) => runtime.detachExec(id, options),
+          attachExec: (id, options) => runtime.attachExec(id, options),
+          backends: () => runtime.backends(),
+        },
+      };
+      const tool = defineExec({ workspace: reattaching, detach: { reattach: "same-call" } });
+      let reply: Record<string, unknown> | undefined;
+      for await (const output of tool.execute({ command: "export default null" })) {
+        reply = output as Record<string, unknown>;
+      }
+      expect(reply).toMatchObject({ exitCode: 0, result: { answer: 42 } });
+      expect(reply).not.toHaveProperty("status");
+      const stdout = String(reply?.stdout);
+      expect(stdout).toContain("done\n");
+      const path = /\/workspace\/\.output\/[^\s)]+\.stdout\.log/.exec(stdout)?.[0];
+      expect(path).toBeDefined();
+      expect(await workspace.fs.readFile(path ?? "", "utf8")).toBe(printed);
+    });
+
+    it("takes back an exec nothing detached without changing anything", async () => {
+      const { workspace, exits, release } = await detachedWorkspace(null);
+
+      const handle = await workspace.runtime.exec("export default null");
+      expect(await workspace.runtime.attachExec(handle.id)).toBe(true);
+      release();
+      await handle.result();
+      // Its exit went to whoever read it, as it always would have.
+      expect(await workspace.runtime.attachExec(handle.id)).toBe(true);
+      expect(exits).toEqual([]);
+      await expect(workspace.runtime.attachExec("missing")).rejects.toMatchObject({
+        code: "ENOENT",
+      });
+    });
+
     it("refuses to detach without onDetachedExit", async () => {
       const { workspace, release } = await detachedWorkspace(null, false);
 
       const handle = await workspace.runtime.exec("export default null");
 
       await expect(workspace.runtime.detachExec(handle.id)).rejects.toThrow(/onDetachedExit/);
+      await expect(workspace.runtime.attachExec(handle.id)).rejects.toThrow(/onDetachedExit/);
       expect(workspace.runtime.backends()[0]?.detachable).toBe(false);
       release();
       await handle.result();
@@ -1208,8 +1534,10 @@ describe("CodemodeBackend", () => {
     });
     await handle.exec({ id: "subscribers", source: "export default 1" });
     await handle.getExec({ id: "subscribers", after: "tail" });
-    const rejected = await handle.getExec({ id: "subscribers", after: "tail" });
-    await expect(rejected.events.getReader().read()).rejects.toMatchObject({ code: "EEXEC_BUSY" });
+    // Refused before it hands out a handle, so nobody takes a run back for a read that can't work.
+    await expect(handle.getExec({ id: "subscribers", after: "tail" })).rejects.toMatchObject({
+      code: "EEXEC_BUSY",
+    });
     await handle.close();
   });
 
@@ -1307,6 +1635,54 @@ describe("CodemodeBackend", () => {
     expect(backend.description).toContain("- `codemode:weather`: exports `forecast`, `alerts`.");
     expect(backend.description).toContain("- `codemode:described`: Does a thing.");
     expect(backend.description).toContain("- `codemode:plain`: a host module.");
+  });
+
+  it("describes a source module by the description it's given", () => {
+    const backend = new CodemodeBackend({
+      loader: throwingLoader("must not load"),
+      modules: {
+        lib: { source: "export const x = 1;", description: "Helpers for dates." },
+        "codemode:facade": { source: "export const y = 1;", description: "The jobs API." },
+        plain: { source: "export const z = 1;" },
+        "codemode:plain": { source: "export const z = 1;" },
+      },
+    });
+
+    expect(backend.description).toContain("- `lib`: Helpers for dates.");
+    expect(backend.description).toContain("- `codemode:facade`: The jobs API.");
+    expect(backend.description).toContain("- `plain`: a bundled library.");
+    expect(backend.description).toContain("- `codemode:plain`: a library the host provides.");
+  });
+
+  it("refuses a source module whose description isn't a string", () => {
+    expect(
+      () =>
+        new CodemodeBackend({
+          loader: throwingLoader("must not load"),
+          modules: { lib: { source: "export const x = 1;", description: 42 as never } },
+        }),
+    ).toThrow('Module "lib" description must be a string.');
+  });
+
+  it("refuses source given with keys other than source and description", () => {
+    expect(
+      () =>
+        new CodemodeBackend({
+          loader: throwingLoader("must not load"),
+          modules: {
+            lib: { source: "export const x = 1;", run: async () => null } as never,
+          },
+        }),
+    ).toThrow('Module "lib" is source, so it can only have "source" and "description", not "run".');
+  });
+
+  it("keeps an object of functions with a source function a host module", () => {
+    const backend = new CodemodeBackend({
+      loader: throwingLoader("must not load"),
+      modules: { "codemode:repo": { source: () => null, description: () => null } },
+    });
+
+    expect(backend.description).toContain("- `codemode:repo`: exports `source`, `description`.");
   });
 
   it("lists the Node.js built-ins code can import", () => {
@@ -2260,6 +2636,159 @@ describe("CodemodeBackend", () => {
       );
     });
 
+    it("serves a source module given with a description as it serves source text", async () => {
+      const load = completingLoader();
+      const workspace = new Workspace({
+        storage: new SQLiteTestStorage(),
+        backends: [
+          new CodemodeBackend({
+            loader: { load },
+            modules: {
+              facade: {
+                source: `import { run } from "codemode:echo"; export { run };`,
+                description: "Runs things.",
+              },
+              "codemode:echo": { run: async () => null },
+            },
+          }),
+        ],
+      });
+      await workspace.fs.mkdir("/workspace", { recursive: true });
+
+      const execution = await workspace.runtime.exec(`import "facade"; export default 1;`);
+      await expect(execution.result()).resolves.toMatchObject({ status: "completed" });
+
+      const modules = load.mock.calls[0]?.[0].modules ?? {};
+      expect(source(modules["__modules__/facade"])).toBe(
+        `import { run } from "./codemode:echo"; export { run };`,
+      );
+    });
+
+    describe("error classes", () => {
+      const ToolError = codemodeError("ToolError", { props: ["code"] });
+
+      async function modulesFor(modules: Record<string, WorkspaceModule>, code: string) {
+        const load = completingLoader();
+        const workspace = new Workspace({
+          storage: new SQLiteTestStorage(),
+          backends: [new CodemodeBackend({ loader: { load }, modules })],
+        });
+        await workspace.fs.mkdir("/workspace", { recursive: true });
+        const execution = await workspace.runtime.exec(code);
+        await expect(execution.result()).resolves.toMatchObject({ status: "completed" });
+        return load.mock.calls[0]?.[0].modules ?? {};
+      }
+
+      it("makes a codemode module's error classes in the isolate, not host calls", async () => {
+        const modules = await modulesFor(
+          {
+            "codemode:agent": createCodemodeModule().module({
+              help: async () => "help",
+              ToolError,
+            }),
+          },
+          `import { help, ToolError } from "codemode:agent"; export default 1;`,
+        );
+
+        const agent = source(modules["__modules__/codemode:agent"]) ?? "";
+        expect(agent).toContain(`import { call, errorClass } from "../workspace-capabilities.js";`);
+        expect(agent).toContain(`const fn1 = errorClass("ToolError", ["code"]);`);
+        expect(agent).toContain("export { fn0 as help, fn1 as ToolError };");
+        expect(agent).not.toContain(`"ToolError", args`);
+      });
+
+      it("marks error classes in a codemode module's default description", () => {
+        const backend = new CodemodeBackend({
+          loader: throwingLoader("must not load"),
+          modules: {
+            "codemode:agent": createCodemodeModule().module({ help: async () => null, ToolError }),
+          },
+        });
+        expect(backend.description).toContain(
+          "- `codemode:agent`: exports `help`, `ToolError` (an error class).",
+        );
+      });
+
+      it("makes a host module without error classes as before", async () => {
+        const modules = await modulesFor(
+          {
+            "codemode:echo": { run: async () => null },
+            "codemode:jobs": createCodemodeModule().module({ start: async () => null }),
+          },
+          `import "codemode:echo"; import "codemode:jobs"; export default 1;`,
+        );
+
+        expect(source(modules["__modules__/codemode:echo"])).toBe(`
+    import { call } from "../workspace-capabilities.js";
+    const fn0 = (...args) => call("host/codemode:echo", "run", args);
+    export { fn0 as run };
+  `);
+        expect(source(modules["__modules__/codemode:jobs"])).toBe(`
+    import { call } from "../workspace-capabilities.js";
+    const fn0 = (...args) => call("host/codemode:jobs", "start", args);
+    export { fn0 as start };
+  `);
+      });
+
+      it("accepts one class exported from two modules", () => {
+        expect(
+          () =>
+            new CodemodeBackend({
+              loader: throwingLoader("must not load"),
+              modules: {
+                "codemode:a": createCodemodeModule().module({ a: async () => null, ToolError }),
+                "codemode:b": createCodemodeModule().module({ b: async () => null, ToolError }),
+              },
+            }),
+        ).not.toThrow();
+      });
+
+      it("refuses two error classes with the same name", () => {
+        const Other = codemodeError("ToolError");
+        expect(
+          () =>
+            new CodemodeBackend({
+              loader: throwingLoader("must not load"),
+              modules: {
+                "codemode:a": createCodemodeModule().module({ a: async () => null, ToolError }),
+                "codemode:b": createCodemodeModule().module({ ToolError: Other }),
+              },
+            }),
+        ).toThrow(
+          'Host module "codemode:b" exports an error class named "ToolError", and another module exports a different one. Declare each error class once and export that one.',
+        );
+      });
+
+      it("refuses an error class in an object of functions", () => {
+        expect(
+          () =>
+            new CodemodeBackend({
+              loader: throwingLoader("must not load"),
+              modules: { "codemode:tools": { run: async () => null, ToolError } as never },
+            }),
+        ).toThrow(
+          'Host module "codemode:tools" exports the error class "ToolError". Only a module made with createCodemodeModule() can export one.',
+        );
+      });
+
+      it("refuses an error class from a factory when the backend connects", async () => {
+        const workspace = new Workspace({
+          storage: new SQLiteTestStorage(),
+          backends: [
+            new CodemodeBackend({
+              loader: throwingLoader("must not load"),
+              modules: {
+                "codemode:tools": (() => ({ run: async () => null, ToolError })) as never,
+              },
+            }),
+          ],
+        });
+        await expect(workspace.runtime.exec("export default 1;")).rejects.toThrow(
+          'Host module "codemode:tools" exports the error class "ToolError".',
+        );
+      });
+    });
+
     describe("with a scheme", () => {
       async function workspaceWith(
         load: WorkspaceRuntimeLoader["load"],
@@ -2454,6 +2983,129 @@ describe("CodemodeBackend", () => {
             () => new CodemodeBackend({ loader: throwingLoader("must not load"), scheme }),
           ).not.toThrow();
         }
+      });
+
+      describe("root module", () => {
+        it("serves a codemode module named the scheme itself", async () => {
+          const called: string[] = [];
+          const load = callingLoader(["host/agent.help", "host/agent:tools.run"]);
+          const workspace = await workspaceWith(load, {
+            agent: createCodemodeModule({ description: "The agent's own API." }).module({
+              help: async () => void called.push("help"),
+            }),
+            "agent:tools": { run: async () => void called.push("tools") },
+          });
+
+          const execution = await workspace.runtime.exec(
+            `import { help } from "agent"; import { run } from "agent:tools"; export default [help, run].length;`,
+          );
+          await expect(execution.result()).resolves.toMatchObject({ status: "completed" });
+
+          expect(called).toEqual(["help", "tools"]);
+          const modules = load.mock.calls[0]?.[0].modules ?? {};
+          expect(Object.keys(modules).filter((name) => name.startsWith("__modules__/"))).toEqual([
+            "__modules__/agent:tools",
+            "__modules__/agent",
+          ]);
+          expect(source(modules["workspace/__workspace_entry__.js"])).toBe(
+            `import { help } from "../__modules__/agent"; import { run } from "../__modules__/agent:tools"; export default [help, run].length;`,
+          );
+        });
+
+        it("serves an object of functions or a factory as the root", async () => {
+          for (const root of [
+            { help: async () => "help" },
+            () => ({ help: async () => "help" }),
+          ] as const) {
+            const load = callingLoader(["host/agent.help"]);
+            const workspace = await workspaceWith(load, { agent: root });
+            const execution = await workspace.runtime.exec(
+              `import { help } from "agent"; export default typeof help;`,
+            );
+            await expect(execution.result()).resolves.toMatchObject({ status: "completed" });
+          }
+        });
+
+        it("describes the root module like any other", () => {
+          const backend = new CodemodeBackend({
+            loader: throwingLoader("must not load"),
+            scheme: "agent",
+            modules: {
+              agent: createCodemodeModule({ description: "The agent's own API." }).module({
+                help: async () => null,
+              }),
+            },
+          });
+          expect(backend.description).toContain("- `agent`: The agent's own API.");
+        });
+
+        it("is named codemode under the default scheme", async () => {
+          const load = completingLoader();
+          const workspace = new Workspace({
+            storage: new SQLiteTestStorage(),
+            backends: [
+              new CodemodeBackend({
+                loader: { load },
+                modules: { codemode: { help: async () => null } },
+              }),
+            ],
+          });
+          await workspace.fs.mkdir("/workspace", { recursive: true });
+          const execution = await workspace.runtime.exec(
+            `import { help } from "codemode"; export default typeof help;`,
+          );
+          await expect(execution.result()).resolves.toMatchObject({ status: "completed" });
+          const modules = load.mock.calls[0]?.[0].modules ?? {};
+          expect(Object.keys(modules)).toContain("__modules__/codemode");
+        });
+
+        it("can be imported by source under its scheme", async () => {
+          const load = completingLoader();
+          const workspace = await workspaceWith(load, {
+            agent: { help: async () => null },
+            "agent:facade": `import { help } from "agent"; export const facade = { help };`,
+          });
+          const execution = await workspace.runtime.exec(
+            `import { facade } from "agent:facade"; export default typeof facade.help;`,
+          );
+          await expect(execution.result()).resolves.toMatchObject({ status: "completed" });
+          const modules = load.mock.calls[0]?.[0].modules ?? {};
+          expect(source(modules["__modules__/agent:facade"])).toBe(
+            `import { help } from "./agent"; export const facade = { help };`,
+          );
+        });
+
+        it("refuses source that imports a root module that isn't configured", async () => {
+          const load = vi.fn<WorkspaceRuntimeLoader["load"]>();
+          const workspace = await workspaceWith(load, { lib: `import "agent";` });
+          await expect(workspace.runtime.exec(`import "lib"; export default 1;`)).rejects.toThrow(
+            `Configured module "lib" imports "agent", which is not configured.`,
+          );
+          expect(load).not.toHaveBeenCalled();
+        });
+
+        it("keeps source named the scheme itself a bundled library", () => {
+          const backend = new CodemodeBackend({
+            loader: throwingLoader("must not load"),
+            scheme: "agent",
+            modules: { agent: "export const help = () => null;" },
+          });
+          expect(backend.description).toContain("- `agent`: a bundled library.");
+        });
+
+        it.each(["agent:", "agentx", "agent-tools", "Agent", "agent:a/b"])(
+          "still refuses the host module %j",
+          (specifier) => {
+            expect(
+              () =>
+                new CodemodeBackend({
+                  loader: throwingLoader("must not load"),
+                  scheme: "agent",
+                  modules: { [specifier]: { help: async () => null } },
+                }),
+            ).toThrow(`Host module ${JSON.stringify(specifier)} must use a simple agent:* name`);
+          },
+        );
       });
     });
   });
@@ -2681,6 +3333,87 @@ describe("CodemodeBackend interrupted executions", () => {
     await first.close();
   });
 
+  // v1's Server has a Client in `$`. v2 adds a field before it, and is built with another name.
+  function serverModule(version: 1 | 2, name: string) {
+    const tools = createCodemodeModule();
+    const Client = tools.define("Client", (state: { name: string }) => ({
+      describe: async () => `client of ${state.name}`,
+    }));
+    const Resources = tools.define("Resources", (state: { name: string }) => ({
+      describe: async () => `resources of ${state.name}`,
+    }));
+    const Server = tools.define("Server", (state: { name: string }) =>
+      version === 1
+        ? { $: field(Client(state)) }
+        : { resources: field(Resources(state)), $: field(Client(state)) },
+    );
+    return { "codemode:tools": tools.module({ github: Server({ name }) }) };
+  }
+
+  // A loader whose runs call the `$` of codemode:tools' github, as the source the run started
+  // with describes it, then hang.
+  function describing(seen: unknown[]) {
+    return {
+      load() {
+        return {
+          getEntrypoint() {
+            return {
+              async evaluate(
+                _input: unknown,
+                host: { call(name: string, args: unknown[]): Promise<{ result?: unknown }> },
+              ) {
+                seen.push(
+                  (await host.call("host/codemode:tools#export-github:0/$.describe", [])).result,
+                );
+                await new Promise<void>(() => undefined);
+              },
+            };
+          },
+        };
+      },
+    };
+  }
+
+  async function startOn(storage: SQLiteTestStorage, modules: Record<string, CodemodeModule>) {
+    const workspace = open(storage, { modules });
+    await workspace.fs.mkdir("/workspace", { recursive: true });
+    await workspace.runtime.exec("export default 1", {
+      backend: "codemode",
+      id: "run",
+      onInterrupt: "replay",
+    });
+    return workspace;
+  }
+
+  it("resumes a run with the exported objects it started with, after a deploy changes them", async () => {
+    const storage = new SQLiteTestStorage();
+    const first = await startOn(storage, serverModule(1, "started"));
+    const seen: unknown[] = [];
+    const later = open(storage, { loader: describing(seen), modules: serverModule(2, "deployed") });
+    await later.runtime.recover();
+    await vi.waitFor(() => expect(seen).toHaveLength(1));
+    expect(seen).toEqual(["client of started"]);
+    await later.close();
+    await first.close();
+  });
+
+  it("resumes a run saved without its exported objects with the backend's own", async () => {
+    const storage = new SQLiteTestStorage();
+    const first = await startOn(storage, serverModule(1, "started"));
+    const db = new Database(storage);
+    const saved = loadResume(db, "codemode", "run");
+    if (saved === undefined) throw new Error("expected a saved run");
+    const { exports: _exports, ...start } = saved.start;
+    saveResume(db, "codemode", "run", saved.policy, start as ResumeStart);
+    const seen: unknown[] = [];
+    const later = open(storage, { loader: describing(seen), modules: serverModule(2, "deployed") });
+    await later.runtime.recover();
+    await vi.waitFor(() => expect(seen).toHaveLength(1));
+    expect(seen).toEqual(["client of deployed"]);
+    await later.close();
+    await first.close();
+  });
+
   it("resumes a run saved without metadata, with none", async () => {
     const storage = new SQLiteTestStorage();
     const first = await interrupt(storage);
@@ -2720,7 +3453,7 @@ describe("CodemodeBackend interrupted executions", () => {
     // The code the runtime loads into the isolate changed. If a run that
     // started on the old code could replay differently on the new code,
     // bump REPLAY_VERSION in journal.ts. Either way, update this digest.
-    expect(fingerprint(runtimeCode("main.js", 1024, 1024))).toBe("v1:02b4mqtxuma0ly5rq9ltp5:57424");
+    expect(fingerprint(runtimeCode("main.js", 1024, 1024))).toBe("v1:1hzu8k6itrx0m95wucw2w0:66488");
   });
 
   it("fails a run when the runtime changed under it", async () => {
@@ -2956,6 +3689,29 @@ describe("CodemodeBackend scoped contexts", () => {
       if (end.reason !== "paused") for (const text of texts) end.log(text);
     });
   }
+
+  it("serves a codemode module made by an older copy of the package", async () => {
+    // What createCodemodeModule() made before modules could export objects and error
+    // classes: the same registered symbols, and a definition without either.
+    const older = {
+      exports: Object.freeze(["run"]),
+      [Symbol.for("@cloudflare/computer/codemode-module")]: true,
+      [Symbol.for("@cloudflare/computer/codemode-module-definition")]: {
+        owner: {},
+        functions: { run: async () => "ran" },
+        kinds: new Map(),
+        contexts: [],
+      },
+    } as unknown as WorkspaceModule;
+    const responses: unknown[] = [];
+    const workspace = open(
+      { calls: ["host/codemode:test.run"], responses },
+      { "codemode:test": older },
+    );
+
+    expect((await (await start(workspace)).result()).exitCode).toBe(0);
+    expect(responses).toEqual([expect.objectContaining({ result: "ran" })]);
+  });
 
   it("keeps what an instance logs whole when it fits the run's output limit", async () => {
     const workspace = open(

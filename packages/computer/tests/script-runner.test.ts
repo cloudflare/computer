@@ -761,6 +761,28 @@ describe("WorkspaceRuntime", () => {
     });
   });
 
+  it("imports the root module by the scheme's own name", async () => {
+    const response = await runtime({
+      source: `
+        import { greet, ToolError } from "codemode";
+        import { failTool, ToolError as AgentError } from "codemode:test-agent";
+        export default async () => {
+          const greeter = await greet("root");
+          let error;
+          try { await failTool(); } catch (caught) { error = caught; }
+          return { said: await greeter.say(), same: ToolError === AgentError, tool: error instanceof ToolError };
+        };
+      `,
+      cwd: "/workspace",
+    });
+    const text = await response.text();
+    expect(response.status, text).toBe(200);
+    expect(JSON.parse(text).result).toMatchObject({
+      status: "completed",
+      value: { said: "hello root", same: true, tool: true },
+    });
+  });
+
   it("exposes only the functions a host module declares", async () => {
     const response = await runtime({
       source: `
@@ -778,6 +800,8 @@ describe("WorkspaceRuntime", () => {
       "echo",
       "execution",
       "executionGate",
+      "failNamed",
+      "failTool",
       "gate",
       "hold",
       "invalidResult",
@@ -1896,6 +1920,64 @@ describe("durable executions", () => {
     expect(settled.stderr).toContain("interrupted when its Workspace runtime restarted");
   });
 
+  it("replays calls on exported objects and their fallbacks without making them again", async () => {
+    await start("durable-exports", {
+      source: `
+        import { gate } from "codemode:test-host";
+        import { main } from "codemode:test-objects";
+        export default async function () {
+          const before = [await main.ping(), await main.list_issues({ page: 1 })];
+          await gate();
+          return { before, after: await main["files.read"]("x") };
+        }
+      `,
+      onInterrupt: "replay",
+    });
+    expect(await result("durable-exports")).toMatchObject({
+      status: "completed",
+      value: {
+        before: ["pong main", { tool: "list_issues", args: [{ page: 1 }] }],
+        after: { tool: "files.read", args: ["x"] },
+      },
+    });
+    expect(await calls()).toEqual({
+      "ping main": 1,
+      "tool main.list_issues": 1,
+      gate: 2,
+      "tool main.files.read": 1,
+    });
+  });
+
+  it("continues an iterator from its last journaled page after a restart", async () => {
+    await start("durable-pages", {
+      source: `
+        import { gate } from "codemode:test-host";
+        import { main } from "codemode:test-objects";
+        export default async function () {
+          const pages = main.list_issues.pages({});
+          const first = await pages.next();
+          await gate();
+          const rest = [];
+          for await (const page of pages) rest.push(page.cursor);
+          return { first: first.value.cursor, rest };
+        }
+      `,
+      onInterrupt: "replay",
+    });
+    expect(await result("durable-pages")).toMatchObject({
+      status: "completed",
+      value: { first: 0, rest: [1, 2] },
+    });
+    // The first page came from the journal after the restart, and the rest were read live from
+    // the state it carried, so each page was read once.
+    expect(await calls()).toEqual({
+      "page main.list_issues 0": 1,
+      gate: 2,
+      "page main.list_issues 1": 1,
+      "page main.list_issues 2": 1,
+    });
+  });
+
   it("resumes runs when the host calls recover", async () => {
     await start("durable-recover", { source, onInterrupt: "replay" });
     await SELF.fetch("https://example.test/durable-recover", { method: "POST" });
@@ -1915,6 +1997,7 @@ describe("interrupts", () => {
     payload: unknown;
     since: number;
     metadata: Record<string, string>;
+    paused: boolean;
   };
 
   async function start(id: string, source: string, options: Record<string, unknown> = {}) {
@@ -1941,18 +2024,18 @@ describe("interrupts", () => {
     throw new Error(`no call of ${id} is waiting`);
   }
 
-  async function respond(id: string, callId: string, value: unknown) {
+  async function respond(id: string, callId: string, value: unknown, backend?: string) {
     const response = await SELF.fetch("https://example.test/interrupt-respond", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ id, callId, value }),
+      body: JSON.stringify({ id, callId, value, backend }),
     });
     return (await response.json()) as { ok: boolean; code?: string };
   }
 
-  async function result(id: string) {
+  async function result(id: string, backend = "codemode") {
     const response = await SELF.fetch(
-      `https://example.test/runtime-get?id=${encodeURIComponent(id)}`,
+      `https://example.test/runtime-get?id=${encodeURIComponent(id)}&backend=${backend}`,
     );
     return (await response.json()) as {
       status: string;
@@ -1968,6 +2051,18 @@ describe("interrupts", () => {
       number
     >;
   }
+
+  // The calls the host made into a run's Dynamic Workers, on the watched backend, and whether
+  // each has ended.
+  async function evaluations(id: string) {
+    const response = await SELF.fetch(
+      `https://example.test/evaluations?run=${encodeURIComponent(id)}`,
+    );
+    return ((await response.json()) as Array<{ ended: boolean }>).map((call) => call.ended);
+  }
+
+  // Starts a run on the watched backend, which notes its calls into Dynamic Workers.
+  const watched = (id: string) => ({ backend: "codemode-watched", env: { RUN: id } });
 
   const approval = `
     import { approve, tick } from "codemode:test-host";
@@ -2201,6 +2296,38 @@ describe("interrupts", () => {
     expect(disposals).toEqual(["dispose build/main paused", "dispose build/main completed"]);
   });
 
+  it("doesn't dispose an object again when the released isolate lets go of it", async () => {
+    await start(
+      "objects-using",
+      `
+        import { approve } from "codemode:test-host";
+        import { createJob } from "codemode:test-jobs";
+        export default async function () {
+          const job = await createJob("build");
+          await using run = await job.start("main");
+          await approve("deploy");
+          return await run.wait();
+        }
+      `,
+      watched("objects-using"),
+    );
+    const call = await waitingCall("objects-using");
+    // The released isolate's wait fails, so its `await using` lets go of the object.
+    await vi.waitFor(async () => expect(await evaluations("objects-using")).toEqual([true]), {
+      timeout: 2000,
+    });
+    await respond("objects-using", call.callId, { ok: true });
+    expect(await result("objects-using", "codemode-watched")).toMatchObject({
+      status: "completed",
+      value: { id: "build/main", status: "done" },
+    });
+    // Closed once when the run paused, and once by the resumed run's `await using`.
+    const disposals = (await sessionEvents("objects-using")).filter((event) =>
+      event.startsWith("dispose"),
+    );
+    expect(disposals).toEqual(["dispose build/main paused", "dispose build/main disposed"]);
+  });
+
   it("replays a stream read before a wait, and streams the rest live after it", async () => {
     await start(
       "members-wait",
@@ -2321,6 +2448,181 @@ describe("interrupts", () => {
       },
     });
     expect(await calls()).toMatchObject({ richer: 1, failRich: 1 });
+  });
+
+  it("rebuilds declared error classes from any module, live and on replay", async () => {
+    await start(
+      "objects-error-classes",
+      `
+        import { approve, failTool as hostFail, failNamed as hostNamed } from "codemode:test-host";
+        import { failTool, failNamed, ToolError } from "codemode:test-agent";
+        import { failTool as toolsFail, ToolError as ToolsError } from "codemode:test-tools";
+        const caught = async (call) => { try { await call(); } catch (error) { return error; } };
+        const describe = (error) => ({
+          tool: error instanceof ToolError,
+          tools: error instanceof ToolsError,
+          error: error instanceof Error,
+          name: error.name,
+          message: error.message,
+          code: error.code,
+          actionId: error.actionId,
+          keys: Object.keys(error),
+          constructor: error.constructor === ToolError,
+        });
+        export default async function () {
+          const before = await caught(failTool);
+          await approve("deploy");
+          const made = new ToolError("made here", { code: "local", other: 1 });
+          return {
+            same: ToolError === ToolsError,
+            agent: describe(before),
+            tools: describe(await caught(toolsFail)),
+            host: describe(await caught(hostFail)),
+            named: describe(await caught(failNamed)),
+            hostNamed: describe(await caught(hostNamed)),
+            made: describe(made),
+            string: String(made),
+          };
+        }
+      `,
+    );
+    const call = await waitingCall("objects-error-classes");
+    await respond("objects-error-classes", call.callId, { ok: true });
+    const declared = { tool: true, tools: true, error: true, name: "ToolError", constructor: true };
+    // The second scope replays the first failTool from the journal.
+    expect(await result("objects-error-classes")).toMatchObject({
+      status: "completed",
+      value: {
+        same: true,
+        agent: {
+          ...declared,
+          message: "owner is required",
+          code: "failed",
+          actionId: "a1",
+          keys: ["code", "actionId"],
+        },
+        tools: { ...declared, message: "denied", code: "denied", keys: ["code"] },
+        host: { ...declared, message: "from a host module", code: "host", keys: ["code"] },
+        // An undeclared error is as it was: a codemode module's keeps its own name, a plain
+        // host module's keeps its message and code.
+        named: {
+          tool: false,
+          error: true,
+          name: "ToolError",
+          code: "failed",
+          keys: ["name", "code"],
+          constructor: false,
+        },
+        hostNamed: {
+          tool: false,
+          error: true,
+          name: "Error",
+          code: "failed",
+          keys: ["code"],
+          constructor: false,
+        },
+        made: { ...declared, message: "made here", code: "local", keys: ["code"] },
+        string: "ToolError: made here",
+      },
+    });
+    expect(await calls()).toMatchObject({ "agent failTool": 1 });
+  });
+
+  // The interface codemode modules are meant to build, under scheme "agent": a root module with
+  // functions, an object whose \`list\` is callable, and an error class, beside a tools module
+  // whose server answers any tool. The run waits mid-iteration, so its second scope replays
+  // every call before the wait from the journal, then carries on live.
+  it("serves the agent interface from host modules alone, across a replay", async () => {
+    await start(
+      "agent-interface",
+      `
+        import { help, search, resources, ToolError } from "agent";
+        import { github } from "agent:tools";
+        import { approve } from "agent:host";
+        export default async function () {
+          const issue = await github.get_issue({ owner: "cloudflare", issue_number: 1 });
+          const dotted = await github["files.read"]({ path: "README.md" });
+          const raw = await github.list_issues.raw({ owner: "cloudflare" });
+          const all = await github.list_issues.all({ owner: "cloudflare" });
+          const docs = await github.$.describe("list_issues");
+          const pages = [];
+          for await (const page of github.list_issues.pages({ owner: "cloudflare" })) {
+            pages.push(page.items);
+            if (pages.length === 1) await approve("keep paging");
+            if (pages.length === 2) break;
+          }
+          let failure;
+          try {
+            await github.create_issue({});
+          } catch (error) {
+            failure = { tool: error instanceof ToolError, error: error instanceof Error, name: error.name, message: error.message, code: error.code, server: error.server };
+          }
+          return {
+            help: await help(),
+            found: await search("issues"),
+            page: await resources.list(),
+            every: await resources.list.all(),
+            types: [typeof github.list_issues, typeof resources.list, typeof github.$.describe],
+            issue, dotted, raw, all, docs, pages, failure,
+          };
+        }
+      `,
+      { backend: "agent" },
+    );
+    const call = await waitingCall("agent-interface");
+    expect(await respond("agent-interface", call.callId, { ok: true }, "agent")).toEqual({
+      ok: true,
+    });
+    const response = await SELF.fetch(
+      "https://example.test/runtime-get?id=agent-interface&backend=agent",
+    );
+    expect(await response.json()).toMatchObject({
+      status: "completed",
+      value: {
+        help: "Call tools as server.tool(args).",
+        found: [{ server: "github", tool: "list_issues", words: "issues" }],
+        page: { items: ["r1"], next: "c1" },
+        every: ["r1", "r2"],
+        types: ["function", "function", "function"],
+        issue: { tool: "get_issue", args: { owner: "cloudflare", issue_number: 1 } },
+        dotted: { tool: "files.read", args: { path: "README.md" } },
+        raw: { content: [{ type: "text", text: "list_issues" }] },
+        all: { items: [1, 2, 3, 4, 5, 6] },
+        docs: "github.list_issues",
+        pages: [
+          [1, 2],
+          [3, 4],
+        ],
+        failure: {
+          tool: true,
+          error: true,
+          name: "ToolError",
+          message: "github.create_issue: owner is required",
+          code: "failed",
+          server: "github",
+        },
+      },
+    });
+    // Each call ran once: the second scope answered those before the wait from the journal.
+    // Only the call that waited ran again, to take its answer.
+    // The break closed the iterator at the page after the last one read.
+    expect(await calls()).toEqual({
+      "agent ask:keep paging": 2,
+      "agent answered:keep paging": 1,
+      "agent call github.get_issue": 1,
+      "agent call github.files.read": 1,
+      "agent raw github.list_issues": 1,
+      "agent all github.list_issues": 1,
+      "agent describe github": 1,
+      "agent page github.list_issues 0": 1,
+      "agent page github.list_issues 1": 1,
+      "agent close github.list_issues 2": 1,
+      "agent call github.create_issue": 1,
+      "agent help": 1,
+      "agent search": 1,
+      "agent resources.list": 1,
+      "agent resources.list.all": 1,
+    });
   });
 
   it("refuses a callback to a codemode module in a replayable run", async () => {
@@ -2448,7 +2750,8 @@ describe("interrupts", () => {
     await respond("wait-notify", call.callId, { ok: true });
     expect(await result("wait-notify")).toMatchObject({ status: "completed" });
     const waits = await (await SELF.fetch("https://example.test/interrupt-waits")).json();
-    expect(waits).toEqual([call]);
+    // It had only started to pause when onWait heard about it.
+    expect(waits).toEqual([{ ...call, paused: false }]);
   });
 
   it("can be killed while it waits", async () => {
@@ -2459,6 +2762,406 @@ describe("interrupts", () => {
     expect(await pending("wait-kill")).toEqual([]);
     await expect(respond("wait-kill", call.callId, { ok: true })).resolves.toMatchObject({
       code: "ENOTWAITING",
+    });
+  });
+
+  type Pause = {
+    exec: { id: string; backend: string; metadata: Record<string, string>; waiting: Pending[] };
+    events: string[];
+    calls: Record<string, number>;
+    evaluations: boolean[];
+  };
+
+  // What onPaused heard about a run, with what the run had done by then.
+  async function pauses(id: string): Promise<Pause[]> {
+    const response = await SELF.fetch(
+      `https://example.test/interrupt-pauses?id=${encodeURIComponent(id)}`,
+    );
+    return (await response.json()) as Pause[];
+  }
+
+  it("tells onPaused once the call into the run's Dynamic Worker has ended", async () => {
+    await start("pause-evaluate", approval, watched("pause-evaluate"));
+    const call = await waitingCall("pause-evaluate");
+    await vi.waitFor(async () => expect(await pauses("pause-evaluate")).toHaveLength(1), {
+      timeout: 2000,
+    });
+    const [pause] = await pauses("pause-evaluate");
+    expect(pause?.evaluations).toEqual([true]);
+    await respond("pause-evaluate", call.callId, { ok: true });
+    expect(await result("pause-evaluate", "codemode-watched")).toMatchObject({
+      status: "completed",
+    });
+  });
+
+  it("tells onPaused once a waiting run's other calls have finished and its scope has closed", async () => {
+    await start(
+      "pause-hook",
+      `
+        import { approve, slowTick } from "codemode:test-host";
+        import { use } from "codemode:test-session";
+        export default async () => {
+          await use();
+          return Promise.all([slowTick(300, "slow"), approve("x")]);
+        };
+      `,
+      { metadata: { conversation: "c4" } },
+    );
+    const call = await waitingCall("pause-hook");
+    await vi.waitFor(async () => expect(await pauses("pause-hook")).toHaveLength(1), {
+      timeout: 2000,
+    });
+    const [pause] = await pauses("pause-hook");
+    expect(pause?.exec).toEqual({
+      id: "pause-hook",
+      backend: "codemode",
+      metadata: { conversation: "c4" },
+      waiting: [{ ...call, paused: true }],
+    });
+    // By then the call in flight had finished, and the scope had closed.
+    expect(pause?.calls).toMatchObject({ slow: 1 });
+    expect(pause?.events).toEqual(["start 1", "approve", "close paused 1", "closed 1"]);
+    await respond("pause-hook", call.callId, { ok: true });
+    expect(await result("pause-hook")).toMatchObject({ status: "completed" });
+    expect(await pauses("pause-hook")).toHaveLength(1);
+  });
+
+  it("tells onPaused only once a stream the run left open has finished cancelling", async () => {
+    await start(
+      "pause-stream",
+      `
+        import { approve } from "codemode:test-host";
+        import { slowStream } from "codemode:test-streams";
+        export default async () => {
+          const proc = await slowStream("out");
+          await proc.stdout.getReader().read();
+          return approve("x");
+        };
+      `,
+    );
+    const call = await waitingCall("pause-stream");
+    await vi.waitFor(async () => expect(await pauses("pause-stream")).toHaveLength(1), {
+      timeout: 2000,
+    });
+    const [pause] = await pauses("pause-stream");
+    expect(pause?.events).toEqual(["approve", "start cancel out", "end cancel out"]);
+    expect(await pending("pause-stream")).toMatchObject([{ paused: true }]);
+    await respond("pause-stream", call.callId, { ok: true });
+    expect(await result("pause-stream")).toMatchObject({ status: "completed" });
+  });
+
+  it("closes a paused run's scope while a stream it left open is still cancelling", async () => {
+    await start(
+      "pause-tapped",
+      `
+        import { approve } from "codemode:test-host";
+        import { tappedStream } from "codemode:test-streams";
+        export default async () => {
+          const proc = await tappedStream("out");
+          await proc.stdout.getReader().read();
+          return approve("x");
+        };
+      `,
+    );
+    const call = await waitingCall("pause-tapped");
+    await vi.waitFor(async () => expect(await pauses("pause-tapped")).toHaveLength(1), {
+      timeout: 2000,
+    });
+    const [pause] = await pauses("pause-tapped");
+    expect(pause?.events).toEqual([
+      "approve",
+      "start cancel out",
+      "close tap paused",
+      "end cancel out",
+    ]);
+    await respond("pause-tapped", call.callId, { ok: true });
+    expect(await result("pause-tapped")).toMatchObject({ status: "completed" });
+  });
+
+  it("tells onPaused only once an object the run let go of early has been disposed", async () => {
+    await start(
+      "pause-disposed",
+      `
+        import { approve } from "codemode:test-host";
+        import { slowDispose } from "codemode:test-streams";
+        export default async () => {
+          {
+            using thing = await slowDispose("thing");
+          }
+          return approve("x");
+        };
+      `,
+    );
+    const call = await waitingCall("pause-disposed");
+    await vi.waitFor(async () => expect(await pauses("pause-disposed")).toHaveLength(1), {
+      timeout: 2000,
+    });
+    const [pause] = await pauses("pause-disposed");
+    expect(pause?.events).toEqual([
+      "start dispose thing disposed",
+      "approve",
+      "end dispose thing disposed",
+    ]);
+    await respond("pause-disposed", call.callId, { ok: true });
+    expect(await result("pause-disposed")).toMatchObject({ status: "completed" });
+  });
+
+  it("says in pending() whether a waiting run has paused", async () => {
+    await start("pause-state", session, { metadata: { holdClose: "1" } });
+    const call = await waitingCall("pause-state");
+    // Its scope's close is held, so it hasn't paused yet.
+    await vi.waitFor(async () =>
+      expect(await sessionEvents("pause-state")).toContain("close paused 1"),
+    );
+    expect(call.paused).toBe(false);
+    expect(await pending("pause-state")).toMatchObject([{ callId: call.callId, paused: false }]);
+    expect(await pauses("pause-state")).toEqual([]);
+    await SELF.fetch("https://example.test/session-release?id=pause-state");
+    await vi.waitFor(async () =>
+      expect(await pending("pause-state")).toMatchObject([{ paused: true }]),
+    );
+    expect(await pauses("pause-state")).toHaveLength(1);
+    await respond("pause-state", call.callId, { ok: true });
+    expect(await result("pause-state")).toMatchObject({ status: "completed" });
+  });
+
+  it("says a run waiting across a restart is paused, without telling onPaused again", async () => {
+    await start("pause-restart", approval);
+    await vi.waitFor(async () =>
+      expect(await pending("pause-restart")).toMatchObject([{ paused: true }]),
+    );
+    await SELF.fetch("https://example.test/durable-restart", { method: "POST" });
+    const call = await waitingCall("pause-restart");
+    expect(call.paused).toBe(true);
+    expect(await pauses("pause-restart")).toHaveLength(1);
+    await respond("pause-restart", call.callId, { ok: true });
+    expect(await result("pause-restart")).toMatchObject({ status: "completed" });
+  });
+
+  it("tells onPaused nothing when the answer arrives before the run has paused", async () => {
+    await start(
+      "pause-early",
+      `
+        import { approve, slowTick } from "codemode:test-host";
+        export default async () => Promise.all([slowTick(1000, "early"), approve("x")]);
+      `,
+    );
+    const call = await waitingCall("pause-early");
+    expect(call.paused).toBe(false);
+    await respond("pause-early", call.callId, { ok: true });
+    expect(await result("pause-early")).toMatchObject({ status: "completed" });
+    expect(await pauses("pause-early")).toEqual([]);
+  });
+
+  it("tells onPaused each time a run pauses", async () => {
+    await start(
+      "pause-twice",
+      `
+        import { approve } from "codemode:test-host";
+        export default async () => (await Promise.all([approve("one"), approve("two")])).map((a) => a.v);
+      `,
+    );
+    const first = await waitingCall("pause-twice");
+    await vi.waitFor(async () => expect(await pauses("pause-twice")).toHaveLength(1));
+    await respond("pause-twice", first.callId, { v: "first" });
+    const second = await waitingCall("pause-twice", first.callId);
+    await vi.waitFor(async () => expect(await pauses("pause-twice")).toHaveLength(2));
+    expect((await pauses("pause-twice")).map((pause) => pause.exec.waiting)).toEqual([
+      [{ ...first, paused: true }],
+      [{ ...second, paused: true }],
+    ]);
+    await respond("pause-twice", second.callId, { v: "second" });
+    expect(await result("pause-twice")).toMatchObject({ status: "completed" });
+  });
+
+  // What onResumed heard about a run, with the session events it had made by then.
+  async function resumes(id: string) {
+    const response = await SELF.fetch(
+      `https://example.test/interrupt-resumes?id=${encodeURIComponent(id)}`,
+    );
+    return (await response.json()) as Array<{
+      exec: { id: string; backend: string; metadata: Record<string, string> };
+      events: string[];
+    }>;
+  }
+
+  it("tells onResumed when its answer starts a released run again", async () => {
+    await start("resume-hook", session, { metadata: { conversation: "c5" } });
+    const call = await waitingCall("resume-hook");
+    // Released: its scope has closed.
+    await vi.waitFor(async () => expect(await sessionEvents("resume-hook")).toContain("closed 1"));
+    expect(await resumes("resume-hook")).toEqual([]);
+    await respond("resume-hook", call.callId, { ok: true });
+    expect(await result("resume-hook")).toMatchObject({ status: "completed" });
+    // Heard before the resumed run made its first call.
+    expect(await resumes("resume-hook")).toEqual([
+      {
+        exec: { id: "resume-hook", backend: "codemode", metadata: { conversation: "c5" } },
+        events: ["start 1", "approve", "close paused 1", "closed 1"],
+      },
+    ]);
+  });
+
+  it("tells onResumed once, when the last of a run's waiting calls is answered", async () => {
+    await start(
+      "resume-last",
+      `
+        import { approveLater } from "codemode:test-host";
+        export default async () => Promise.all([approveLater("one"), approveLater("two")]);
+      `,
+    );
+    const first = await waitingCall("resume-last");
+    const second = await waitingCall("resume-last", first.callId);
+    await respond("resume-last", first.callId, 1);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(await resumes("resume-last")).toEqual([]);
+    await respond("resume-last", second.callId, 2);
+    expect(await result("resume-last")).toMatchObject({ status: "completed", value: [1, 2] });
+    expect(await resumes("resume-last")).toHaveLength(1);
+  });
+
+  it("tells onResumed when the answer arrived while the run was being released", async () => {
+    await start(
+      "resume-early",
+      `
+        import { approve, slowTick } from "codemode:test-host";
+        export default async () => Promise.all([slowTick(500, "early"), approve("x")]);
+      `,
+    );
+    const call = await waitingCall("resume-early");
+    await respond("resume-early", call.callId, { ok: true });
+    expect(await result("resume-early")).toMatchObject({ status: "completed" });
+    expect(await resumes("resume-early")).toHaveLength(1);
+  });
+
+  it("tells onResumed when a run waiting across a restart is answered", async () => {
+    await start("resume-restart", approval);
+    await waitingCall("resume-restart");
+    await SELF.fetch("https://example.test/durable-restart", { method: "POST" });
+    const call = await waitingCall("resume-restart");
+    expect(await resumes("resume-restart")).toEqual([]);
+    await respond("resume-restart", call.callId, { ok: true });
+    expect(await result("resume-restart")).toMatchObject({ status: "completed" });
+    expect(await resumes("resume-restart")).toHaveLength(1);
+  });
+
+  it("tells onResumed nothing when the answered run can't start again", async () => {
+    await start("resume-refused", approval);
+    const call = await waitingCall("resume-refused");
+    await SELF.fetch("https://example.test/refuse-loads?refuse=load");
+    try {
+      await respond("resume-refused", call.callId, { ok: true });
+      const settled = await result("resume-refused");
+      expect(settled.status).toBe("failed");
+      expect(settled.stderr).toContain("The loader refused the run.");
+    } finally {
+      await SELF.fetch("https://example.test/refuse-loads?refuse=");
+    }
+    expect(await resumes("resume-refused")).toEqual([]);
+  });
+
+  it("tells onResumed nothing when the answered run's isolate fails before it runs", async () => {
+    await start("resume-refused-evaluate", approval);
+    const call = await waitingCall("resume-refused-evaluate");
+    await SELF.fetch("https://example.test/refuse-loads?refuse=evaluate");
+    try {
+      await respond("resume-refused-evaluate", call.callId, { ok: true });
+      const settled = await result("resume-refused-evaluate");
+      expect(settled.status).toBe("failed");
+      expect(settled.stderr).toContain("The isolate refused the run.");
+    } finally {
+      await SELF.fetch("https://example.test/refuse-loads?refuse=");
+    }
+    expect(await resumes("resume-refused-evaluate")).toEqual([]);
+  });
+
+  it("tells onResumed when a restart cut short the release its answer arrived during", async () => {
+    await start("resume-restart-releasing", session, { metadata: { holdClose: "1" } });
+    const call = await waitingCall("resume-restart-releasing");
+    // Its scope's close is held, so it's still being released when the answer comes.
+    await vi.waitFor(async () =>
+      expect(await sessionEvents("resume-restart-releasing")).toContain("close paused 1"),
+    );
+    await respond("resume-restart-releasing", call.callId, { ok: true });
+    await SELF.fetch("https://example.test/durable-restart", { method: "POST" });
+    expect(await result("resume-restart-releasing")).toMatchObject({ status: "completed" });
+    expect(await resumes("resume-restart-releasing")).toHaveLength(1);
+  });
+
+  it("tells onResumed nothing about a run killed while it waits", async () => {
+    await start("resume-kill", approval);
+    await waitingCall("resume-kill");
+    await SELF.fetch("https://example.test/runtime-kill?id=resume-kill", { method: "POST" });
+    expect(await result("resume-kill")).toMatchObject({ status: "cancelled" });
+    expect(await resumes("resume-kill")).toEqual([]);
+  });
+
+  it("ends the call into its Dynamic Worker once it's released, and resumes with the answer", async () => {
+    await start("watch-release", approval, watched("watch-release"));
+    const call = await waitingCall("watch-release");
+    // Nothing is left open in the object while the run waits.
+    await vi.waitFor(async () => expect(await evaluations("watch-release")).toEqual([true]), {
+      timeout: 2000,
+    });
+    await respond("watch-release", call.callId, { ok: true });
+    expect(await result("watch-release", "codemode-watched")).toMatchObject({
+      status: "completed",
+      stdout: "before 1\nafter true\n",
+      value: { ok: true },
+    });
+    expect(await calls()).toEqual({ a: 1, "ask:deploy": 2, "answered:deploy": 1 });
+    expect(await evaluations("watch-release")).toEqual([true, true]);
+  });
+
+  it("ends the call into its Dynamic Worker when a call reached the host while it was released", async () => {
+    await start(
+      "watch-held",
+      `
+        import { approve } from "codemode:test-host";
+        export default async () => (await Promise.all([approve("one"), approve("two")])).map((a) => a.v);
+      `,
+      watched("watch-held"),
+    );
+    const first = await waitingCall("watch-held");
+    await vi.waitFor(async () => expect(await evaluations("watch-held")).toEqual([true]), {
+      timeout: 2000,
+    });
+    await respond("watch-held", first.callId, { v: "first" });
+    const second = await waitingCall("watch-held", first.callId);
+    await vi.waitFor(async () => expect(await evaluations("watch-held")).toEqual([true, true]), {
+      timeout: 2000,
+    });
+    await respond("watch-held", second.callId, { v: "second" });
+    expect(await result("watch-held", "codemode-watched")).toMatchObject({
+      status: "completed",
+      value: ["first", "second"],
+    });
+    expect(await calls()).toEqual({
+      "ask:one": 2,
+      "answered:one": 1,
+      "ask:two": 2,
+      "answered:two": 1,
+    });
+  });
+
+  it("ends the call into its Dynamic Worker when it's killed while it waits", async () => {
+    await start(
+      "watch-kill",
+      `
+        import { approve, slowTick } from "codemode:test-host";
+        // Killed while slowTick is in flight, so the run hasn't been released yet.
+        export default async () =>
+          Promise.all([slowTick(1000, "slow").catch(() => "stopped"), approve("x")]);
+      `,
+      watched("watch-kill"),
+    );
+    await waitingCall("watch-kill");
+    await SELF.fetch("https://example.test/runtime-kill?id=watch-kill&backend=codemode-watched", {
+      method: "POST",
+    });
+    expect(await result("watch-kill", "codemode-watched")).toMatchObject({ status: "cancelled" });
+    await vi.waitFor(async () => expect(await evaluations("watch-kill")).toEqual([true]), {
+      timeout: 2000,
     });
   });
 
@@ -2582,6 +3285,93 @@ describe("interrupts", () => {
     expect(await exited(reply.executionId)).toMatchObject([
       { status: "completed", result: { ok: true }, metadata: { conversation: "c3" } },
     ]);
+  });
+
+  it("lets the exec tool detach from a run only once it has paused", async () => {
+    const response = await SELF.fetch("https://example.test/exec-detached", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        source: `
+          import { approve, slowTick } from "codemode:test-host";
+          export default async () => Promise.all([slowTick(500, "slow-detach"), approve("x")]);
+        `,
+        metadata: {},
+      }),
+    });
+    const reply = (await response.json()) as { executionId: string; status: string };
+    expect(reply).toMatchObject({ status: "waiting" });
+    // The call in flight when the run started waiting had finished.
+    expect(await calls()).toMatchObject({ "slow-detach": 1 });
+    const call = await waitingCall(reply.executionId);
+    expect(call.paused).toBe(true);
+    await respond(reply.executionId, call.callId, { ok: true });
+    expect(await exited(reply.executionId)).toMatchObject([{ status: "completed" }]);
+  });
+
+  async function execReattaching(source: string, id: string, sameCall = false) {
+    const response = await SELF.fetch("https://example.test/exec-reattaching", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ source, id, sameCall }),
+    });
+    expect(response.status, await response.clone().text()).toBe(200);
+    return (await response.json()) as Record<string, unknown>;
+  }
+
+  // Goes on for a while after its answer, so the tool can come back before it ends.
+  const approvalThenWork = `
+    import { approve, wait } from "codemode:test-host";
+    export default async function () {
+      const answer = await approve("deploy");
+      await wait(500, "after-answer");
+      return answer;
+    }
+  `;
+
+  it("lets the exec tool come back to a paused run again and again", async () => {
+    // More times than a run has readers: each one lets go as it detaches.
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      expect(await execReattaching(approvalThenWork, "reattach")).toMatchObject({
+        executionId: "reattach",
+        status: "waiting",
+      });
+    }
+    const call = await waitingCall("reattach");
+    await respond("reattach", call.callId, { ok: true });
+    expect(await execReattaching(approvalThenWork, "reattach")).toMatchObject({
+      exitCode: 0,
+      result: { ok: true },
+    });
+    // The tool took the run back, so onDetachedExit doesn't hear it too.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(await exits("reattach")).toEqual([]);
+  });
+
+  it("hands onDetachedExit a run that ended while the exec tool was away, and not the tool", async () => {
+    expect(await execReattaching(approval, "reattach-late")).toMatchObject({ status: "waiting" });
+    const call = await waitingCall("reattach-late");
+    await respond("reattach-late", call.callId, { ok: true });
+    expect(await exited("reattach-late")).toMatchObject([{ status: "completed" }]);
+    expect(await execReattaching(approval, "reattach-late")).toMatchObject({
+      executionId: "reattach-late",
+      status: "ended",
+    });
+    expect(await exits("reattach-late")).toHaveLength(1);
+  });
+
+  it("gives a same-call exec tool the result of a run that ended while it was away", async () => {
+    expect(await execReattaching(approval, "same-call-late", true)).toMatchObject({
+      status: "waiting",
+    });
+    const call = await waitingCall("same-call-late");
+    await respond("same-call-late", call.callId, { ok: true });
+    // onDetachedExit still hears it, so the host knows to make the call again.
+    expect(await exited("same-call-late")).toMatchObject([{ status: "completed" }]);
+    const reply = await execReattaching(approval, "same-call-late", true);
+    expect(reply).toMatchObject({ exitCode: 0, result: { ok: true } });
+    expect(reply).not.toHaveProperty("status");
+    expect(await exits("same-call-late")).toHaveLength(1);
   });
 
   it("hands onDetachedExit an exit after a restart when the hook missed it", async () => {
@@ -2811,5 +3601,447 @@ describe("codemode module objects", () => {
     // can't even reach the host this way.
     expect(settled).toMatchObject({ status: "completed" });
     expect(settled.value).not.toBe("called");
+  });
+});
+
+describe("exported codemode objects", () => {
+  async function run(id: string, source: string) {
+    const response = await runtime({ id, source, cwd: "/workspace" });
+    const text = await response.text();
+    expect(response.status, text).toBe(200);
+    return (JSON.parse(text) as { result: Record<string, unknown> }).result;
+  }
+
+  it("imports an object, reads its fields and calls its methods", async () => {
+    expect(
+      await run(
+        "exports-live",
+        `
+          import { main, other, plain } from "codemode:test-objects";
+          export default async function () {
+            return {
+              names: [main.name, other.name],
+              ping: await main.ping(),
+              plain: await plain(),
+              same: main === (await import("codemode:test-objects")).main,
+            };
+          }
+        `,
+      ),
+    ).toMatchObject({
+      status: "completed",
+      value: { names: ["main", "other"], ping: "pong main", plain: "plain", same: true },
+    });
+  });
+
+  it("answers any key with the fallback, whatever its name", async () => {
+    expect(
+      await run(
+        "exports-fallback",
+        `
+          import { main } from "codemode:test-objects";
+          export default async function () {
+            return [
+              await main.list_issues({ page: 2 }),
+              await main["list-issues"](),
+              await main["files.read"]("a", "b"),
+              typeof main.anything,
+              main.anything === main.anything,
+            ];
+          }
+        `,
+      ),
+    ).toMatchObject({
+      status: "completed",
+      value: [
+        { tool: "list_issues", args: [{ page: 2 }] },
+        { tool: "list-issues", args: [] },
+        { tool: "files.read", args: ["a", "b"] },
+        "function",
+        true,
+      ],
+    });
+  });
+
+  it("leaves then, toJSON and constructor alone, so awaiting or logging makes no call", async () => {
+    expect(
+      await run(
+        "exports-reserved",
+        `
+          import { main } from "codemode:test-objects";
+          export default async function () {
+            const awaited = await main;
+            return {
+              keys: [typeof main.then, typeof main.toJSON, typeof main.constructor],
+              json: JSON.stringify(main),
+              awaited: awaited === main,
+            };
+          }
+        `,
+      ),
+    ).toMatchObject({
+      status: "completed",
+      value: {
+        keys: ["undefined", "undefined", "undefined"],
+        json: '{"name":"main","$":{"server":"main"}}',
+        awaited: true,
+      },
+    });
+  });
+
+  it("builds exported objects at module scope without I/O", async () => {
+    expect(
+      await run(
+        "exports-module-scope",
+        `
+          import { main } from "codemode:test-objects";
+          const name = main.name;
+          export default async function () {
+            return name;
+          }
+        `,
+      ),
+    ).toMatchObject({ status: "completed", value: "main" });
+  });
+
+  it("reads objects in fields, of exported objects and of returned ones", async () => {
+    expect(
+      await run(
+        "exports-nested",
+        `
+          import { main, connect } from "codemode:test-objects";
+          export default async function () {
+            const linear = await connect("linear");
+            return {
+              exported: [main.$.server, await main.$.describe("list_issues")],
+              returned: [linear.name, linear.$.server, await linear.$.describe("x")],
+              same: main.$ === main.$,
+              json: JSON.stringify(main.$),
+            };
+          }
+        `,
+      ),
+    ).toMatchObject({
+      status: "completed",
+      value: {
+        exported: ["main", "main has list_issues"],
+        returned: ["linear", "linear", "linear has x"],
+        same: true,
+        json: '{"server":"main"}',
+      },
+    });
+  });
+
+  it("calls callable members, and their methods", async () => {
+    expect(
+      await run(
+        "exports-callable",
+        `
+          import { main, catalog } from "codemode:test-objects";
+          export default async function () {
+            const tool = main.list_issues;
+            return {
+              types: [typeof tool, typeof tool.all, typeof tool.raw, typeof catalog.list, typeof tool.then],
+              call: await tool({ page: 1 }),
+              raw: await tool.raw({ page: 2 }),
+              all: await main["files.read"].all({ path: "x" }),
+              list: [await catalog.list(), await catalog.list("c2"), await catalog.list.all()],
+              name: await catalog.list.name(),
+              same: main.list_issues === tool,
+              awaited: (await tool) === tool,
+            };
+          }
+        `,
+      ),
+    ).toMatchObject({
+      status: "completed",
+      value: {
+        types: ["function", "function", "function", "function", "undefined"],
+        call: { tool: "list_issues", args: [{ page: 1 }] },
+        raw: { raw: "list_issues", args: [{ page: 2 }] },
+        all: { all: "files.read", args: [{ path: "x" }] },
+        list: [{ page: "first" }, { page: "c2" }, ["a", "b"]],
+        name: "catalog",
+        same: true,
+        awaited: true,
+      },
+    });
+  });
+
+  it("iterates pages with for await, a host call each, and closes on break", async () => {
+    expect(
+      await run(
+        "exports-pages",
+        `
+          import { main } from "codemode:test-objects";
+          export default async function () {
+            const every = [];
+            for await (const page of main.iterate_all.pages({})) every.push(page.cursor);
+            const early = [];
+            for await (const page of main.break_early.pages({})) {
+              early.push(page.cursor);
+              break;
+            }
+            const pages = main.list_issues.pages({});
+            return {
+              every,
+              early,
+              typeof: [typeof main.list_issues.pages, typeof pages.next, typeof pages[Symbol.asyncIterator]],
+            };
+          }
+        `,
+      ),
+    ).toMatchObject({
+      status: "completed",
+      value: { every: [0, 1, 2], early: [0], typeof: ["function", "function", "function"] },
+    });
+    const calls = (await (await SELF.fetch("https://example.test/durable-calls")).json()) as Record<
+      string,
+      number
+    >;
+    expect(calls).toMatchObject({
+      "page main.iterate_all 2": 1,
+      "page main.break_early 0": 1,
+      "close main.break_early 1": 1,
+    });
+    expect(calls["page main.break_early 1"]).toBeUndefined();
+    expect(calls["close main.iterate_all 3"]).toBeUndefined();
+  });
+
+  it("keeps an iterator's state from code, and its member operations too", async () => {
+    expect(
+      await run(
+        "exports-iterator-state",
+        `
+          import { pager } from "codemode:test-objects";
+          export default async function () {
+            const items = [];
+            for await (const item of pager.items()) items.push(item);
+            return { items, raw: [typeof pager["@iter:items"], typeof pager["@next:items"]] };
+          }
+        `,
+      ),
+    ).toMatchObject({
+      status: "completed",
+      value: { items: [0, 1], raw: ["undefined", "undefined"] },
+    });
+  });
+
+  it("closes an iterator whose next() fails, and ends it", async () => {
+    expect(
+      await run(
+        "exports-pages-fail",
+        `
+          import { main } from "codemode:test-objects";
+          export default async function () {
+            const got = [];
+            const pages = main.fails_at_1.pages({});
+            try {
+              for await (const page of pages) got.push(page.cursor);
+            } catch (error) {
+              got.push(error.message);
+            }
+            got.push((await pages.next()).done);
+            return got;
+          }
+        `,
+      ),
+    ).toMatchObject({ status: "completed", value: [0, "page 1 is unavailable", true] });
+    const calls = (await (await SELF.fetch("https://example.test/durable-calls")).json()) as Record<
+      string,
+      number
+    >;
+    expect(calls["close main.fails_at_1 1"]).toBe(1);
+  });
+
+  it("closes the iterators still open when the run ends", async () => {
+    expect(
+      await run(
+        "exports-pages-open",
+        `
+          import { main } from "codemode:test-objects";
+          export default async function () {
+            const pages = main.left_open.pages({});
+            return (await pages.next()).value.cursor;
+          }
+        `,
+      ),
+    ).toMatchObject({ status: "completed", value: 0 });
+    const calls = (await (await SELF.fetch("https://example.test/durable-calls")).json()) as Record<
+      string,
+      number
+    >;
+    expect(calls["close main.left_open 1"]).toBe(1);
+  });
+
+  it("turns objects and callables into strings without a host call", async () => {
+    const before = (await (
+      await SELF.fetch("https://example.test/durable-calls")
+    ).json()) as Record<string, number>;
+    const settled = await run(
+      "exports-strings",
+      `
+        import { main, catalog } from "codemode:test-objects";
+        export default async function () {
+          // The test backend keeps 64 bytes of output.
+          console.log(main.$);
+          console.log(\`c \${catalog}\`);
+          return {
+            strings: [String(main), "" + main.$, String(catalog), \`\${main.list_issues}\`],
+            functions: [String(main.list_issues.all), String(main.ping), String(catalog.list)],
+            methods: [main.toString(), main.toLocaleString(), main.valueOf() === main],
+          };
+        }
+      `,
+    );
+    expect(settled).toMatchObject({
+      status: "completed",
+      stdout: 'Client {"server":"main"}\nc Catalog {}\n',
+      value: {
+        strings: [
+          'Server {"name":"main","$":{"server":"main"}}',
+          'Client {"server":"main"}',
+          "Catalog {}",
+          "[Function: Server.list_issues]",
+        ],
+        functions: [
+          "[Function: Server.list_issues.all]",
+          "[Function: Server.ping]",
+          "[Function: Catalog.list]",
+        ],
+        methods: [
+          'Server {"name":"main","$":{"server":"main"}}',
+          'Server {"name":"main","$":{"server":"main"}}',
+          true,
+        ],
+      },
+    });
+    const after = (await (await SELF.fetch("https://example.test/durable-calls")).json()) as Record<
+      string,
+      number
+    >;
+    for (const name of ["toString", "valueOf", "toLocaleString"]) {
+      expect(after[`tool main.${name}`] ?? 0).toBe(before[`tool main.${name}`] ?? 0);
+    }
+  });
+
+  it("shows an object's fields to node:util's inspect, without a host call", async () => {
+    expect(
+      await run(
+        "exports-inspect",
+        `
+          import { inspect } from "node:util";
+          import { main } from "codemode:test-objects";
+          export default async function () {
+            return [inspect(main.$), inspect(main.list_issues)];
+          }
+        `,
+      ),
+    ).toMatchObject({
+      status: "completed",
+      value: ["Client { server: 'main' }", "[Function: Server.list_issues]"],
+    });
+  });
+
+  it("shows an object's fields as its own properties, and nothing else", async () => {
+    expect(
+      await run(
+        "exports-fields-own",
+        `
+          import { main } from "codemode:test-objects";
+          export default async function () {
+            const client = main.$;
+            return {
+              in: ["server" in client, "describe" in client, "anything" in main],
+              keys: [Object.keys(main), Object.keys(client)],
+              spread: { ...client },
+              json: JSON.stringify(main),
+              own: Object.getOwnPropertyNames(main.list_issues).filter((name) => !["length", "name"].includes(name)).sort(),
+            };
+          }
+        `,
+      ),
+    ).toMatchObject({
+      status: "completed",
+      value: {
+        in: [true, false, false],
+        keys: [["name", "$"], ["server"]],
+        spread: { server: "main" },
+        json: '{"name":"main","$":{"server":"main"}}',
+        own: ["all", "pages", "raw"],
+      },
+    });
+  });
+
+  it("refuses properties code sets on objects and callables", async () => {
+    expect(
+      await run(
+        "exports-read-only",
+        `
+          import { main } from "codemode:test-objects";
+          export default async function () {
+            const refused = [];
+            for (const assign of [
+              () => { main.note = "mine"; },
+              () => { main.name = "other"; },
+              () => { main.list_issues.note = "mine"; },
+              () => { main.list_issues.all = null; },
+              () => { delete main.name; },
+            ]) {
+              try {
+                assign();
+                refused.push(false);
+              } catch (error) {
+                refused.push(error instanceof TypeError);
+              }
+            }
+            return { refused, name: main.name, all: typeof main.list_issues.all };
+          }
+        `,
+      ),
+    ).toMatchObject({
+      status: "completed",
+      value: { refused: [true, true, true, true, true], name: "main", all: "function" },
+    });
+  });
+
+  it("gives an exported object's fields the same keys as a returned object's", async () => {
+    expect(
+      await run(
+        "exports-proto",
+        `
+          import { odd, makeOdd } from "codemode:test-objects";
+          export default async function () {
+            const shape = (info) => ({ keys: Object.keys(info), admin: info.admin ?? null });
+            return { exported: shape(odd.info), returned: shape((await makeOdd()).info) };
+          }
+        `,
+      ),
+    ).toMatchObject({
+      status: "completed",
+      value: {
+        exported: { keys: ["__proto__", "ok"], admin: null },
+        returned: { keys: ["__proto__", "ok"], admin: null },
+      },
+    });
+  });
+
+  it("keeps an exported object working after code disposes it", async () => {
+    expect(
+      await run(
+        "exports-dispose",
+        `
+          import { main } from "codemode:test-objects";
+          export default async function () {
+            main[Symbol.dispose]();
+            await main[Symbol.asyncDispose]();
+            return [await main.ping(), await main.after()];
+          }
+        `,
+      ),
+    ).toMatchObject({
+      status: "completed",
+      value: ["pong main", { tool: "after", args: [] }],
+    });
   });
 });

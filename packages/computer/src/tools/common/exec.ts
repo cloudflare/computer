@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { assertRuntimeValue } from "../../runtime/capability";
 import type { TruncatedOutput } from "../../runtime/output-spool";
 import {
   DEFAULT_OUTPUT_MAX_BYTES,
@@ -11,22 +12,19 @@ import type { WorkspaceBackendInfo, WorkspaceRuntimeSaveResult } from "../../run
 import { notCallableMessage } from "../../runtime/runtime";
 import type { WorkspaceRuntimeTruncation, WorkspaceRuntimeValue } from "../../runtime/types";
 
-// A finite JSON value: what a callable backend accepts as `input` and
-// returns as `result`. Declared as a concrete recursive schema rather
-// than z.unknown() so the tool validates `input` at its own boundary
-// and the generated JSON Schema describes a real shape (z.unknown()
-// serializes to an empty schema that some providers reject under
-// strict function calling).
-const jsonValueSchema: z.ZodType<WorkspaceRuntimeValue> = z.lazy(() =>
-  z.union([
-    z.string(),
-    z.number(),
-    z.boolean(),
-    z.null(),
-    z.array(jsonValueSchema),
-    z.record(z.string(), jsonValueSchema),
-  ]),
-);
+// What a callable backend accepts as `input`: an object of finite JSON
+// values. The values are checked here, as the backend checks them,
+// rather than declared: a recursive schema serializes to a `$ref` into
+// a definitions section, which some providers reject. The object itself
+// stays declared, since some providers reject an empty schema under
+// strict function calling.
+const inputObjectSchema = z.record(z.string(), z.unknown()).superRefine((value, context) => {
+  try {
+    assertRuntimeValue(value);
+  } catch (error) {
+    context.addIssue({ code: "custom", message: errorMessage(error) });
+  }
+});
 
 // One event drained from a running execution. stdout / stderr carry
 // output chunks as they arrive; exit carries the process exit code and,
@@ -84,12 +82,34 @@ export interface ExecWorkspaceLike {
         output?: { maxBytes: number; maxLines: number };
       },
     ): Promise<ExecRuntimeHandle>;
-    // Calls waiting in ctx.interrupt(), by execution id, and noting
-    // that nothing waits on a run any more. Needed to detach.
+    // Calls waiting in ctx.interrupt(), by execution id and backend, with
+    // whether their run has paused, and noting that nothing waits on a
+    // run any more. Needed to detach. A call that doesn't say whether its
+    // run has paused counts as paused, and one that doesn't name its
+    // backend counts as on the run's.
     pending?(): Promise<
-      ReadonlyArray<{ readonly id: string; readonly callId: string; readonly payload: unknown }>
+      ReadonlyArray<{
+        readonly id: string;
+        readonly backend?: string;
+        readonly callId: string;
+        readonly payload: unknown;
+        readonly paused?: boolean;
+      }>
     >;
-    detachExec?(id: string, options?: { backend?: string }): Promise<boolean>;
+    // With `reattach: "same-call"`, the tool asks for `keepUntilAttached`,
+    // so a run that ends while the host is away is kept for the call made
+    // again.
+    detachExec?(
+      id: string,
+      options?: { backend?: string; keepUntilAttached?: boolean },
+    ): Promise<boolean>;
+    // Take a detached run back, so its exit comes to whoever reads it:
+    // false if it exited detached. With detach, the tool takes back
+    // each run it reads, when the runtime can, so a run it detached
+    // before and reads again, as a host that maps a call to the same run
+    // does, gives its exit to the tool and not to onDetachedExit too. A
+    // kept run that ended comes back whole.
+    attachExec?(id: string, options?: { backend?: string }): Promise<boolean>;
     // What each registered backend says about itself: whether it takes
     // structured `input`, and its description for the model. Used to
     // build the tool, to offer every backend when the caller picks none,
@@ -135,11 +155,27 @@ export type ExecId = (call: { toolCallId: string }) => string;
 /**
  * Whether the exec tool may return before a run ends, leaving it
  * running. `true` detaches a run once it waits for an answer in
- * `ctx.interrupt()`, such as for an approval. `{ afterMs }` also
+ * `ctx.interrupt()`, such as for an approval, and has paused,
+ * releasing its isolate once its other calls finished. `{ afterMs }` also
  * detaches a run that is still going after that many milliseconds.
+ *
+ * `{ reattach: "same-call" }` is for a host that doesn't give the
+ * detached reply to the model, but keeps the model's tool call open and
+ * makes the call again for the same run until it has the run's result,
+ * as a host whose tool calls can wait for a person does. The model's
+ * call then never comes back early, so the tool's description doesn't
+ * say it does, and the reply's `note` is for the host. A run that ends
+ * while the host is away is kept until the call comes back
+ * (`keepUntilAttached`), and the call made again gets its result as if
+ * it had read the run live. `onDetachedExit` still hears how it ended,
+ * which tells the host to make the call again. For the full output to
+ * be saved as on a live read, the host's `getExec()` for the call made
+ * again takes the `output` the tool passes to `exec()`.
  * Experimental: it may change in any release.
  */
-export type ExecDetachOptions = true | { readonly afterMs?: number };
+export type ExecDetachOptions =
+  | true
+  | { readonly afterMs?: number; readonly reattach?: "same-call" };
 
 export interface ExecToolOptions {
   workspace: ExecWorkspaceLike;
@@ -181,7 +217,9 @@ export interface ExecToolOptions {
    * model turn doesn't kill a run once it has detached. The run's exit
    * goes to its backend's `onDetachedExit`, which tells the agent. Needs
    * a backend that can detach, such as a `CodemodeBackend` with
-   * `onDetachedExit`.
+   * `onDetachedExit`. With `reattach: "same-call"`, the host makes the
+   * same call again instead, and the model isn't told about detaching:
+   * the call made again gets the run's result, even after it ended.
    */
   detach?: ExecDetachOptions;
   // Clock backing the running-snapshot coalescing floor. Defaults to
@@ -212,9 +250,12 @@ export type ExecToolOutput =
       command: string;
       cwd: string | null;
       backend: string;
-      // The run is still going: it detached, as `ExecToolOptions.detach` asked.
+      // The run is still going: it detached, as `ExecToolOptions.detach`
+      // asked. Or it ended while detached, so its outcome goes where a
+      // detached run's does: `ended`, which a `same-call` host never
+      // gets, since its run is kept for it.
       executionId: string;
-      status: "waiting" | "running";
+      status: "waiting" | "running" | "ended";
       stdout: string;
       stderr: string;
       // The calls waiting for an answer, when the run is waiting.
@@ -272,6 +313,13 @@ export function defineExec(options: ExecToolOptions): ExecDefinition {
   if (afterMs !== undefined && (!Number.isFinite(afterMs) || afterMs < 0)) {
     throw new Error("createExecTool: detach.afterMs must be a finite number of milliseconds");
   }
+  const reattach = typeof detach === "object" ? detach.reattach : undefined;
+  if (reattach !== undefined && reattach !== "same-call") {
+    throw new Error('createExecTool: detach.reattach must be "same-call"');
+  }
+  // The host comes back to the run in the same tool call, so the model
+  // never sees a detached reply.
+  const sameCall = reattach === "same-call";
   // Read the backends once, so selection and descriptions agree.
   const known = runtime.backends?.();
   const selected = selectBackends(options.backends, known);
@@ -295,6 +343,7 @@ export function defineExec(options: ExecToolOptions): ExecDefinition {
     detach === undefined ? [] : backends.filter((b) => b.detachable).map((b) => b.id),
   );
   const detachExec = runtime.detachExec;
+  const attachExec = runtime.attachExec;
   const pending = runtime.pending;
   const getExec = runtime.getExec;
   if (options.id !== undefined && getExec === undefined) {
@@ -312,7 +361,7 @@ export function defineExec(options: ExecToolOptions): ExecDefinition {
   }
   const description = [
     describeTool(backends, limits),
-    detach === undefined
+    detach === undefined || sameCall
       ? ""
       : detachHint(afterMs, detachable.size === backends.length ? undefined : [...detachable]),
   ]
@@ -339,8 +388,7 @@ export function defineExec(options: ExecToolOptions): ExecDefinition {
       );
   }
   if (callableBackendIds.size > 0) {
-    shape.input = z
-      .record(z.string(), jsonValueSchema)
+    shape.input = inputObjectSchema
       .optional()
       .describe(
         single
@@ -348,7 +396,7 @@ export function defineExec(options: ExecToolOptions): ExecDefinition {
           : "Input object handed to a callable backend's module. Other backends reject it.",
       );
   }
-  // SAFETY: Every field in `shape` has the type ExecInput gives it, and the fields left out are optional there.
+  // SAFETY: Every field in `shape` has the type ExecInput gives it, `input`'s through its check, and the fields left out are optional there.
   const inputSchema = z.object(shape) as unknown as z.ZodType<ExecInput>;
 
   // Settles when the run should detach, as `detach` asks, and never
@@ -364,14 +412,11 @@ export function defineExec(options: ExecToolOptions): ExecDefinition {
     // way went through. If it did, the run's exit goes to the Workspace,
     // so the tool must reply as detached rather than with the result.
     settle(): Promise<DetachReason | undefined>;
-    // Detach now, if the run can. Whether it did.
-    now(): Promise<boolean>;
     stop(): void;
   } {
     const timers: Array<ReturnType<typeof setTimeout>> = [];
     let stopped = false;
     let inFlight: Promise<DetachReason | undefined> | undefined;
-    let request: ((reason: DetachReason) => Promise<void>) | undefined;
     const promise = new Promise<DetachReason>((resolve) => {
       const id = handle.id;
       if (!detachable.has(backend) || id === undefined) return;
@@ -381,7 +426,7 @@ export function defineExec(options: ExecToolOptions): ExecDefinition {
       const tryDetach = async (reason: DetachReason) => {
         if (inFlight !== undefined || stopped) return;
         inFlight = detachExec
-          .call(runtime, id, { backend })
+          .call(runtime, id, sameCall ? { backend, keepUntilAttached: true } : { backend })
           .catch((error: unknown) => {
             console.error({ message: "exec: detach failed", id, error: String(error) });
             return false;
@@ -391,15 +436,19 @@ export function defineExec(options: ExecToolOptions): ExecDefinition {
         if (detached !== undefined) resolve(detached);
         else stop();
       };
-      request = tryDetach;
       if (afterMs !== undefined) {
         timers.push(setTimeout(() => void tryDetach({ status: "running" }), afterMs));
       }
       const poll = async () => {
         if (stopped || inFlight !== undefined) return;
         const waiting = await pending.call(runtime).catch(() => []);
-        const own = waiting.filter((call) => call.id === id);
-        if (own.length > 0) {
+        // Backends keep their own ids, so another's run can share this one's.
+        const own = waiting.filter(
+          (call) => call.id === id && (call.backend === undefined || call.backend === backend),
+        );
+        // Not before the run has paused: its other calls in flight may
+        // still need whoever started it.
+        if (own.length > 0 && own.every((call) => call.paused !== false)) {
           await tryDetach({
             status: "waiting",
             waiting: own.map((call) => ({ callId: call.callId, payload: call.payload })),
@@ -421,10 +470,6 @@ export function defineExec(options: ExecToolOptions): ExecDefinition {
         stop();
         return reason;
       },
-      async now() {
-        await request?.({ status: "running" });
-        return (await inFlight) !== undefined;
-      },
       stop,
     };
   }
@@ -435,21 +480,21 @@ export function defineExec(options: ExecToolOptions): ExecDefinition {
     command: string,
     startOptions: Parameters<ExecWorkspaceLike["runtime"]["exec"]>[1],
     id: string | undefined,
-  ): Promise<{ handle: ExecRuntimeHandle; attached: boolean }> {
-    if (id === undefined)
-      return { handle: await runtime.exec(command, startOptions), attached: false };
+  ): Promise<ExecRuntimeHandle> {
+    if (id === undefined) return runtime.exec(command, startOptions);
     try {
-      return { handle: await runtime.exec(command, { ...startOptions, id }), attached: false };
+      return await runtime.exec(command, { ...startOptions, id });
     } catch (error) {
       const code = (error as { code?: unknown } | null)?.code;
       if ((code !== "EEXEC_EXISTS" && code !== "EEXEC_BUSY") || getExec === undefined) throw error;
-      const handle = await getExec.call(runtime, id, {
+      // The run is taken back below with attachExec(), as any run the
+      // tool reads, so a detached one gives its exit to this call.
+      return getExec.call(runtime, id, {
         backend: startOptions.backend,
         encoding: "utf8",
         resume: "full",
         output: startOptions.output,
       });
-      return { handle, attached: true };
     }
   }
 
@@ -473,7 +518,6 @@ export function defineExec(options: ExecToolOptions): ExecDefinition {
         return;
       }
       let handle: ExecRuntimeHandle;
-      let attached = false;
       try {
         const metadata =
           context.metadata ??
@@ -483,7 +527,7 @@ export function defineExec(options: ExecToolOptions): ExecDefinition {
         // A call with no tool call id has nothing to be made again by.
         const toolCallId = context.toolCallId;
         const id = toolCallId === undefined ? undefined : options.id?.({ toolCallId });
-        ({ handle, attached } = await start(
+        handle = await start(
           command,
           {
             cwd,
@@ -497,10 +541,38 @@ export function defineExec(options: ExecToolOptions): ExecDefinition {
             output: limits,
           },
           id,
-        ));
+        );
       } catch (err) {
         yield { ...base, error: errorMessage(err) };
         return;
+      }
+
+      // A run this tool, or an earlier call, left detached comes back to
+      // the tool, so its exit goes here and not to onDetachedExit as
+      // well. One that ended detached has its exit there already, unless
+      // it was kept for the same call, which reads it to its end. So
+      // does a same-call host's run that wasn't kept: what it reads is
+      // all the host gets, since onDetachedExit only wakes it.
+      if (detachable.has(selectedBackend) && handle.id !== undefined && attachExec !== undefined) {
+        const id = handle.id;
+        const attached = await attachExec
+          .call(runtime, id, { backend: selectedBackend })
+          .catch((error: unknown) => {
+            console.error({ message: "exec: attach failed", id, error: String(error) });
+            return true;
+          });
+        if (!attached && !sameCall) {
+          await stopReading(handle);
+          yield {
+            ...base,
+            executionId: id,
+            status: "ended",
+            stdout: "",
+            stderr: "",
+            note: "The run already ended while nothing was waiting on it. Don't run it again: you'll get a message with its outcome.",
+          };
+          return;
+        }
       }
 
       const detaching = watchDetach(handle, selectedBackend);
@@ -508,16 +580,12 @@ export function defineExec(options: ExecToolOptions): ExecDefinition {
       // not run on unobserved after the tool stops iterating. The run
       // then emits its terminal event and the stream closes normally.
       // A run that detached is meant to run on, so it's left alone,
-      // including one whose detach went through as the turn aborted. A
-      // run this call attached to may have been detached by the call
-      // that started it, so it's detached rather than killed, where it
-      // can be: the call returns at once and the run carries on.
-      const attachedDetachable = attached && detachable.has(selectedBackend);
+      // including one whose detach went through as the turn aborted.
       const onAbort = () =>
-        void (async () => {
-          if (attachedDetachable && (await detaching.now())) return;
-          if ((await detaching.settle()) === undefined) await handle.kill?.();
-        })().catch(() => undefined);
+        void detaching
+          .settle()
+          .then((detached) => (detached === undefined ? handle.kill?.() : undefined))
+          .catch(() => undefined);
       if (abortSignal?.aborted) onAbort();
       else abortSignal?.addEventListener("abort", onAbort, { once: true });
       try {
@@ -570,8 +638,11 @@ export function defineExec(options: ExecToolOptions): ExecDefinition {
           stdout,
           stderr,
           ...(reason.status === "waiting" ? { waiting: reason.waiting } : {}),
-          note:
-            reason.status === "waiting"
+          note: sameCall
+            ? reason.status === "waiting"
+              ? "The run is still going. It is waiting for an answer to the calls in `waiting`, and carries on by itself once they are answered. Make this call again to follow it."
+              : "The run is still going. Make this call again to follow it."
+            : reason.status === "waiting"
               ? "The run is still going. It is waiting for an answer to the calls in `waiting`, and carries on by itself once they are answered. Don't run it again: you'll get a message with its outcome when it ends."
               : "The run is still going in the background. Don't run it again: you'll get a message with its outcome when it ends.",
         };
@@ -595,23 +666,23 @@ export function defineExec(options: ExecToolOptions): ExecDefinition {
           // chatty command would otherwise yield a full-buffer snapshot
           // per chunk; the terminal snapshot below always fires.
           let lastSnapshot = 0;
-          const iterator = (handle as AsyncIterable<ExecStreamEvent>)[Symbol.asyncIterator]();
+          const events = readEvents(handle as AsyncIterable<ExecStreamEvent>);
           // Whether the tool still holds the run's stream, as a `for await`
           // would: a caller that stops reading early must release it.
           let open = true;
           try {
             while (true) {
-              const next = iterator.next();
+              const next = events.next();
               const step = await Promise.race([
                 next.then((value) => ({ kind: "event" as const, value })),
                 detaching.promise.then((reason) => ({ kind: "detach" as const, reason })),
               ]);
               if (step.kind === "detach") {
-                // Stop listening without stopping the run. The read in
-                // flight settles whenever the run next prints or ends.
+                // Stop listening without stopping the run, and let go of
+                // its stream now, not once the run next prints or ends.
                 next.catch(() => undefined);
                 open = false;
-                void iterator.return?.()?.catch(() => undefined);
+                void events.stop().catch(() => undefined);
                 abortSignal?.removeEventListener("abort", onAbort);
                 yield detached(step.reason, stdout.render(), stderr.render());
                 return;
@@ -647,7 +718,7 @@ export function defineExec(options: ExecToolOptions): ExecDefinition {
             yield { ...base, error: errorMessage(err) };
             return;
           } finally {
-            if (open) await iterator.return?.()?.catch(() => undefined);
+            if (open) await events.stop().catch(() => undefined);
           }
           const late = await detaching.settle();
           if (late !== undefined) {
@@ -703,6 +774,71 @@ export function defineExec(options: ExecToolOptions): ExecDefinition {
 
 // How often a run that may detach on a wait checks for one.
 const WAIT_POLL_MS = 250;
+
+// Let go of a run's events without reading them. A handle with a
+// disposer, as a Workspace's, a client's and a stub's have, lets go of
+// its reader and whatever else it holds that way; a stream without one
+// is cancelled.
+async function stopReading(handle: ExecRuntimeHandle): Promise<void> {
+  const dispose = (handle as Partial<Disposable>)[Symbol.dispose];
+  if (typeof dispose === "function") {
+    dispose.call(handle);
+    return;
+  }
+  const stream = handle as Partial<ReadableStream<ExecStreamEvent>>;
+  if (typeof stream.cancel === "function" && stream.locked !== true) {
+    await stream.cancel().catch(() => undefined);
+  }
+}
+
+// A run's events, one at a time, and a way to stop reading them. A
+// stream, as a Workspace's handle is, is read through its reader, which
+// lets go at once even with a read waiting; an iterator's `return()`
+// waits for that read, which lasts until the run next prints or ends.
+function readEvents(source: AsyncIterable<ExecStreamEvent>): {
+  next(): Promise<IteratorResult<ExecStreamEvent>>;
+  stop(): Promise<unknown>;
+} {
+  const stream = source as Partial<ReadableStream<ExecStreamEvent>>;
+  if (typeof stream.getReader === "function") {
+    const reader = stream.getReader();
+    // Let go of the stream once the tool is done with it, as a `for await`
+    // would, so whoever holds it can read or cancel it again.
+    let unlocked = false;
+    const unlock = () => {
+      if (unlocked) return;
+      unlocked = true;
+      reader.releaseLock();
+    };
+    return {
+      next: async () => {
+        let read: ReadableStreamReadResult<ExecStreamEvent>;
+        try {
+          read = await reader.read();
+        } catch (error) {
+          unlock();
+          throw error;
+        }
+        if (!read.done) return { done: false, value: read.value };
+        unlock();
+        return { done: true, value: undefined };
+      },
+      stop: async () => {
+        if (unlocked) return;
+        try {
+          await reader.cancel();
+        } finally {
+          unlock();
+        }
+      },
+    };
+  }
+  const iterator = source[Symbol.asyncIterator]();
+  return {
+    next: () => iterator.next(),
+    stop: async () => iterator.return?.(),
+  };
+}
 
 type DetachReason =
   | { status: "running" }

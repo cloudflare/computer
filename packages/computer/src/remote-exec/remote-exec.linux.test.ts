@@ -20,6 +20,8 @@ import {
   type Harness,
 } from "./testing/harness";
 
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
 let h: Harness;
 beforeEach(async () => {
   h = await harness();
@@ -188,17 +190,22 @@ describe("remote exec", () => {
     expect(await tree(h.ws)).toEqual(["out/a.txt", "out/b.txt"]);
   });
 
-  it("cleans up when the host goes away: command killed, socket gone, lock free", async () => {
+  it("when the host goes away, the keeper ends the command after retentionMs: socket gone, lock free", async () => {
     await fsp.mkdir(h.ctr, { recursive: true });
-    const proc = await remoteExec(h.config, ["sh", "-c", "echo $$ > leader; sleep 1000"], {
+    const config = { ...h.config, reattach: { retentionMs: 500 } };
+    const proc = await remoteExec(config, ["sh", "-c", "echo $$ > leader; sleep 1000"], {
       pull: ["**"],
     });
+    void proc.exitCode.catch(() => undefined);
     await eventually(() => existsSync(path.join(h.ctr, "leader")));
-    // The Durable Object dying closes the session's stdin; do exactly that.
+    // The Durable Object dying closes the session's stdin, and ends run; do exactly that.
     const session = h.target.children.find(({ cmd }) => cmd[1] === "session");
     session?.child.stdin?.end();
-    expect(await proc.exitCode.catch((e: { exitCode?: number }) => e.exitCode)).toBe(137);
-    expect(alive(proc.pid)).toBe(false);
+    h.target.children.find(({ cmd }) => cmd[1] === "run")?.child.kill("SIGKILL");
+    // Nobody reattaches, so the keeper lets go of it.
+    await sleep(200);
+    expect(alive(proc.pid)).toBe(true);
+    await eventually(() => !alive(proc.pid), 3_000);
     await eventually(async () => (await fsp.readdir(path.join(h.base, "run"))).length === 0);
     const next = await remoteExec(h.config, ["true"], { pull: ["**"], lockTimeoutMs: 1000 });
     await finish(next);

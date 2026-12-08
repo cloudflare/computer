@@ -3,6 +3,8 @@
 //! ```text
 //! remote-exec --version
 //! remote-exec session --id <id>                  # exec #1: control plane, capnp on stdio
+//! remote-exec session --id <id> --attach         # a later exec #1: reattach to a kept command
+//! remote-exec jobs                               # the kept commands alive in this container
 //! remote-exec run --session <id> --token <hex>   # exec #2: data plane, the user's stdio
 //! ```
 
@@ -12,6 +14,7 @@ pub mod exec_capnp {
     include!(concat!(env!("OUT_DIR"), "/exec_capnp.rs"));
 }
 
+mod keeper;
 mod lock;
 mod procs;
 mod proto;
@@ -33,7 +36,7 @@ fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
 
 fn usage() -> i32 {
     eprintln!(
-        "usage: remote-exec --version | remote-exec session --id <id> | remote-exec run --session <id> --token <hex>"
+        "usage: remote-exec --version | remote-exec session --id <id> [--attach] | remote-exec run --session <id> --token <hex> | remote-exec jobs"
     );
     2
 }
@@ -52,13 +55,14 @@ fn main() {
             }
         },
         Some("session") => match flag(&args, "--id") {
-            Some(id) => session::main(id),
+            Some(id) => session::main(id, args.iter().any(|a| a == "--attach")),
             None => usage(),
         },
         Some("run") => match (flag(&args, "--session"), flag(&args, "--token")) {
             (Some(s), Some(t)) => run::main(s, t),
             _ => usage(),
         },
+        Some("jobs") => keeper::list(),
         _ => usage(),
     };
     std::process::exit(code);

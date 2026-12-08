@@ -1,7 +1,13 @@
 import type { WorkspaceBackendHost } from "../../backend";
-import { WorkspaceRuntimeBridge } from "../../runtime/bridge";
+import {
+  codemodeExports,
+  exportedObjectStates,
+  isolateDescriptor,
+  WorkspaceRuntimeBridge,
+} from "../../runtime/bridge";
 import type { CodemodeModuleRuntime } from "../../runtime/bridge";
 import { assertRuntimeValue, WorkspaceRuntimeCapability } from "../../runtime/capability";
+import { assertNoErrorClasses, type CodemodeErrorDeclaration } from "../../runtime/codemode-error";
 import {
   type CodemodeContextDefinition,
   codemodeModuleDefinition,
@@ -30,17 +36,22 @@ import type {
   WorkspaceRuntimeLoader,
   WorkspaceRuntimePendingCall,
   WorkspaceRuntimeExecExit,
+  WorkspaceRuntimePausedExec,
+  WorkspaceRuntimeResumedExec,
   WorkspaceRuntimeValue,
 } from "../../runtime/types";
 import { WORKSPACE_ROOT } from "../../workspace-root";
 import { decodeRuntimeFrames, type RuntimeFrame } from "./frames";
 import {
   answerCall,
+  hasAnsweredCall,
   clearResume,
   createResumeTables,
   RESUME_TABLES,
   ExecutionJournal,
   fingerprint,
+  decodeValue,
+  encodeValue,
   fromBase64,
   INTERRUPT_POLICIES,
   JOURNAL_VERSION,
@@ -102,7 +113,9 @@ export interface CodemodeBackendOptions {
    * provides, without its colon. Defaults to `"codemode"`, for
    * `codemode:git`. With `"agent"`, host modules are `agent:git` and
    * `agent:weather`, code imports them by those names, and the backend's
-   * description lists them so.
+   * description lists them so. One host module can be named the scheme
+   * itself, such as `agent`, which code imports as `import { help } from
+   * "agent"`.
    *
    * A specifier under any other scheme, `codemode:` included, is then an
    * ordinary bare name: a host module can't use it, and an import of one
@@ -162,12 +175,54 @@ export interface CodemodeBackendOptions {
    */
   onWait?: (call: WorkspaceRuntimePendingCall) => void | Promise<void>;
   /**
+   * Called once a run waiting in `ctx.interrupt()` has paused: its
+   * other host calls have finished, its isolate has stopped and the
+   * call into its Dynamic Worker has returned, the streams it left open have been cancelled, the objects it let go of
+   * have been disposed, and its scope has closed with `"paused"`. The
+   * backend waits up to `maxHostCallMs` for those; one that takes
+   * longer is reported with `console.error` and left to finish, and the
+   * run pauses anyway. Apart from that, from then until it's answered
+   * the run holds nothing open, so whatever serves its host calls can
+   * let go, and its Durable Object can leave memory. A run whose
+   * answers all arrive before it has paused carries straight on, and
+   * this isn't called. It's called at most once per pause, and a crash
+   * in between loses the call, so treat `pending()`, which says whether
+   * each waiting run is paused, as the source of truth. What it throws
+   * is logged and otherwise ignored. Experimental: it may change in any
+   * release.
+   */
+  onPaused?: (exec: WorkspaceRuntimePausedExec) => void | Promise<void>;
+  /**
+   * Called when a run that was waiting in `ctx.interrupt()` starts
+   * again, because its last waiting call was answered: through
+   * `respond()`, while it was being released, or before or after a
+   * restart. It's called once the run's isolate has started, before the
+   * run loads its code or makes its next host call, so whatever serves
+   * those calls, such as a session that let go when the run paused, can
+   * come back for them. The run doesn't wait for it, so its next host
+   * call can arrive before a promise this returns settles: what serves
+   * that call has to wait for its own setup. A run that can't start
+   * again fails instead, without a call. It's called at least once for
+   * a run that starts again, and may be called more than once for the
+   * same answers: a restart before the run gets back to the answered
+   * call, including one just before this is called, starts the run
+   * again and calls this again. Treat it as a wake-up, not a count of
+   * resumes. What it throws is logged and otherwise ignored.
+   * Experimental: it may change in any release.
+   */
+  onResumed?: (exec: WorkspaceRuntimeResumedExec) => void | Promise<void>;
+  /**
    * Called once a detached exec exits, however it exits, with how it
    * ended. An exec detaches through `runtime.detachExec()`, or the exec
    * tool's `detach`, when nothing should wait on it any more, such as
    * one an agent left waiting for an approval. Nothing else hears how
    * it ended, so this is where the outcome goes back to whoever started
    * it. Without this, the backend's execs can't detach.
+   *
+   * An exec detached with `keepUntilAttached`, as the exec tool's
+   * `reattach: "same-call"` does, is kept, and whoever comes back to it
+   * reads its whole result, so for it this is a wake-up: it says to come
+   * back. It isn't called for one taken back before it was.
    *
    * The backend saves the exit in the same transaction that records
    * it, and deletes it once this returns. If this throws, or the object
@@ -233,9 +288,17 @@ export interface CodemodeBackendOptions {
   maxDirectoryEntries?: number;
   /** Maximum live replay subscribers per execution. Defaults to 8. */
   maxExecutionSubscribers?: number;
-  /** Completed execution retention window. Defaults to 60 minutes. */
+  /**
+   * Completed execution retention window. Defaults to 60 minutes. A run
+   * detached with `keepUntilAttached` is kept past it until it's taken
+   * back.
+   */
   retentionMs?: number;
-  /** Maximum completed executions retained per backend. Defaults to 100. */
+  /**
+   * Maximum completed executions retained per backend. Defaults to 100.
+   * Runs kept with `keepUntilAttached` have a limit of their own, the
+   * same size: past it, the oldest kept run is dropped.
+   */
   maxRetainedExecutions?: number;
   compatibilityDate?: string;
   compatibilityFlags?: string[];
@@ -304,6 +367,9 @@ interface ActiveControl {
   // Settles once the isolate has stopped and been disposed, before the
   // run's completion callbacks start. Never rejects.
   readonly stopped: Promise<void>;
+  // Settles once the call into the Dynamic Worker has returned, which
+  // can be a moment after the isolate is disposed. Never rejects.
+  readonly ended: Promise<void>;
   // Settles once the completion callbacks, which settle the run, are
   // done.
   readonly completion: Promise<void>;
@@ -492,6 +558,15 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
   readonly #emptyHostModules: ReadonlySet<string>;
   // Every host module's export names, for the module graph.
   readonly #hostModuleExports: ReadonlyMap<string, readonly string[]>;
+  // Codemode modules' exported objects, as the isolate builds them, for the module graph.
+  readonly #hostObjects: ReadonlyMap<string, ReadonlyMap<string, readonly object[]>>;
+  // Every exported object's kind and state, by ref, which a run keeps from its start.
+  readonly #exportedObjects: ReadonlyMap<
+    string,
+    { readonly kind: string; readonly state: unknown }
+  >;
+  // The error classes codemode modules export, which code makes itself.
+  readonly #hostModuleErrors = new Map<string, ReadonlyMap<string, CodemodeErrorDeclaration>>();
   readonly #moduleHost: WorkspaceModuleHost;
   // Codemode modules with their connection context, by specifier.
   readonly #codemodeModules: ReadonlyMap<string, CodemodeModuleRuntime>;
@@ -541,6 +616,7 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
         continue;
       }
       assertHostModuleExports(specifier, built);
+      assertNoErrorClasses(specifier, built);
       functions.set(specifier, built);
     }
     this.#hostModuleFunctions = functions;
@@ -548,6 +624,7 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
     const exports = new Map<string, readonly string[]>();
     for (const [specifier, built] of functions) exports.set(specifier, Object.keys(built));
     const codemode = new Map<string, CodemodeModuleRuntime>();
+    const hostObjects = new Map<string, ReadonlyMap<string, readonly object[]>>();
     for (const [specifier, module] of options.modules.codemode) {
       const definition = codemodeModuleDefinition(module);
       if (definition === undefined) continue;
@@ -560,10 +637,27 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
           (context.create as (host: WorkspaceModuleHost) => unknown)(this.#moduleHost),
         );
       }
-      codemode.set(specifier, { definition, connection });
+      // Described once, from their state, so every run builds the same objects.
+      const exported = codemodeExports(specifier, definition);
+      codemode.set(specifier, { definition, connection, exports: exported });
       exports.set(specifier, module.exports);
+      if (exported.size > 0) {
+        hostObjects.set(
+          specifier,
+          new Map(
+            [...exported].map(([name, descriptors]) => [name, descriptors.map(isolateDescriptor)]),
+          ),
+        );
+      }
+      if (definition.errors.size > 0) this.#hostModuleErrors.set(specifier, definition.errors);
     }
     this.#codemodeModules = codemode;
+    this.#hostObjects = hostObjects;
+    this.#exportedObjects = exportedObjectStates(
+      new Map(
+        [...codemode].map(([specifier, runtime]) => [specifier, runtime.exports ?? new Map()]),
+      ),
+    );
     this.#hostModuleExports = exports;
     host.db.run(`
       CREATE TABLE IF NOT EXISTS workspace_runtime_executions (
@@ -593,6 +687,10 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
       "detached",
       "INTEGER NOT NULL DEFAULT 0",
     );
+    // Set for a detached run kept, once it ends, until `attachExec()`
+    // takes it back, so whoever comes back reads its whole result.
+    // Retention leaves it alone meanwhile, up to a limit of its own.
+    addColumnIfMissing(host, "workspace_runtime_executions", "kept", "INTEGER NOT NULL DEFAULT 0");
     host.db.run(
       `UPDATE workspace_runtime_executions
        SET finished_at = ?
@@ -637,8 +735,9 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
 
   // Mark the run detached, unless it has already ended. One transaction,
   // so the run can't end between the check and the mark: either its
-  // exit goes to `onDetachedExit`, or the caller reads its result.
-  async detachExec(input: { id: string }): Promise<boolean> {
+  // exit goes to `onDetachedExit`, or the caller reads its result. A run
+  // detached with `keepUntilAttached` is kept once it ends, too.
+  async detachExec(input: { id: string; keepUntilAttached?: boolean }): Promise<boolean> {
     assertExecutionId(input.id);
     if (this.#options.onDetachedExit === undefined) {
       throw new Error(`Backend ${this.#backendId} can't detach execs without onDetachedExit.`);
@@ -657,7 +756,60 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
       );
       if (row?.status !== "running") return false;
       this.#host.db.run(
-        `UPDATE workspace_runtime_executions SET detached = 1 WHERE backend = ? AND id = ?`,
+        `UPDATE workspace_runtime_executions SET detached = 1, kept = ? WHERE backend = ? AND id = ?`,
+        input.keepUntilAttached === true ? 1 : 0,
+        this.#backendId,
+        input.id,
+      );
+      return true;
+    });
+  }
+
+  // Clear the run's detached mark, unless it has already exited. One
+  // transaction, like detachExec(), so the run can't exit between the
+  // check and the change: true means its exit goes to whoever reads it,
+  // false that it went, or goes, to `onDetachedExit`. A run that was
+  // never detached has nothing to take back, and its exit goes to its
+  // readers. A kept run that ended is taken back whole: its result is
+  // the reader's, `onDetachedExit` isn't told if it hasn't been yet, and
+  // retention counts from now.
+  async attachExec(input: { id: string }): Promise<boolean> {
+    assertExecutionId(input.id);
+    if (this.#options.onDetachedExit === undefined) {
+      throw new Error(`Backend ${this.#backendId} can't detach execs without onDetachedExit.`);
+    }
+    const record = this.#recordFor(input.id);
+    if (record === undefined) {
+      throw runtimeError("ENOENT", `no such execution: ${input.id}`);
+    }
+    return this.#host.db.transactionSync(() => {
+      const row = this.#host.db.one<{ status: string; detached: number; kept: number }>(
+        `SELECT status, detached, kept FROM workspace_runtime_executions
+         WHERE backend = ? AND id = ?`,
+        this.#backendId,
+        input.id,
+      );
+      if (row === undefined) throw runtimeError("ENOENT", `no such execution: ${input.id}`);
+      if (row.status !== "running" || record.status !== "running") {
+        if (row.detached !== 1) return true;
+        if (row.kept !== 1) return false;
+        this.#host.db.run(
+          `UPDATE workspace_runtime_executions SET detached = 0, kept = 0, finished_at = ?
+           WHERE backend = ? AND id = ?`,
+          Date.now(),
+          this.#backendId,
+          input.id,
+        );
+        this.#host.db.run(
+          `DELETE FROM workspace_runtime_detached_exits WHERE backend = ? AND execution_id = ?`,
+          this.#backendId,
+          input.id,
+        );
+        return true;
+      }
+      // Its reader gets its result, so it isn't kept either.
+      this.#host.db.run(
+        `UPDATE workspace_runtime_executions SET detached = 0, kept = 0 WHERE backend = ? AND id = ?`,
         this.#backendId,
         input.id,
       );
@@ -775,7 +927,12 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
       );
       return;
     }
-    this.#queueRelaunch(record, { ...saved, attempt }, true);
+    // Its last answer may have come before the restart, while it was
+    // being released. It starts again for that answer, so it's resumed,
+    // but still counts as an attempt, so a run that keeps failing before
+    // it gets back to the answered call isn't started forever.
+    const answered = hasAnsweredCall(this.#host.db, this.#backendId, id);
+    this.#queueRelaunch(record, { ...saved, attempt }, true, answered);
   }
 
   #loadResume(record: ExecutionRecord) {
@@ -807,11 +964,13 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
   }
 
   // Queue a run to start again, on the runtime code it started on.
-  // Resuming after an answer isn't an attempt.
+  // Resuming after an answer isn't an attempt. A run that starts again
+  // for its answers is `resumed`, and `onResumed` hears about it.
   #queueRelaunch(
     record: ExecutionRecord,
     saved: NonNullable<ReturnType<typeof loadResume>>,
     counts: boolean,
+    resumed: boolean,
   ) {
     const { start } = saved;
     if (start.version !== JOURNAL_VERSION || start.fingerprint !== this.#fingerprint()) {
@@ -824,7 +983,7 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
     this.#recoveryQueue.push(() => {
       if (record.status !== "running" || record.finalization) return;
       this.#recovering.add(record.id);
-      this.#relaunch(record, saved, counts);
+      this.#relaunch(record, saved, counts, resumed);
     });
   }
 
@@ -847,23 +1006,52 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
     if (record.status !== "running" || record.finalization) return;
     record.waiting = "released";
     this.#markSettled(record.id);
+    this.#notifyPaused(record);
     this.#resumeIfAnswered(record);
   }
 
   async #releaseIsolate(record: ExecutionRecord, bridge: WorkspaceRuntimeBridge) {
     record.bridge = undefined;
     record.control?.cancel();
+    const ended = record.control?.ended;
     // Only until the isolate stops: its completion callbacks may be
     // settling this run, and that waits for this release.
     await record.control?.stopped;
     await bridge.cancelAndDrain().catch(() => undefined);
     record.control = undefined;
     record.journal = undefined;
-    // The instances close before the run counts as released, so an
-    // answer that arrives meanwhile can't resume it under them. A run
-    // that ended while its host calls drained closes them as it ends.
-    if (record.status !== "running" || record.finalization) return;
-    await this.#closeInstances(record, "paused");
+    // What the run let go of finishes, and the instances close, before
+    // the run counts as released, so an answer that arrives meanwhile
+    // can't resume it under them. They go together, since a stream's
+    // cancel may wait for an instance to close. A run that ended while
+    // its host calls drained closes them as it ends.
+    const lettingGo = bridge.finishLettingGo();
+    if (record.status !== "running" || record.finalization) return lettingGo;
+    await Promise.all([
+      lettingGo,
+      this.#closeInstances(record, "paused"),
+      this.#awaitEnded(record, ended),
+    ]);
+  }
+
+  // Wait up to `maxHostCallMs` for the call into a released run's
+  // Dynamic Worker to return, since an open call keeps the Durable
+  // Object in memory. One that takes longer is reported, and the run
+  // pauses anyway.
+  async #awaitEnded(record: ExecutionRecord, ended: Promise<void> | undefined) {
+    if (ended === undefined) return;
+    const timeoutMs = this.#options.maxHostCallMs;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<true>((resolve) => {
+      timer = setTimeout(() => resolve(true), timeoutMs);
+    });
+    try {
+      if (await Promise.race([ended.then(() => false), late])) {
+        console.error({ message: "Dynamic Worker call did not end", id: record.id, timeoutMs });
+      }
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   // Close what the run's scope holds, all at
@@ -944,7 +1132,10 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
     // A run released for an interrupt ends once its released calls and
     // closes are done.
     if (record.releasing !== undefined) await record.releasing;
-    const logged = record.instances?.size ? await this.#closeInstances(record, status) : [];
+    const [logged] = await Promise.all([
+      record.instances?.size ? this.#closeInstances(record, status) : [],
+      record.bridge?.finishLettingGo(),
+    ]);
     const events: TailEvent[] = [
       ...logged.map((value) => ({ name: "stderr" as const, value })),
       ...tail,
@@ -970,6 +1161,8 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
       payload: call.payload as WorkspaceRuntimeValue,
       since: call.since,
       metadata: this.#metadataOf(record.id),
+      // It starts to pause now.
+      paused: false,
     };
     // After the current call, so the hook can't hold up the run's release.
     void Promise.resolve()
@@ -979,22 +1172,61 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
       });
   }
 
+  // Tell `onPaused` about a run that has just paused, unless
+  // every answer came while it was, and it's about to carry on.
+  #notifyPaused(record: ExecutionRecord) {
+    const { onPaused } = this.#options;
+    if (onPaused === undefined) return;
+    let waiting: WorkspaceRuntimePendingCall[];
+    try {
+      waiting = this.#pendingCalls(record.id);
+    } catch (error) {
+      console.error({ message: "onPaused failed", id: record.id, error: String(error) });
+      return;
+    }
+    if (waiting.length === 0) return;
+    const exec: WorkspaceRuntimePausedExec = {
+      id: record.id,
+      backend: this.#backendId,
+      metadata: this.#metadataOf(record.id),
+      waiting,
+    };
+    // After the current call, so the hook can't hold up the run's resume.
+    void Promise.resolve()
+      .then(() => onPaused(exec))
+      .catch((error: unknown) => {
+        console.error({ message: "onPaused failed", id: record.id, error: String(error) });
+      });
+  }
+
   #resumeIfAnswered(record: ExecutionRecord) {
     if (record.status !== "running" || record.waiting !== "released") return;
     const saved = this.#loadResume(record);
     if (saved === undefined || saved.waitingSince !== null) return;
-    this.#queueRelaunch(record, saved, false);
+    this.#queueRelaunch(record, saved, false, true);
     this.#drainRecoveries();
   }
 
   async pending(): Promise<Omit<WorkspaceRuntimePendingCall, "backend">[]> {
-    return waitingCalls(this.#host.db, this.#backendId).map((call) => ({
-      id: call.id,
-      callId: `${call.id}:${call.seq}`,
-      payload: call.payload as WorkspaceRuntimeValue,
-      since: call.since,
-      metadata: this.#metadataOf(call.id),
-    }));
+    return this.#pendingCalls().map(({ backend: _, ...call }) => call);
+  }
+
+  // Every run's waiting calls, or one run's.
+  #pendingCalls(id?: string): WorkspaceRuntimePendingCall[] {
+    return waitingCalls(this.#host.db, this.#backendId, id).map((call) => {
+      // A run waiting across a restart was released, so it's paused, when
+      // the backend connected, and one with no record has nothing running.
+      const waiting = this.#records.get(call.id)?.waiting;
+      return {
+        id: call.id,
+        backend: this.#backendId,
+        callId: `${call.id}:${call.seq}`,
+        payload: call.payload as WorkspaceRuntimeValue,
+        since: call.since,
+        metadata: this.#metadataOf(call.id),
+        paused: waiting === undefined ? !this.#records.has(call.id) : waiting === "released",
+      };
+    });
   }
 
   // A run's metadata. A running record in memory has it with its
@@ -1065,6 +1297,7 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
     record: ExecutionRecord,
     { policy, attempt, start, waitedMs }: NonNullable<ReturnType<typeof loadResume>>,
     counts: boolean,
+    resumed: boolean,
   ) {
     const id = record.id;
     const fail = (message: string) => this.#failInterrupted(record, message);
@@ -1105,24 +1338,55 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
           ),
         });
       }
-      void this.#launch(record, {
-        capability: this.#capability(),
-        modules: start.modules,
-        entryName: start.entryName,
-        input: start.input,
-        context: {
-          env: start.env,
-          cwd: start.cwd,
-          stdin: fromBase64(start.stdin),
-          ...(durable === undefined ? {} : { durable }),
+      // Told only once its isolate has started: a run that can't start
+      // again fails instead.
+      const onStarted = resumed ? () => this.#notifyResumed(record) : undefined;
+      void this.#launch(
+        record,
+        {
+          capability: this.#capability(),
+          modules: start.modules,
+          entryName: start.entryName,
+          input: start.input,
+          context: {
+            env: start.env,
+            cwd: start.cwd,
+            stdin: fromBase64(start.stdin),
+            ...(durable === undefined ? {} : { durable }),
+          },
+          timeoutMs: remainingMs,
+          cpuMs: start.cpuMs,
+          journal,
+          // The objects the saved modules were described, or for a run saved before they were
+          // kept, the backend's own.
+          exportedObjects:
+            start.exports === undefined
+              ? this.#exportedObjects
+              : new Map(
+                  decodeValue(start.exports) as Array<[string, { kind: string; state: unknown }]>,
+                ),
         },
-        timeoutMs: remainingMs,
-        cpuMs: start.cpuMs,
-        journal,
-      });
+        onStarted,
+      );
     } catch (error) {
       fail(error instanceof Error ? error.message : String(error));
     }
+  }
+
+  #notifyResumed(record: ExecutionRecord) {
+    const { onResumed } = this.#options;
+    if (onResumed === undefined) return;
+    const exec: WorkspaceRuntimeResumedExec = {
+      id: record.id,
+      backend: this.#backendId,
+      metadata: this.#metadataOf(record.id),
+    };
+    // After the current call, so the hook can't hold up the run.
+    void Promise.resolve()
+      .then(() => onResumed(exec))
+      .catch((error: unknown) => {
+        console.error({ message: "onResumed failed", id: record.id, error: String(error) });
+      });
   }
 
   // What a run depends on to replay the same way. A run resumes only on
@@ -1232,6 +1496,8 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
         capability,
         configuredModules: this.#preparedSourceModules(),
         hostModules: this.#hostModuleExports,
+        hostObjects: this.#hostObjects,
+        hostModuleErrors: this.#hostModuleErrors,
         emptyHostModules: this.#emptyHostModules,
         nodeModules: hasNodeModules(this.#options.compatibilityFlags),
         maxSourceBytes: this.#options.maxSourceBytes,
@@ -1294,6 +1560,7 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
             seed,
             fingerprint: this.#fingerprint(),
             metadata: { ...input.metadata },
+            exports: encodeValue([...this.#exportedObjects]),
           });
           if (policy === "replay") {
             journal = this.#journalFor(record);
@@ -1313,6 +1580,7 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
         timeoutMs,
         cpuMs,
         journal,
+        exportedObjects: this.#exportedObjects,
       });
       return { id, events: this.#stream(record) };
     } finally {
@@ -1380,14 +1648,20 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
       timeoutMs: number;
       cpuMs: number;
       journal: ExecutionJournal | undefined;
+      exportedObjects: ReadonlyMap<string, { readonly kind: string; readonly state: unknown }>;
     },
+    // Called once the run's isolate has started: when its runner hands
+    // over its output, which it does before it imports the run's code.
+    onStarted?: () => void,
   ): Promise<void> {
     this.#markRunning(record.id, spec.timeoutMs);
+    let started = onStarted;
     try {
       const execution = record.execution ?? this.#execution(record.id, undefined);
       const bridge = new WorkspaceRuntimeBridge(spec.capability, {
         hostModules: this.#hostModuleFunctions,
         codemodeModules: this.#codemodeModules,
+        exportedObjects: spec.exportedObjects,
         ...this.#scopeIntegrations(record, execution),
         maxPayloadBytes: this.#options.maxCapabilityBytes,
         maxCallDurationMs: this.#options.maxHostCallMs,
@@ -1397,7 +1671,12 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
         maxTotalResponseBytes: this.#options.maxCapabilityResponseBytes,
         maxStreamBytes: this.#options.maxStreamBytes,
         maxResultBytes: this.#options.maxResultBytes,
-        onAttachOutput: (readable) => this.#pumpFrames(record, readable),
+        onAttachOutput: (readable) => {
+          const once = started;
+          started = undefined;
+          once?.();
+          return this.#pumpFrames(record, readable);
+        },
         execution,
         onWait: (call) => {
           this.#notifyWait(record, call);
@@ -1452,6 +1731,13 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
     await this.#started(input.id);
     const record = this.#recordFor(input.id);
     if (!record) throw runtimeError("ENOENT", `no such execution: ${input.id}`);
+    // Whoever kills a kept run isn't coming back for it. Cleared before
+    // it ends, so it never takes the place of a kept run still waiting.
+    this.#host.db.run(
+      `UPDATE workspace_runtime_executions SET kept = 0 WHERE backend = ? AND id = ?`,
+      this.#backendId,
+      input.id,
+    );
     await this.#cancel(record, "Execution cancelled.\n");
   }
 
@@ -1759,19 +2045,20 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
       },
     };
     if (subscriber.index === -1) subscriber.index = record.events.length;
+    // Refused here rather than as a stream that fails on its first read,
+    // so a caller with a handle knows it can read the run. The exec tool
+    // takes a detached run back before it reads it, and a run taken back
+    // for a read that fails would end with nobody told.
+    const activeStreams = this.#activeStreams.get(record.id) ?? 0;
+    if (activeStreams >= this.#options.maxExecutionSubscribers) {
+      throw runtimeError(
+        "EEXEC_BUSY",
+        `execution ${record.id} has too many active event subscribers`,
+      );
+    }
     return new ReadableStream<WorkspaceRuntimeEvent>({
       start: (controller) => {
         subscriber.controller = controller;
-        const activeStreams = this.#activeStreams.get(record.id) ?? 0;
-        if (activeStreams >= this.#options.maxExecutionSubscribers) {
-          controller.error(
-            runtimeError(
-              "EEXEC_BUSY",
-              `execution ${record.id} has too many active event subscribers`,
-            ),
-          );
-          return;
-        }
         this.#activeStreams.set(record.id, activeStreams + 1);
         if (record.status === "running") record.subscribers.add(subscriber);
       },
@@ -1913,11 +2200,13 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
   #prune() {
     const cutoff = Date.now() - this.#options.retentionMs;
     this.#host.db.transactionSync(() => {
+      // Kept runs wait for whoever comes back for them, up to a limit of
+      // their own below.
       this.#host.db.run(
         `DELETE FROM workspace_runtime_events
          WHERE backend = ? AND execution_id IN (
            SELECT id FROM workspace_runtime_executions
-           WHERE backend = ? AND status != 'running' AND finished_at < ?
+           WHERE backend = ? AND status != 'running' AND kept = 0 AND finished_at < ?
          )`,
         this.#backendId,
         this.#backendId,
@@ -1925,7 +2214,7 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
       );
       this.#host.db.run(
         `DELETE FROM workspace_runtime_executions
-         WHERE backend = ? AND status != 'running' AND finished_at < ?`,
+         WHERE backend = ? AND status != 'running' AND kept = 0 AND finished_at < ?`,
         this.#backendId,
         cutoff,
       );
@@ -1941,13 +2230,18 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
           this.#backendId,
         );
       }
-      const excess = this.#host.db.all<{ id: string }>(
-        `SELECT id FROM workspace_runtime_executions
-         WHERE backend = ? AND status != 'running'
-         ORDER BY finished_at DESC, created_at DESC, rowid DESC
-         LIMIT -1 OFFSET ?`,
-        this.#backendId,
-        this.#options.maxRetainedExecutions,
+      // As many finished runs as the backend retains, and as many kept
+      // ones besides.
+      const excess = [0, 1].flatMap((kept) =>
+        this.#host.db.all<{ id: string }>(
+          `SELECT id FROM workspace_runtime_executions
+           WHERE backend = ? AND status != 'running' AND kept = ?
+           ORDER BY finished_at DESC, created_at DESC, rowid DESC
+           LIMIT -1 OFFSET ?`,
+          this.#backendId,
+          kept,
+          this.#options.maxRetainedExecutions,
+        ),
       );
       for (const { id } of excess) {
         this.#host.db.run(
@@ -2101,6 +2395,10 @@ function startJavaScriptExecution(options: {
   run.catch(() => undefined);
   return {
     stopped,
+    ended: run.then(
+      () => undefined,
+      () => undefined,
+    ),
     completion,
     cancel() {
       if (cancelled) return;

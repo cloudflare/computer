@@ -1,5 +1,15 @@
 # @cloudflare/remote-exec
 
+## 0.11.5
+
+### Upgrading
+
+`remote-exec` moved from protocol 1 to protocol 2 so commands can survive Durable Object restarts. If your container image copies `remote-exec` from `ghcr.io/cloudflare/computer-remote-exec`, rebuild it with the `0.11.5` tag before deploying `@cloudflare/computer@0.11.5`, or the host will refuse the protocol 1 binary. Also make sure your container runs an init process such as `tini` or `docker-init` as PID 1 to reap exited keeper processes. See [Surviving restarts](https://github.com/cloudflare/computer/blob/main/docs/20_remote_exec.md#surviving-restarts).
+
+### Patch Changes
+
+- [#355](https://github.com/cloudflare/computer/pull/355) Commands run with `createExecModule()` and `remoteExec()` now outlive a restart of the Durable Objects they run through; see [Surviving restarts](https://github.com/cloudflare/computer/blob/main/docs/20_remote_exec.md#surviving-restarts). ([`b7d61b7`](https://github.com/cloudflare/computer/commit/b7d61b7a812715b817568b0060ea43dd2eb742f2)) - Thanks [@scuffi](https://github.com/scuffi)
+
 ## 0.11.4
 
 ## 0.11.3

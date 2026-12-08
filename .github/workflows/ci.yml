@@ -138,6 +138,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - name: agent-modules
+            workspace: "@example/computer-agent-modules"
+            path: examples/agent-modules
           - name: artifacts
             workspace: "@example/computer-artifacts"
             path: examples/artifacts

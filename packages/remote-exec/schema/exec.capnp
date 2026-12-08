@@ -8,7 +8,9 @@
 
 @0xf207ac577c32e5f0;
 
-const protocolVersion :UInt16 = 1;
+# 2: Begin.retentionMs, Reattach/Reattached (commands that outlive the call's execs), and
+#    RunSpec.stdin and mergeStderr for them.
+const protocolVersion :UInt16 = 2;
 
 struct Entry {
   path   @0 :Text;          # relative to the root, "/"-separated, no "..", no leading "/"
@@ -39,6 +41,14 @@ struct RunSpec {
   cwd  @1 :Text;
   env  @2 :List(EnvVar);    # added to the image's environment
   user @3 :Text;            # "uid:gid" or ""
+  # With a keeper only (Begin.retentionMs > 0), whose command otherwise gets /dev/null as stdin
+  # and its own stderr:
+  stdin       @4 :Bool;     # run's stdin carries the command's, framed: chunks of a u32
+                            # little-endian length and that many bytes, then a 0 length for the
+                            # end. EOF without it is a disconnect, which leaves stdin open.
+  mergeStderr @5 :Bool;     # stderr goes to stdout's pipe, so one spool keeps them interleaved
+  ignoreStdout @6 :Bool;    # the stream goes to /dev/null, not to a spool nobody reads
+  ignoreStderr @7 :Bool;
 
   struct EnvVar {
     name  @0 :Text;
@@ -76,6 +86,7 @@ struct Request {
     signal     @6 :UInt8;
     pull       @7 :Void;
     close      @8 :Void;
+    reattach   @9 :Reattach;  # first request on `session --attach`, instead of Begin
   }
 
   struct Begin {
@@ -84,6 +95,15 @@ struct Request {
     lock          @2 :Bool;
     lockTimeoutMs @3 :UInt32;
     protocol      @4 :UInt16;
+    retentionMs   @5 :UInt32;  # 0: the command dies with the call (protocol 1). Otherwise a keeper
+                               # owns it, spools its output, and keeps it this long for a reattach
+                               # after the host goes.
+  }
+
+  struct Reattach {
+    protocol   @0 :UInt16;
+    stdoutFrom @1 :UInt64;    # bytes of stdout the host already has; the spool resumes there
+    stderrFrom @2 :UInt64;
   }
 
   struct Push {
@@ -113,6 +133,20 @@ struct Response {
     pullEnd    @8 :Report;
     error      @9 :Error;
     closed     @10 :Void;
+    reattached @11 :Reattached;
+  }
+
+  struct Reattached {
+    protocol     @0 :UInt16;
+    version      @1 :Text;
+    token        @2 :Data;    # 16 bytes, for `remote-exec run`, then awaitStart, as after prepared
+    pid          @3 :UInt32;
+    exited       @4 :Bool;
+    exitCode     @5 :Int32;
+    stdoutLength @6 :UInt64;  # spooled so far
+    stderrLength @7 :UInt64;
+    stdinOpen    @8 :Bool;    # the command's framed stdin hasn't ended: what was in flight when
+                              # the host went is lost, so it can't be carried on exactly
   }
 
   struct Begun {
@@ -123,7 +157,7 @@ struct Response {
   }
 
   struct Error {
-    code    @0 :Text;        # protocol, busy, attach-timeout, spawn, io, limit
+    code    @0 :Text;        # protocol, busy, attach-timeout, spawn, io, limit, gone, exists, unstarted, lost
     message @1 :Text;
     errno   @2 :Int32;
   }

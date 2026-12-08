@@ -83,7 +83,7 @@ in one of two ways, using the same version as `@cloudflare/computer`.
 `linux/amd64` and `linux/arm64`, at `/usr/local/bin/remote-exec`:
 
 ```dockerfile
-FROM ghcr.io/cloudflare/computer-remote-exec:0.11.4 AS remote-exec
+FROM ghcr.io/cloudflare/computer-remote-exec:0.11.5 AS remote-exec
 
 FROM debian:stable-slim
 COPY --from=remote-exec /usr/local/bin/remote-exec /usr/local/bin/remote-exec
@@ -155,7 +155,10 @@ const binaries = bundledRemoteExec({ x86_64 });
 ```
 
 Either way, the module checks that the binary speaks its protocol before running anything.
-`remote-exec` keeps its state in `/var/lib/remote-exec` and `/run/remote-exec`.
+`remote-exec` keeps its state in `/var/lib/remote-exec` and `/run/remote-exec`. A Worker that
+carries the binary replaces an older one in the container by itself. An image with the binary
+copied in has to be rebuilt with the new one when the protocol changes, as it did for protocol 2,
+which keeps commands running through restarts: until then, the module refuses the older binary.
 
 ### 3. Register the module
 
@@ -208,6 +211,7 @@ new CodemodeBackend({
 | `description` | What the model reads about the module, in place of `EXEC_DESCRIPTION`. Build on it to add notes about your containers: `` `${EXEC_DESCRIPTION} Commands time out after 2 minutes.` ``. |
 | `workspaceRoot`, `containerRoot` | The directories that map to each other. Both default to `/workspace`. |
 | `limits` | `maxFileBytes`, `maxSyncBytes` and `maxSyncFiles`. The defaults are 32 MiB, 512 MiB and 50,000. Files over a limit are skipped and reported. |
+| `reattach` | How commands outlive a restart of either Durable Object: see [Surviving restarts](#surviving-restarts). |
 
 ## Usage
 
@@ -293,9 +297,75 @@ session ends and the root's lock is freed.
 
 The process works in [replayable runs](./17_isolate_javascript.md#interrupted-executions) too.
 Every call it makes is journaled, so a replay gives the same output and exit code without running
-anything. A command can't run twice safely, so a run interrupted during `exec()` itself fails
-rather than run it again. After a replay, a call the journal doesn't hold finds the command gone, since
-it was stopped when the run paused or the Durable Object restarted, and fails saying so.
+anything. After a replay, a call the journal doesn't hold carries on with the command, and so does
+`exec()` itself, interrupted while it started one: see [Surviving restarts](#surviving-restarts).
+A command its code paused or released was stopped, and a call on it fails saying so.
+
+### Surviving restarts
+
+A command's bytes pass through two Durable Objects: the one that holds the Workspace, and the
+container's. A deploy of either one's Worker resets it. The command goes on running, and the code
+reading it doesn't notice. For a restart of the Workspace's, the run has to replay:
+
+```ts
+new CodemodeBackend({
+  loader: env.LOADER,
+  onInterrupt: "replay", // so a run outlives a restart of this Durable Object
+  modules: {
+    "codemode:exec": createExecModule({ target, fs, binaries }),
+  },
+});
+```
+
+- **A restart of the container's Durable Object.** The container keeps running, and so does the
+  command: a keeper process in the container owns it and spools its output to disk. The module
+  reconnects through a fresh `target(context)` and carries on reading from where it was.
+- **A restart of the Workspace's Durable Object.** The run replays from its journal, which holds
+  how many bytes of each stream code had read. The first call the journal doesn't hold reconnects
+  to the command, and each stream resumes at its own count, so code sees every byte once and in
+  order. A restart while `exec()` itself runs is safe too: the command's id comes from the call's,
+  so running the call again finds the command the first attempt started. The exception is a
+  command whose `stdin` is a stream: the replay answers the stream's chunks from the journal, so a
+  command started again wouldn't get them, and the run fails instead. In a run that doesn't
+  replay, the restart ends the run, and the command ends once nobody has reconnected for
+  `retentionMs`.
+- **Stdin.** The keeper holds the command's stdin as it holds its output: what's sent is spooled
+  as it arrives, however slowly the command reads it. Once stdin has ended, as a string does at
+  once, a stream when it's done and `"pipe"` when it's closed, a restart doesn't matter. A restart
+  while it's still open stops the command, which fails with `RemoteExecError` code `stdin`: what
+  was being written when the connection broke is lost, so it can't carry on exactly.
+- **When it can't.** A container replaced in the meantime, such as by a deploy that changes its
+  image, has lost the command, and it fails with `gone`. So does one nobody reconnected to within
+  `retentionMs`.
+- **Around the exit.** Two short windows are still open. A restart of the Workspace's Durable
+  Object after the command exits but before the run records its result finds the command gone. A
+  restart of the container's during the pull after the exit fails the pull, which may have
+  written some of the files already.
+
+| `reattach` option | |
+| --- | --- |
+| `retentionMs` | How long the container keeps a command nobody is attached to, and so how long to keep trying to reconnect, with exponential backoff and jitter. Default 3 minutes. |
+| `target()` | The target for each reconnect. Defaults to a fresh `target(context)`. |
+| `shouldReconnect(error)` | Which errors mean the call broke and the container may be fine, so it should reconnect. Defaults to `isDisconnect()`, which knows the platform's. |
+| `onReattach(event)` | Called before each attempt, with the error and both streams' offsets, for logs. |
+
+The container must outlast a reset:
+
+- Keep `ExecSandbox`'s `inactivityTimeoutMs` at least `retentionMs`. Its default, 10 minutes, is
+  longer than the 3 `retentionMs` defaults to.
+- Leave room on disk. `REMOTE_EXEC_SPOOL_MAX_BYTES`, in the image's environment, is how much of a
+  stream the keeper holds that hasn't been delivered, 64 MiB by default: past it, whoever writes
+  waits. What has been delivered stays on disk until the command's session ends. A stream that's
+  `"ignore"`d goes to `/dev/null`, and takes none.
+- `ExecSandbox` holds its snapshot while commands are kept, and remembers its egress route in
+  storage: after a restart it routes the container again for the same egress, and refuses any
+  other while kept commands still run. Without a saved route, as for a `ContainerExec` with no
+  `routeStore`, it can't tell, so it refuses every egress until they've exited.
+- It asks `remote-exec jobs` which commands are kept, at its `agentPath`, `/usr/local/bin/remote-exec`
+  by default. Give it the same `agentPath` as the module, or it finds no binary and counts none.
+- Run an init as the image's PID 1, such as `tini` or `docker-init`. A keeper that exits becomes a
+  zombie until PID 1 reaps it, and `sleep infinity` never does. Zombies hold only a process id,
+  and remote-exec ignores them.
 
 ### Read-only code
 
@@ -411,7 +481,15 @@ Each command uses two `exec()` calls in the container:
 
 After the command exits, the session reports what changed and the Worker pulls those files.
 Each command runs in its own session and process group, and anything still running when it exits
-is stopped. If the Worker goes away, the session kills the command.
+is stopped.
+
+The session hands the command to a keeper: a process of its own that outlives the `exec()` calls.
+`run` carries the command's stdin to it, framed, so the keeper can tell its end from a broken call,
+and carries back the command's output. The keeper spools stdin, stdout and stderr under
+`/var/lib/remote-exec/jobs/<id>/`. Past `REMOTE_EXEC_SPOOL_MAX_BYTES` of a stream not yet delivered,
+its writer waits, as on a full pipe. A reconnecting `remote-exec session --attach` asks for the
+output from byte offsets. If nobody attaches for `retentionMs`, the keeper ends the command.
+`remote-exec jobs` lists the commands kept.
 
 You can also call the protocol directly from a Durable Object, without codemode, using
 `remoteExec(config, argv, options)`. It returns a process with raw streams. Call
