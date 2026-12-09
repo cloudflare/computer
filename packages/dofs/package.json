@@ -36,7 +36,7 @@
   "devDependencies": {
     "@cloudflare/vitest-plugin": "^1.10.3",
     "@cloudflare/workers-types": "^4.20260616.1 || ^5.20260921.1",
-    "cf": "^1.0.0-rc.7",
+    "cf": "^1.0.0",
     "tsdown": "^0.23.1",
     "typescript": "^6.0.3",
     "vitest": "^4.1.12"
