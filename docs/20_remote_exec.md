@@ -363,9 +363,14 @@ The container must outlast a reset:
   `routeStore`, it can't tell, so it refuses every egress until they've exited.
 - It asks `remote-exec jobs` which commands are kept, at its `agentPath`, `/usr/local/bin/remote-exec`
   by default. Give it the same `agentPath` as the module, or it finds no binary and counts none.
-- Run an init as the image's PID 1, such as `tini` or `docker-init`. A keeper that exits becomes a
-  zombie until PID 1 reaps it, and `sleep infinity` never does. Zombies hold only a process id,
-  and remote-exec ignores them.
+- PID 1 doesn't need to reap, so `sleep infinity` is fine. The `remote-exec session` exec that
+  started a keeper waits for it and reaps it, so that exec keeps running, with its streams
+  closed, until the command's keeper exits. Only if that exec is killed outright does its keeper
+  end as a zombie under PID 1, unless PID 1 is an init such as `tini` or `docker-init`. Zombies
+  hold only a process ID, and remote-exec ignores them.
+  The reaping is in remote-exec, so upgrade it with the Worker: a Worker that carries `binaries`
+  installs its build, but a remote-exec copied into the image stays old until you rebuild the
+  image from the `computer-remote-exec` tag that matches `@cloudflare/computer`.
 
 ### Read-only code
 
@@ -489,7 +494,8 @@ and carries back the command's output. The keeper spools stdin, stdout and stder
 `/var/lib/remote-exec/jobs/<id>/`. Past `REMOTE_EXEC_SPOOL_MAX_BYTES` of a stream not yet delivered,
 its writer waits, as on a full pipe. A reconnecting `remote-exec session --attach` asks for the
 output from byte offsets. If nobody attaches for `retentionMs`, the keeper ends the command.
-`remote-exec jobs` lists the commands kept.
+`remote-exec jobs` lists the commands kept. The first session, the keeper's parent, waits for the
+keeper to exit and reaps it, so the keeper never becomes PID 1's to reap.
 
 You can also call the protocol directly from a Durable Object, without codemode, using
 `remoteExec(config, argv, options)`. It returns a process with raw streams. Call
