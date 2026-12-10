@@ -1,5 +1,11 @@
 # @cloudflare/remote-exec
 
+## 0.11.6
+
+### Patch Changes
+
+- [#363](https://github.com/cloudflare/computer/pull/363) Kept commands no longer leave a zombie process behind in containers whose PID 1 doesn't reap, such as `sleep infinity`; see [Surviving restarts](https://github.com/cloudflare/computer/blob/main/docs/20_remote_exec.md#surviving-restarts). ([`e683cfd`](https://github.com/cloudflare/computer/commit/e683cfddf68b7f734059df3ea6b88dddae85072e)) - Thanks [@ben-reitz](https://github.com/ben-reitz)
+
 ## 0.11.5
 
 ### Upgrading
