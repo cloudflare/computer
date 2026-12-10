@@ -325,12 +325,12 @@ exists, but operations fail with a clear "Workspace Artifacts binding
 is not configured" error. Its help prints the same notice instead of
 describing session or namespace access that is not available.
 
-The binding stanza in the consumer's Wrangler config:
+The binding in the consumer's `cloudflare.config.ts`:
 
-```jsonc
-{
-  "artifacts": [{ "binding": "ARTIFACTS", "namespace": "default" }]
-}
+```ts
+env: {
+  ARTIFACTS: bindings.artifacts({ namespace: "default" }),
+},
 ```
 
 Inside `bash.exec`, `artifacts repo list` then forwards across the

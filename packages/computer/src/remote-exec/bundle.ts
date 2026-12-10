@@ -54,16 +54,18 @@ type NodeFs = typeof import("node:fs");
  * The remote-exec builds a Worker carries as files, by architecture, read with `node:fs` (it needs
  * `nodejs_compat`) a chunk at a time, so no build is ever held in memory whole: hashing streams it
  * once per isolate, and installing streams it into the container. Carry only the architectures
- * your containers run; Cloudflare runs `linux/amd64`, and so does `wrangler dev`.
+ * your containers run; Cloudflare runs `linux/amd64`, and so does `cf dev`.
  *
  * In a Worker, the files are under `/bundle`, where workerd puts every module of the upload under
  * its name. Include the build as its own module rather than importing it, which would rename it to
- * a content hash: in `wrangler.jsonc`,
+ * a content hash. With the Wrangler bundler, in `wrangler.config.ts`:
  *
- * ```jsonc
- * "base_dir": "bin", // just the build: wider, and default rules upload more (*.txt, *.bin)
- * "find_additional_modules": true,
- * "rules": [{ "type": "Data", "globs": ["remote-exec"], "fallthrough": false }]
+ * ```ts
+ * defineWranglerConfig({
+ *   baseDir: "bin", // just the build: wider, and default rules upload more (*.txt, *.bin)
+ *   findAdditionalModules: true,
+ *   rules: [{ type: "Data", globs: ["remote-exec"], fallthrough: false }],
+ * });
  * ```
  *
  * ```ts

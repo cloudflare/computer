@@ -92,7 +92,7 @@ CMD ["sleep", "infinity"]
 
 **Or have the Worker carry it.** The build for your containers comes from the
 `@cloudflare/computer@<version>` GitHub release, checked against its `SHA256SUMS`. Cloudflare runs
-containers as `linux/amd64`, and `vite dev` and `wrangler dev` build them that way, so that's
+containers as `linux/amd64`, and `cf dev`, `vite dev` and `wrangler dev` build them that way, so that's
 `remote-exec-linux-x86_64`, about 1.5 MB. Pass it as `binaries`, and the module copies it into the
 container on the first command, and again whenever the container has lost it. This works with any
 image that has a POSIX shell and the usual core utilities. A container of an architecture the
@@ -124,18 +124,23 @@ takes `arch` for the architectures to carry (`x86_64` by default), `version` for
 and `builds` for a directory of local builds. For TypeScript, add
 `"@cloudflare/computer/vite/client"` to `compilerOptions.types`. The plugin needs
 `@cloudflare/vite-plugin` 1.68.0 or later, whose workerd keeps a container's `exec()` streams open
-until they finish.
+until they finish, and a 1.x release deployed with `wrangler deploy`: `@cloudflare/vite-plugin` 2.0,
+which `cf` uses, leaves the emitted build out of the upload, so the Worker would deploy without it.
 
-With Wrangler, download the build yourself, upload it as a module of its own, and stream it with
-`fileRemoteExec()`. workerd shows the module under `/bundle` by its path relative to `base_dir`.
-Importing it would rename it to a content hash, and hold it in memory:
+With the Wrangler bundler, download the build yourself, upload it as a module of its own, and
+stream it with `fileRemoteExec()`. workerd shows the module under `/bundle` by its path relative to
+`baseDir`. Importing it would rename it to a content hash, and hold it in memory:
 
-```jsonc
-// wrangler.jsonc, with the build saved as bin/remote-exec. base_dir is bin/ alone: a wider
-// directory has wrangler upload, and watch, everything its default rules match (*.txt, *.bin).
-"base_dir": "bin",
-"find_additional_modules": true,
-"rules": [{ "type": "Data", "globs": ["remote-exec"], "fallthrough": false }]
+```ts
+// wrangler.config.ts, with the build saved as bin/remote-exec. baseDir is bin/ alone: a wider
+// directory has Wrangler upload, and watch, everything its default rules match (*.txt, *.bin).
+import { defineWranglerConfig } from "wrangler/experimental-config";
+
+export default defineWranglerConfig({
+  baseDir: "bin",
+  findAdditionalModules: true,
+  rules: [{ type: "Data", globs: ["remote-exec"], fallthrough: false }],
+});
 ```
 
 ```ts
@@ -183,21 +188,37 @@ new CodemodeBackend({
 });
 ```
 
-`wrangler.jsonc` needs the two Durable Objects, the container, and the Worker Loader for codemode:
+`cloudflare.config.ts` needs the two Durable Objects, the container, and the Worker Loader for
+codemode:
 
-```jsonc
-{
-  "compatibility_flags": ["nodejs_compat"],
-  "worker_loaders": [{ "binding": "LOADER" }],
-  "containers": [{ "class_name": "Sandbox", "image": "./Dockerfile" }],
-  "durable_objects": {
-    "bindings": [
-      { "name": "SANDBOX", "class_name": "Sandbox" },
-      { "name": "WORKSPACE", "class_name": "WorkspaceObject" }
-    ]
+```ts
+import { bindings, defineConfig, defineContainer, exports } from "cf/config";
+
+const sandbox = defineContainer({
+  // A Worker first deployed with Wrangler has a container named "<worker>-<class name>",
+  // lowercased. Keep that name, or the deploy creates a second container application.
+  name: "my-worker-sandbox",
+  image: { dockerfile: "./Dockerfile" },
+});
+
+export default defineConfig({
+  containers: [sandbox],
+  worker: {
+    name: "my-worker",
+    compatibilityDate: "2026-08-11",
+    compatibilityFlags: ["nodejs_compat"],
+    entrypoint: "src/index.ts",
+    env: {
+      SANDBOX: bindings.durableObject({ worker: "my-worker", exportName: "Sandbox" }),
+      WORKSPACE: bindings.durableObject({ worker: "my-worker", exportName: "WorkspaceObject" }),
+      LOADER: bindings.workerLoader(),
+    },
+    exports: {
+      Sandbox: exports.durableObject({ storage: "sqlite", container: sandbox }),
+      WorkspaceObject: exports.durableObject({ storage: "sqlite" }),
+    },
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Sandbox", "WorkspaceObject"] }]
-}
+});
 ```
 
 | `createExecModule()` option | |
