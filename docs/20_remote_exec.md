@@ -368,6 +368,9 @@ The container must outlast a reset:
   closed, until the command's keeper exits. Only if that exec is killed outright does its keeper
   end as a zombie under PID 1, unless PID 1 is an init such as `tini` or `docker-init`. Zombies
   hold only a process ID, and remote-exec ignores them.
+  The reaping is in remote-exec, so upgrade it with the Worker: a Worker that carries `binaries`
+  installs its build, but a remote-exec copied into the image stays old until you rebuild the
+  image from the `computer-remote-exec` tag that matches `@cloudflare/computer`.
 
 ### Read-only code
 
