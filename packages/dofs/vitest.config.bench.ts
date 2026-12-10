@@ -1,7 +1,7 @@
-import { cloudflareTest } from "@cloudflare/vitest-pool-workers";
+import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import { defineConfig } from "vitest/config";
 
-// Benchmark runner. Reuses the workerd-backed pool (same wrangler
+// Benchmark runner. Reuses the workerd-backed pool (same Worker
 // config as the workers test project) so the harness drives a REAL
 // Durable Object SqlStorage — NOT the node SQLiteTestStorage fixture,
 // which caches prepared statements and would understate per-statement
@@ -10,7 +10,7 @@ import { defineConfig } from "vitest/config";
 export default defineConfig({
   plugins: [
     cloudflareTest({
-      wrangler: { configPath: "./tests/wrangler.jsonc" },
+      config: "./tests/cloudflare.config.ts",
     }),
   ],
   test: {

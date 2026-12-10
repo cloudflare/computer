@@ -5,7 +5,7 @@
 // bundled ShellWorker, WorkspaceServiceProxy, fs round-trip) only
 // works under workerd. Drives that path through SELF.fetch.
 
-import { cloudflareTest } from "@cloudflare/vitest-pool-workers";
+import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import { defineConfig } from "vitest/config";
 
 import { shellModuleAliases } from "./test-helpers/shell-module-aliases";
@@ -13,7 +13,7 @@ import { shellModuleAliases } from "./test-helpers/shell-module-aliases";
 export default defineConfig({
   plugins: [
     cloudflareTest({
-      wrangler: { configPath: "./tests/wrangler.worker-backend.jsonc" },
+      config: "./tests/cloudflare.worker-backend.config.ts",
     }),
   ],
   resolve: {

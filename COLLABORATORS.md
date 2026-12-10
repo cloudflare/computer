@@ -90,7 +90,7 @@ npm run build:all     # libraries, bundled binaries, docker images
 
 `build:all` is the union of `build`, `build:bin`, and `build:docker`. Only run it if you need the binary or Docker artifacts. It is slow.
 
-Every example's Worker binding types are generated, not committed. Each example owns a `build:types` script that runs `wrangler types` against its `wrangler.jsonc` and, where the example documents secrets, its committed env template. The repo-root `postinstall` hook runs all of them, so `npm install` leaves a `worker-configuration.d.ts` in every example. Rerun `npm run build:types` after changing a `wrangler.jsonc` or an env template; the example's typecheck fails against a stale file.
+Every example's Worker binding types are generated, not committed. Each example owns a `build:types` script. For an example configured with `wrangler.jsonc` it runs `wrangler types` against that file and, where the example documents secrets, its committed env template, and writes `worker-configuration.d.ts`. For an example configured with `cloudflare.config.ts` it runs `cf workers types`, which writes `.cloudflare/types`. The repo-root `postinstall` hook runs all of them, so `npm install` leaves generated types in every example. Rerun `npm run build:types` after changing an example's Worker configuration or env template; the example's typecheck fails against stale types.
 
 ## Commit messages
 

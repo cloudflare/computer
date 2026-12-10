@@ -1,6 +1,6 @@
 // Restartable sync benchmark.
 //
-// Runs under @cloudflare/vitest-pool-workers so every statement drives a
+// Runs under @cloudflare/vitest-plugin so every statement drives a
 // REAL Durable Object SqlStorage. That matters more here than in most
 // harnesses: the whole point of block-at-a-time sync is to stay inside a
 // Durable Object's CPU allowance, and the node SQLiteTestStorage fixture

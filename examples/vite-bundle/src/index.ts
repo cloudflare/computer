@@ -89,7 +89,7 @@ async function handleExec(request: Request, env: Env, name: string): Promise<Res
   }
 
   const stub = env.Agent.get(env.Agent.idFromName(name));
-  // `wrangler types` doesn't surface the accessor the withWorkspace
+  // `cf workers types` doesn't surface the accessor the withWorkspace
   // mixin installs, so cast at the boundary.
   const ws = await getWorkspace(stub as unknown as Parameters<typeof getWorkspace>[0]);
   try {

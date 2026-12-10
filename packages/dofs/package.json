@@ -34,11 +34,11 @@
     }
   },
   "devDependencies": {
-    "@cloudflare/vitest-pool-workers": "^0.22.0",
+    "@cloudflare/vitest-plugin": "^1.10.3",
     "@cloudflare/workers-types": "^4.20260616.1 || ^5.20260921.1",
+    "cf": "^1.0.0",
     "tsdown": "^0.23.1",
     "typescript": "^6.0.3",
-    "vitest": "^4.1.12",
-    "wrangler": "^4.148.0"
+    "vitest": "^4.1.12"
   }
 }

@@ -14,7 +14,7 @@
       "@cloudflare/workers-types",
       "vitest/globals",
       "node",
-      "@cloudflare/vitest-pool-workers/types"
+      "@cloudflare/vitest-plugin/types"
     ]
   },
   "include": ["src/**/*.ts", "tests/**/*.ts", "*.ts"]
