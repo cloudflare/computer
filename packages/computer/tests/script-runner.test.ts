@@ -1823,6 +1823,38 @@ describe("durable executions", () => {
     expect(await calls()).toEqual({ fetch: 2, gate: 2 });
   });
 
+  it("replays fetch bodies read side by side with a timer", async () => {
+    await start("durable-fetch-race", {
+      source: `
+        import { gate } from "codemode:test-host";
+        export default async function () {
+          const order = [];
+          const read = async (bytes, name) => {
+            const reader = (await fetch("https://gateway.test/bytes/" + bytes)).body.getReader();
+            let total = 0;
+            for (;;) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              total += value.byteLength;
+              order.push(name);
+            }
+            return total;
+          };
+          const timer = new Promise((resolve) => setTimeout(() => resolve(order.push("timer")), 5));
+          const [a, b] = await Promise.all([read(150000, "a"), read(90000, "b"), timer]);
+          console.log(order.join(","));
+          await gate();
+          return { a, b };
+        }
+      `,
+      onInterrupt: "replay",
+      network: true,
+    });
+    const settled = await result("durable-fetch-race", { network: true });
+    expect(settled).toMatchObject({ status: "completed", value: { a: 150000, b: 90000 } });
+    expect(await calls()).toEqual({ fetch: 2, gate: 2 });
+  });
+
   it("doesn't count a replayable run's fetches toward its capability calls", async () => {
     await start("durable-many-fetches", {
       source: `
