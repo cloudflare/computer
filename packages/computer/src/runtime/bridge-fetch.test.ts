@@ -511,6 +511,38 @@ describe("WorkspaceRuntimeBridge fetch bodies", () => {
     expect(messages[0]).toBe("Workspace execution streams exceed 102400 bytes.");
   });
 
+  it("counts the body bytes in a fetch's answer against maxStreamBytes", async () => {
+    // More than the answer carries, so the host is still reading it when the answer is refused.
+    const body = source(200 * KiB, { chunk: 48 * KiB });
+    const target = hostBridge(async () => new Response(body.stream), {
+      journal: memoryJournal().journal,
+      maxStreamBytes: 32 * KiB,
+    });
+    const response = await target.call("net.fetch", [request("f1")]);
+    expect("error" in response && response.error.message).toBe(
+      "Workspace execution streams exceed 32768 bytes.",
+    );
+    await vi.waitFor(() => expect(body.state.wasCancelled).toBe(true));
+  });
+
+  it("counts a replayed fetch's body bytes as the first attempt did", async () => {
+    const memory = memoryJournal();
+    const options = { journal: memory.journal, maxStreamBytes: 80 * KiB };
+    const respond = async () => new Response(source(48 * KiB, { chunk: 48 * KiB }).stream);
+    const first = hostBridge(respond, options);
+    expect(result(await first.call("net.fetch", [request("f1")]))).toMatchObject({ done: true });
+
+    // The run resumes, replays its first fetch, and makes a second one live, which the first
+    // attempt would have refused too.
+    memory.restart();
+    const resumed = hostBridge(respond, options);
+    expect(result(await resumed.call("net.fetch", [request("f1")]))).toMatchObject({ done: true });
+    const second = await resumed.call("net.fetch", [request("f2")]);
+    expect("error" in second && second.error.message).toBe(
+      "Workspace execution streams exceed 81920 bytes.",
+    );
+  });
+
   it("cancels the bodies a run left open when it ends", async () => {
     const body = source(5 * MiB);
     const target = hostBridge(async () => new Response(body.stream));

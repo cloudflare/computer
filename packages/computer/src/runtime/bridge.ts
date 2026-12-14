@@ -670,6 +670,9 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
         if (isStreamCall(name)) this.#streamBytes += streamCost(name, bytes, true) ?? 0;
         else this.#responseBytes += bytes;
       }
+      if (isFetch && step.response.uncounted !== true) {
+        this.#streamBytes += fetchBodyBytes(step.response);
+      }
       this.#noteIterator(name, args, step.response);
       this.#refundAgain(name, step.response);
       return Promise.resolve(
@@ -845,7 +848,25 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
     // the isolate can see.
     const delivered = call
       .then((response) => {
-        if (isFetch) return "result" in response ? { result: response.result } : response;
+        if (isFetch) {
+          if (!("result" in response)) return response;
+          // The body bytes that came with the head count as a body read's would. A run that
+          // doesn't replay journals nothing, so only a replayable one counts them.
+          const bytes = this.#journal === undefined ? 0 : fetchBodyBytes(response);
+          if (this.#streamBytes + bytes > this.#maxStreamBytes) {
+            const id = (args[0] as { id?: unknown } | null)?.id;
+            if (typeof id === "string") this.#cancelFetchBody([id]);
+            return {
+              ...boundedError(
+                new Error(`Workspace execution streams exceed ${this.#maxStreamBytes} bytes.`),
+                this.#maxPayloadBytes,
+              ),
+              uncounted: true as const,
+            };
+          }
+          this.#streamBytes += bytes;
+          return { result: response.result };
+        }
         const delivered = (): BridgeResponse =>
           "result" in response
             ? {
@@ -2037,6 +2058,14 @@ function concatBytes(chunks: readonly Uint8Array[], size: number): Uint8Array {
     offset += chunk.byteLength;
   }
   return bytes;
+}
+
+// The body bytes a fetch's answer carries beside the head: none in an answer from code older than
+// streamed bodies, whose whole body was bounded by the payload limit alone.
+function fetchBodyBytes(response: object): number {
+  if (!("result" in response)) return 0;
+  const first = (response.result as { first?: unknown } | null | undefined)?.first;
+  return first instanceof Uint8Array ? first.byteLength : 0;
 }
 
 // What the isolate builds a fetch response from, besides its body.
