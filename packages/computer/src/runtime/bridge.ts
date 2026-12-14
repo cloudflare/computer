@@ -1475,9 +1475,10 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
     return { done: true, value: outcome.value.value ?? null };
   }
 
-  // The most bytes one read answers with, leaving room for the envelope.
+  // The most bytes one read answers with, leaving room for the envelope. A whole number, since
+  // a byte array can only be cut at one.
   get #chunkBytes(): number {
-    return Math.max(1, this.#maxPayloadBytes - 64);
+    return Math.max(1, Math.floor(this.#maxPayloadBytes) - 64);
   }
 
   async #readMember(
@@ -1902,11 +1903,13 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
       throw new Error(`fetch response headers exceed ${this.#maxPayloadBytes} bytes.`);
     }
     this.#fetchBodies.set(id, body);
+    // Waits only a moment for the body, so a small one still ends in this answer, but a stream
+    // whose server sends its head before its events, or waits for code to ask, isn't held up.
     const first = await this.#gather(
       id,
       body,
       room,
-      answerBy(deadline, this.#maxCallDurationMs),
+      Math.min(answerBy(deadline, this.#maxCallDurationMs), Date.now() + FIRST_CHUNK_WAIT_MS),
       signal,
     );
     if ("again" in first) return { ...head, first: new Uint8Array(0), done: false };
@@ -2048,6 +2051,9 @@ function responseHead(response: Response) {
 }
 
 const MAX_OPEN_FETCHES = 6;
+
+// How long a fetch's answer waits for the first bytes of its body before it goes without them.
+const FIRST_CHUNK_WAIT_MS = 10;
 
 function parseFetchRequest(spec: unknown, signal: AbortSignal): Request {
   if (spec === null || typeof spec !== "object") throw new Error("fetch takes a request object.");

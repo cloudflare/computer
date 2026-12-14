@@ -111,7 +111,11 @@ interface Isolate {
 
 // The durable runtime module in a realm of its own, as the isolate has it, with its calls going
 // to `bridge` as the capabilities module sends them.
-function isolate(bridge: WorkspaceRuntimeBridge, maxFetchBufferBytes = 64 * KiB): Isolate {
+function isolate(
+  bridge: WorkspaceRuntimeBridge,
+  maxFetchBufferBytes = 64 * KiB,
+  globals: Record<string, unknown> = {},
+): Isolate {
   const calls: string[] = [];
   const context = vm.createContext({
     setTimeout,
@@ -127,6 +131,7 @@ function isolate(bridge: WorkspaceRuntimeBridge, maxFetchBufferBytes = 64 * KiB)
     ReadableStream,
     TextDecoder,
     Blob,
+    ...globals,
   });
   const source = durableRuntimeModule(maxFetchBufferBytes).replace(/export function/g, "function");
   const durable = vm.runInContext(`${source}\n({ install });`, context) as {
@@ -138,7 +143,8 @@ function isolate(bridge: WorkspaceRuntimeBridge, maxFetchBufferBytes = 64 * KiB)
     // Workers RPC copies the arguments into the host's realm.
     const response = await bridge.call(name, structuredClone(args));
     if ("error" in response) throw new Error(response.error.message);
-    return response.result;
+    // And copies the result back, so the isolate's chunks are its own.
+    return structuredClone(response.result);
   };
   durable.install(
     { seed: "0".repeat(64), startedAt: 0, schedule: [] },
@@ -218,6 +224,29 @@ describe("fetch in a replayable run", () => {
     expectBody(bytes, 1 * MiB);
     // 1 MiB in reads of at most 64 KiB less 64 bytes, one of them only to find the end.
     expect(code.calls.filter((name) => name === "net.read").length).toBeLessThanOrEqual(18);
+  });
+
+  it("hands code the response before its body has started", async () => {
+    // As an event stream does: the head now, the body once code has asked for it.
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const stream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        await released;
+        controller.enqueue(new TextEncoder().encode("event"));
+        controller.close();
+      },
+    });
+    const bridge = hostBridge(async () => new Response(stream), {
+      journal: memoryJournal().journal,
+    });
+    const code = isolate(bridge, 64 * KiB, { release });
+    const text = await code.run<string>(
+      "fetch('https://example.test/events').then((response) => { release(); return response.text(); })",
+    );
+    expect(text).toBe("event");
   });
 
   it("answers a small response in the one call that makes it", async () => {
@@ -432,6 +461,20 @@ describe("WorkspaceRuntimeBridge fetch bodies", () => {
     const read = result(await target.call("net.read", ["f1"]));
     expect((read.chunk as Uint8Array).byteLength).toBeLessThanOrEqual(64 * KiB - 64);
   });
+
+  it("reads a body whole with a payload limit that isn't a whole number of bytes", async () => {
+    const target = hostBridge(async () => new Response(new Uint8Array(4096)), {
+      maxPayloadBytes: 1024.5,
+    });
+    let total = (result(await target.call("net.fetch", [request("f1")])).first as Uint8Array)
+      .byteLength;
+    for (;;) {
+      const read = result(await target.call("net.read", ["f1"]));
+      if (read.done === true) break;
+      total += (read.chunk as Uint8Array).byteLength;
+    }
+    expect(total).toBe(4096);
+  }, 2000);
 
   it("counts body reads against maxStreamBytes, not the response budget", async () => {
     const memory = memoryJournal();
