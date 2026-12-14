@@ -249,6 +249,25 @@ describe("fetch in a replayable run", () => {
     expect(text).toBe("event");
   });
 
+  it("lets code read a body with a BYOB reader", async () => {
+    const bridge = hostBridge(async () => new Response(source(300 * KiB).stream), {
+      journal: memoryJournal().journal,
+    });
+    const code = isolate(bridge);
+    const total = await code.run<number>(`
+      fetch('https://example.test/big').then(async (response) => {
+        const reader = response.body.getReader({ mode: 'byob' });
+        let total = 0;
+        for (;;) {
+          const { value, done } = await reader.read(new Uint8Array(16384));
+          if (done) return total;
+          total += value.byteLength;
+        }
+      })
+    `);
+    expect(total).toBe(300 * KiB);
+  });
+
   it("answers a small response in the one call that makes it", async () => {
     const bridge = hostBridge(async () => new Response("pong", { headers: { "x-b": "2" } }), {
       journal: memoryJournal().journal,

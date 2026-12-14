@@ -443,7 +443,7 @@ export function durableRuntimeModule(maxFetchBufferBytes: number): string {
             })]).finally(() => signal.removeEventListener("abort", abort))
           : pending);
         const empty = nullBody.has(result.status) || request.method === "HEAD";
-        if (empty && result.done !== true) void cancelBody(call, id);
+        if (empty && result.done !== true && result.body === undefined) void cancelBody(call, id);
         const response = new Response(empty ? null : bodyStream(call, id, result, signal), {
           status: result.status,
           statusText: result.statusText,
@@ -464,11 +464,14 @@ export function durableRuntimeModule(maxFetchBufferBytes: number): string {
     }
 
     // A fetch response's body, read from the host only as code reads it. Aborting the request's
-    // signal fails it and stops the host reading, as it would a real fetch's.
+    // signal fails it and stops the host reading, as it would a real fetch's. It's a byte stream,
+    // as a real fetch's is, so code can read it with a BYOB reader too.
     function bodyStream(call, id, result, signal) {
-      let first = result.first;
+      // A host from before bodies streamed, as after a rollback, sends the whole body.
+      const whole = result.body !== undefined && result.first === undefined;
+      let first = whole ? result.body : result.first;
       // Whether the host is still reading the body for this stream.
-      let open = result.done !== true;
+      let open = !whole && result.done !== true;
       let onAbort;
       const finish = () => {
         open = false;
@@ -486,14 +489,19 @@ export function durableRuntimeModule(maxFetchBufferBytes: number): string {
           signal.addEventListener("abort", onAbort, { once: true });
         },
         async pull(controller) {
+          // A BYOB read waiting at the end is answered with nothing once the stream closes.
+          const end = () => {
+            controller.close();
+            controller.byobRequest?.respond(0);
+          };
           const chunk = first;
           first = undefined;
           if (chunk != null && chunk.byteLength > 0) {
             controller.enqueue(chunk);
-            if (!open) controller.close();
+            if (!open) end();
             return;
           }
-          if (!open) return controller.close();
+          if (!open) return end();
           for (;;) {
             let answer;
             try {
@@ -505,11 +513,12 @@ export function durableRuntimeModule(maxFetchBufferBytes: number): string {
             }
             // Cancelled or aborted while the read was out.
             if (!open) return;
-            if (answer.again === true) continue;
             if (answer.done === true) {
               finish();
-              return controller.close();
+              return end();
             }
+            // A byte stream can't take an empty chunk.
+            if (answer.again === true || answer.chunk.byteLength === 0) continue;
             return controller.enqueue(answer.chunk);
           }
         },
@@ -519,6 +528,7 @@ export function durableRuntimeModule(maxFetchBufferBytes: number): string {
           finish();
           return cancelBody(call, id, reason);
         },
+        type: "bytes",
       }, { highWaterMark: 0 });
     }
 
