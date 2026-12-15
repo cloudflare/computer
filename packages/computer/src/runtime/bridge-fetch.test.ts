@@ -164,6 +164,7 @@ function hostBridge(
     maxPayloadBytes?: number;
     maxStreamBytes?: number;
     maxTotalResponseBytes?: number;
+    maxConcurrentCalls?: number;
   } = {},
 ) {
   return new WorkspaceRuntimeBridge({} as WorkspaceRuntimeCapability, {
@@ -266,6 +267,29 @@ describe("fetch in a replayable run", () => {
       })
     `);
     expect(total).toBe(300 * KiB);
+  });
+
+  it("reads more bodies at once than the run may make capability calls", async () => {
+    // Each body comes well after its head, so every read waits on the host at the same time.
+    const late = () =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          async start(controller) {
+            await new Promise((resolve) => setTimeout(resolve, 150));
+            controller.enqueue(new TextEncoder().encode("pong"));
+            controller.close();
+          },
+        }),
+      );
+    const bridge = hostBridge(async () => late(), {
+      journal: memoryJournal().journal,
+      maxConcurrentCalls: 2,
+    });
+    const code = isolate(bridge);
+    const texts = await code.run<string[]>(`
+      Promise.all([1, 2, 3].map((n) => fetch('https://example.test/' + n).then((response) => response.text())))
+    `);
+    expect(texts).toEqual(["pong", "pong", "pong"]);
   });
 
   it("answers a small response in the one call that makes it", async () => {
@@ -541,6 +565,47 @@ describe("WorkspaceRuntimeBridge fetch bodies", () => {
     expect("error" in second && second.error.message).toBe(
       "Workspace execution streams exceed 81920 bytes.",
     );
+  });
+
+  it("cancels a body once maxStreamBytes is used up", async () => {
+    let cancelled = false;
+    // 32 KiB now, then nothing more until it's cancelled, as a quiet event stream would.
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(32 * KiB));
+      },
+      pull: () => new Promise<void>(() => undefined),
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const target = hostBridge(async () => new Response(stream), {
+      journal: memoryJournal().journal,
+      maxStreamBytes: 32 * KiB,
+    });
+    expect(result(await target.call("net.fetch", [request("f1")]))).toMatchObject({ done: false });
+    expect(result(await target.call("net.cancel", ["f1", "done"]))).toBeNull();
+    await vi.waitFor(() => expect(cancelled).toBe(true));
+  });
+
+  it("refuses a second read of a body while one is waiting", async () => {
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(1));
+      },
+      pull: () => new Promise<void>(() => undefined),
+    });
+    const target = hostBridge(async () => new Response(stream), {
+      journal: memoryJournal().journal,
+    });
+    result(await target.call("net.fetch", [request("f1")]));
+    const waiting = target.call("net.read", ["f1"]);
+    const second = await target.call("net.read", ["f1"]);
+    expect("error" in second && second.error.message).toBe(
+      "A read of this fetch response body is already waiting.",
+    );
+    await target.cancelAndDrain();
+    await waiting;
   });
 
   it("cancels the bodies a run left open when it ends", async () => {

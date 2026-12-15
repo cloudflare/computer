@@ -207,6 +207,9 @@ const FILE_RANGE_MIN_BYTES = 1024;
 // What a stream call costs against maxStreamBytes, if it counts in this run.
 function streamCost(name: string, bytes: number, journaled: boolean): number | undefined {
   if (name === FILE_RANGE_CALL) return Math.max(bytes, FILE_RANGE_MIN_BYTES);
+  // Stopping a body only lets go of it, so it's never charged, nor refused once the budget is
+  // spent.
+  if (name === "net.cancel") return undefined;
   return journaled ? bytes : undefined;
 }
 
@@ -321,6 +324,8 @@ interface FetchBody {
   rest?: Uint8Array;
   // The reader has ended, though the last bytes it gave may not have gone to the isolate yet.
   ended?: boolean;
+  // A net.read is waiting on this body.
+  reading?: boolean;
 }
 
 // A stream argument in a replayable run, fed by the isolate's `stream.push` calls.
@@ -612,7 +617,13 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
     requestBytes: number,
     reject: (message: string) => Promise<BridgeResponse>,
   ): Promise<BridgeResponse> {
-    if (this.#inFlight.size - this.#fetchesInFlight >= this.#maxConcurrentCalls) {
+    // A fetch body's reads and cancels wait outside this limit, as fetches do: each body takes
+    // one read at a time, so the bodies code has open bound them instead, and a run reading more
+    // bodies at once than the limit doesn't fail.
+    if (
+      !FETCH_BODY_CALLS.has(name) &&
+      this.#inFlight.size - this.#fetchesInFlight >= this.#maxConcurrentCalls
+    ) {
       return reject(
         `Workspace execution exceeds ${this.#maxConcurrentCalls} concurrent capability calls.`,
       );
@@ -837,10 +848,11 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
     // the accepted host operation itself. This prevents a late mutation
     // after an exit event when the underlying API cannot be aborted.
     this.#inFlight.add(operation);
-    if (isFetch) this.#fetchesInFlight += 1;
+    const outsideLimit = isFetch || FETCH_BODY_CALLS.has(name);
+    if (outsideLimit) this.#fetchesInFlight += 1;
     void operation.finally(() => {
       this.#inFlight.delete(operation);
-      if (isFetch) this.#fetchesInFlight -= 1;
+      if (outsideLimit) this.#fetchesInFlight -= 1;
       this.#abortControllers.delete(abort);
     });
     // Errors count against the response budget too. The budget error
@@ -1961,13 +1973,24 @@ export class WorkspaceRuntimeBridge extends RpcTarget {
     if (typeof id !== "string") throw new TypeError("net.read takes a fetch id.");
     const body = this.#fetchBodies.get(id);
     if (body === undefined) throw new Error("This fetch response body has already ended.");
-    const read = await this.#gather(
-      id,
-      body,
-      this.#chunkBytes,
-      answerBy(deadline, this.#maxCallDurationMs),
-      signal,
-    );
+    // The isolate's stream reads one chunk at a time, and reads don't count against the
+    // concurrency limit, so one body only ever takes one.
+    if (body.reading === true) {
+      throw new Error("A read of this fetch response body is already waiting.");
+    }
+    body.reading = true;
+    let read: { bytes: Uint8Array; done: boolean } | { again: true };
+    try {
+      read = await this.#gather(
+        id,
+        body,
+        this.#chunkBytes,
+        answerBy(deadline, this.#maxCallDurationMs),
+        signal,
+      );
+    } finally {
+      body.reading = false;
+    }
     if ("again" in read) return read;
     // A body's last bytes go first, and its end with the next read.
     if (read.bytes.byteLength > 0 || !read.done) return { chunk: read.bytes };
