@@ -8,11 +8,15 @@ files are pushed in before the command runs, and its changes are pulled back aft
 import { exec } from "codemode:exec";
 
 export default async function () {
-  const proc = await exec(["npm", "test"], { cwd: "/workspace/app", push: ["**"], pull: ["coverage/**"] });
-  const { exitCode, stdout } = await proc.output();
-  return { exitCode, stdout: new TextDecoder().decode(stdout) };
+  const { exitCode, stdout } = await exec(["npm", "test"], {
+    cwd: "/workspace/app", push: ["**"], pull: ["coverage/**"],
+  }).output();
+  return { exitCode, stdout };
 }
 ```
+
+Both the streams and `output()` return UTF-8 strings by default. For binary output, pass
+`encoding: null` to `exec()`. This gives you `Uint8Array` chunks and `ArrayBuffer`s from `output()`.
 
 ## Run it
 

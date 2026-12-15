@@ -52,8 +52,7 @@ describe("sync", () => {
           { cwd: "/workspace", push: ["app/**", ".gitignore"], pull: ["app/**"] },
         );
         const { exitCode, stdout, stderr, sync } = await proc.output();
-        const decoder = new TextDecoder();
-        return { exitCode, stdout: decoder.decode(stdout), stderr: decoder.decode(stderr), sync };
+        return { exitCode, stdout, stderr, sync };
       }
     `);
     expect(result).toEqual({
@@ -85,8 +84,8 @@ describe("sync", () => {
         import { exec } from "codemode:exec";
 
         export default async function () {
-          const { stdout, sync } = await (await exec(["cat", "app/src/data.txt"], { push: ["app/**"] })).output();
-          return { stdout: new TextDecoder().decode(stdout), pushed: sync.pushed };
+          const { stdout, sync } = await exec(["cat", "app/src/data.txt"], { push: ["app/**"] }).output();
+          return { stdout, pushed: sync.pushed };
         }
       `),
     ).toEqual({
@@ -107,7 +106,7 @@ describe("sync", () => {
             pull: ["*.txt"],
           });
           const { stdout, sync } = await proc.output();
-          return { stdout: new TextDecoder().decode(stdout), pushed: sync.pushed.files, pulled: sync.pulled.files };
+          return { stdout, pushed: sync.pushed.files, pulled: sync.pulled.files };
         }
       `),
     ).toEqual({ stdout: "data.txt\nmain.js\n", pushed: 1, pulled: 1 });
@@ -126,7 +125,7 @@ describe("sync", () => {
             { user: "1000:1000", push: ["u/**"], pull: ["u/**"] },
           );
           const { stdout } = await proc.output();
-          return new TextDecoder().decode(stdout).trim().split("\\n");
+          return stdout.trim().split("\\n");
         }
       `),
     ).toEqual(["1000", "1000", "1000:1000", "1000:1000"]);

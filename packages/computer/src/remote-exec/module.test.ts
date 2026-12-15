@@ -1,4 +1,7 @@
+import { compileFunction } from "node:vm";
 import { describe, expect, it } from "vitest";
+import { buildModuleGraph } from "../backends/codemode/module-graph";
+import type { WorkspaceRuntimeCapability } from "../runtime/capability";
 
 import { codemodeModuleDefinition } from "../runtime/codemode-module";
 import type { WorkspaceModuleCallContext, WorkspaceRuntimeValue } from "../runtime/types";
@@ -32,5 +35,119 @@ describe("codemode:exec", () => {
     const starting = exec([["true"], null], context);
     setTimeout(() => controller.abort(new Error("cancelled")), 50);
     await expect(starting).rejects.toMatchObject({ name: "AbortError" });
+  });
+});
+
+// Run the isolate's export against byte streams like the bridge's, without a container.
+async function client(start: () => Promise<unknown>) {
+  const module = createExecModule({ target: () => Promise.reject(), fs: () => ({}) as SyncFs });
+  const definition = codemodeModuleDefinition(module);
+  if (!definition) throw new Error("not a codemode module");
+  const graph = await buildModuleGraph({
+    source: "export default async () => null;",
+    cwd: "/workspace",
+    capability: {
+      resolveConfined: async (path: string) => path,
+    } as unknown as WorkspaceRuntimeCapability,
+    configuredModules: {},
+    hostModules: new Map([["codemode:custom", module.exports]]),
+    codemodeModules: new Map([["codemode:custom", { definition, connection: new Map() }]]),
+    nodeModules: false,
+    maxSourceBytes: 1024 * 1024,
+    maxCapabilityBytes: 1024,
+  });
+  const source = (graph.modules["__modules__/codemode:custom"] as { js: string }).js;
+  const body = source
+    .replace(/import .*;/, "")
+    .replace(/export \{ (\w+) as exec \};/, "return $1;");
+  return compileFunction(body, ["call"])(start);
+}
+
+function pipe(...chunks: number[][]) {
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(new Uint8Array(chunk));
+      controller.close();
+    },
+  });
+}
+
+describe("codemode:exec in the isolate", () => {
+  it("forwards output to the same process without opening its pipes", async () => {
+    let starts = 0;
+    let reads = 0;
+    const exec = await client(async () => {
+      starts++;
+      return {
+        get stdout() {
+          throw new Error("opened stdout");
+        },
+        async output() {
+          if (reads++) throw new Error("already read");
+          return {
+            stdout: new TextEncoder().encode("héllo").buffer,
+            stderr: new Uint8Array([33]).buffer,
+            exitCode: 2,
+          };
+        },
+      };
+    });
+    const pending = exec(["test"]);
+    expect(await pending.output()).toEqual({ stdout: "héllo", stderr: "!", exitCode: 2 });
+    await expect((await pending).output()).rejects.toThrow("already read");
+    expect(starts).toBe(1);
+  });
+
+  it("decodes split characters independently and flushes incomplete UTF-8 at EOF", async () => {
+    const exec = await client(async () => ({
+      stdout: pipe([0xe2], [0x82], [0xac], [0xc3]),
+      stderr: pipe([0xc3], [0xa9]),
+    }));
+    const proc = await exec(["test"], { encoding: "utf8" });
+    expect(proc.stdout).toBe(proc.stdout);
+    expect(await Promise.all([Array.fromAsync(proc.stdout), Array.fromAsync(proc.stderr)])).toEqual(
+      [["€", "�"], ["é"]],
+    );
+  });
+
+  it("does not pull just because code accessed stdout, and forwards cancellation", async () => {
+    let cancelled: unknown;
+    let reads = 0;
+    const exec = await client(async () => ({
+      stdout: new ReadableStream(
+        {
+          pull() {
+            reads++;
+          },
+          cancel(reason) {
+            cancelled = reason;
+          },
+        },
+        { highWaterMark: 0 },
+      ),
+      stderr: null,
+    }));
+    const proc = await exec(["test"]);
+    const stdout = proc.stdout;
+    await Promise.resolve();
+    expect(reads).toBe(0);
+    expect(proc.stderr).toBeNull();
+    await stdout.cancel("done");
+    expect(cancelled).toBe("done");
+  });
+
+  it("keeps bytes with encoding: null and propagates start failures", async () => {
+    const raw = {
+      stdout: pipe([255]),
+      stderr: null,
+      output: async () => ({ stdout: new ArrayBuffer(0) }),
+    };
+    const exec = await client(async () => raw);
+    expect(await exec(["test"], { encoding: null })).toBe(raw);
+    expect((await exec(["test"], { encoding: null }).output()).stdout).toBeInstanceOf(ArrayBuffer);
+    const fail = await client(async () => {
+      throw new Error("not started");
+    });
+    await expect(fail(["test"]).output()).rejects.toThrow("not started");
   });
 });

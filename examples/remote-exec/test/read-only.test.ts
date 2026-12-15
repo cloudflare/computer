@@ -23,8 +23,7 @@ describe("read-only", () => {
             { push: ["notes.txt"] },
           );
           const { exitCode, stdout, stderr } = await proc.output();
-          const decoder = new TextDecoder();
-          return { exitCode, stdout: decoder.decode(stdout), stderr: decoder.decode(stderr) };
+          return { exitCode, stdout, stderr };
         }
       `),
     ).toEqual({
@@ -43,7 +42,7 @@ describe("read-only", () => {
         export default async function () {
           const proc = await exec(["grep", "-E", "^(CapPrm|CapEff|CapAmb|NoNewPrivs):", "/proc/self/status"]);
           const { stdout } = await proc.output();
-          return new TextDecoder().decode(stdout).trim().split("\\n");
+          return stdout.trim().split("\\n");
         }
       `),
     ).toEqual([

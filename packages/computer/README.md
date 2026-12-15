@@ -366,18 +366,22 @@ are pushed before it runs, and what it changed is pulled back after.
 ```js
 import { exec } from "codemode:exec";
 
-const proc = await exec(["npm", "test"], {
+const { exitCode, stdout, sync } = await exec(["npm", "test"], {
   cwd: "/workspace/app",
   push: ["**", "!node_modules/**"],
   pull: ["coverage/**"],
-});
-const { exitCode, stdout, sync } = await proc.output();
+}).output();
 ```
+
+For live output, await `exec()` itself and read the process's `stdout`
+and `stderr` together. Both streams and `output()` give UTF-8 strings by
+default. Pass `encoding: null` for `Uint8Array` chunks and `ArrayBuffer`s
+from `output()`.
 
 Globs follow `.gitignore` rules, push only sends files the container
 doesn't have, and commands that sync take turns. `argv` runs without a
 shell. `exec()` takes `ctx.container.exec()`'s options and returns a
-process shaped exactly like its, with streams, `exitCode`, `output()`
+process shaped like its, with streams, `exitCode`, `output()`
 and `kill()`, in every run, replayable ones included. `output()` adds
 the sync reports, and keeps each stream's tail, with the rest saved
 under the Workspace's `output` settings.
