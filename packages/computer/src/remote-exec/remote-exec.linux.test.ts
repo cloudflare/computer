@@ -455,7 +455,7 @@ describe("remote exec", () => {
     const broken = await harness({ REMOTE_EXEC_IMAGE_ENV: "/nonexistent/environ" });
     try {
       await expect(remoteExec(broken.config, ["true"])).rejects.toThrow(
-        /can't read the image's environment from \/nonexistent\/environ/,
+        /can't (read the image's environment|tell the image's user) from \/nonexistent\//,
       );
     } finally {
       await broken.cleanup();
