@@ -12,6 +12,7 @@ import {
 } from "../../runtime/codemode-module";
 import type {
   WorkspaceModule,
+  WorkspaceModuleExecution,
   WorkspaceRuntimeExecExit,
   WorkspaceRuntimeLoader,
 } from "../../runtime/types";
@@ -148,6 +149,150 @@ describe("CodemodeBackend", () => {
 
     await (await workspace.runtime.exec("export default null")).result();
 
+    expect(load.mock.calls[0]?.[0]).toMatchObject({ globalOutbound: gateway });
+  });
+
+  it("picks the gateway for each run from its execution", async () => {
+    const gateways = new Map<string, Fetcher>();
+    const choose = vi.fn<(execution: WorkspaceModuleExecution) => Fetcher>((execution) => {
+      const gateway = { fetch: vi.fn<Fetcher["fetch"]>() } as unknown as Fetcher;
+      gateways.set(execution.metadata.tenant ?? "", gateway);
+      return gateway;
+    });
+    const load = vi.fn<WorkspaceRuntimeLoader["load"]>(() => ({
+      getEntrypoint() {
+        return {
+          evaluate: (
+            _input: unknown,
+            host: {
+              assertResult(value: unknown): Promise<void>;
+              attachOutput(readable: ReadableStream<Uint8Array>): Promise<void>;
+            },
+          ) => evaluateResult(host, null),
+        };
+      },
+    }));
+    const workspace = new Workspace({
+      storage: new SQLiteTestStorage(),
+      backends: [new CodemodeBackend({ loader: { load }, globalOutbound: choose })],
+    });
+    await workspace.fs.mkdir("/workspace", { recursive: true });
+
+    for (const tenant of ["a", "b"]) {
+      await (
+        await workspace.runtime.exec("export default null", { id: tenant, metadata: { tenant } })
+      ).result();
+    }
+
+    expect(choose.mock.calls).toEqual([
+      [{ id: "a", metadata: { tenant: "a" } }],
+      [{ id: "b", metadata: { tenant: "b" } }],
+    ]);
+    expect(load.mock.calls[0]?.[0]).toMatchObject({ globalOutbound: gateways.get("a") });
+    expect(load.mock.calls[1]?.[0]).toMatchObject({ globalOutbound: gateways.get("b") });
+  });
+
+  it("sends a replayable run's fetch through the gateway picked for it", async () => {
+    const seen: Array<{ tenant: string | undefined; url: string }> = [];
+    const choose = (execution: WorkspaceModuleExecution) =>
+      ({
+        fetch: async (request: Request) => {
+          seen.push({ tenant: execution.metadata.tenant, url: request.url });
+          return new Response("ok");
+        },
+      }) as unknown as Fetcher;
+    const workspace = new Workspace({
+      storage: new SQLiteTestStorage(),
+      backends: [
+        new CodemodeBackend({
+          onInterrupt: "replay",
+          egress: { mode: "http-gateway", gateway: choose },
+          loader: {
+            load: () => ({
+              getEntrypoint: () => ({
+                async evaluate(
+                  _input: unknown,
+                  host: {
+                    call(name: string, args: unknown[]): Promise<unknown>;
+                    assertResult(value: unknown): Promise<void>;
+                    attachOutput(readable: ReadableStream<Uint8Array>): Promise<void>;
+                  },
+                ) {
+                  const response = await host.call("net.fetch", [
+                    { url: "https://example.test/a", method: "GET", headers: [] },
+                  ]);
+                  await evaluateResult(
+                    host,
+                    (response as { result: { status: number } }).result.status,
+                  );
+                },
+              }),
+            }),
+          },
+        }),
+      ],
+    });
+    await workspace.fs.mkdir("/workspace", { recursive: true });
+
+    const result = await (
+      await workspace.runtime.exec("export default null", { metadata: { tenant: "a" } })
+    ).result();
+
+    expect(result).toMatchObject({ status: "completed", value: 200 });
+    expect(seen).toEqual([{ tenant: "a", url: "https://example.test/a" }]);
+    await workspace.close();
+  });
+
+  it("fails a run whose gateway function throws", async () => {
+    const workspace = new Workspace({
+      storage: new SQLiteTestStorage(),
+      backends: [
+        new CodemodeBackend({
+          loader: throwingLoader("unused"),
+          globalOutbound: () => {
+            throw new Error("no tenant for this run");
+          },
+        }),
+      ],
+    });
+    await workspace.fs.mkdir("/workspace", { recursive: true });
+
+    const result = await (
+      await workspace.runtime.exec("export default null", { encoding: "utf8" })
+    ).result();
+
+    expect(result).toMatchObject({
+      status: "failed",
+      stderr: expect.stringContaining("no tenant for this run"),
+    });
+  });
+
+  it("uses a callable Fetcher as the gateway itself", async () => {
+    const gateway = Object.assign(vi.fn<() => Fetcher>(), { fetch: vi.fn<Fetcher["fetch"]>() });
+    const load = vi.fn<WorkspaceRuntimeLoader["load"]>(() => ({
+      getEntrypoint() {
+        return {
+          evaluate: (
+            _input: unknown,
+            host: {
+              assertResult(value: unknown): Promise<void>;
+              attachOutput(readable: ReadableStream<Uint8Array>): Promise<void>;
+            },
+          ) => evaluateResult(host, null),
+        };
+      },
+    }));
+    const workspace = new Workspace({
+      storage: new SQLiteTestStorage(),
+      backends: [
+        new CodemodeBackend({ loader: { load }, globalOutbound: gateway as unknown as Fetcher }),
+      ],
+    });
+    await workspace.fs.mkdir("/workspace", { recursive: true });
+
+    await (await workspace.runtime.exec("export default null")).result();
+
+    expect(gateway).not.toHaveBeenCalled();
     expect(load.mock.calls[0]?.[0]).toMatchObject({ globalOutbound: gateway });
   });
 
@@ -3268,6 +3413,42 @@ describe("CodemodeBackend interrupted executions", () => {
     await later.runtime.recover();
     await vi.waitFor(() => expect(seen).toHaveLength(1));
     expect(seen).toEqual([{ id: "run", metadata: { conversation: "c1" } }]);
+    await later.close();
+    await first.close();
+  });
+
+  it("picks a resumed run's gateway from its saved metadata", async () => {
+    const storage = new SQLiteTestStorage();
+    const first = await interrupt(storage, undefined, { tenant: "t1" });
+    const chosen: unknown[] = [];
+    const fetched: Array<string | undefined> = [];
+    const choose = (execution: WorkspaceModuleExecution) => {
+      chosen.push(execution);
+      return {
+        fetch: async () => {
+          fetched.push(execution.metadata.tenant);
+          return new Response("ok");
+        },
+      } as unknown as Fetcher;
+    };
+    const load = vi.fn<WorkspaceRuntimeLoader["load"]>(() => ({
+      getEntrypoint: () => ({
+        async evaluate(
+          _input: unknown,
+          host: { call(name: string, args: unknown[]): Promise<unknown> },
+        ) {
+          await host.call("net.fetch", [
+            { url: "https://example.test/", method: "GET", headers: [] },
+          ]);
+          await new Promise<void>(() => undefined);
+        },
+      }),
+    }));
+    const later = open(storage, { loader: { load }, globalOutbound: choose });
+    await later.runtime.recover();
+    await vi.waitFor(() => expect(fetched).toEqual(["t1"]));
+    expect(chosen).toEqual([{ id: "run", metadata: { tenant: "t1" } }]);
+    expect(load.mock.calls[0]?.[0]).toHaveProperty("globalOutbound.fetch");
     await later.close();
     await first.close();
   });

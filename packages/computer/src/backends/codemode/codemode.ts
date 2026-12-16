@@ -15,7 +15,10 @@ import {
   type WorkspaceModuleScopeEnd,
 } from "../../runtime/codemode-module";
 import {
+  type CodemodeEgressGateway,
+  type CodemodeEgressPolicy,
   dynamicWorkerEgress,
+  egressForExecution,
   hostEgressFetch,
   type WorkspaceEgressPolicy,
 } from "../../runtime/egress";
@@ -308,8 +311,17 @@ export interface CodemodeBackendOptions {
   maxRetainedExecutions?: number;
   compatibilityDate?: string;
   compatibilityFlags?: string[];
-  egress?: WorkspaceEgressPolicy;
-  globalOutbound?: Fetcher | null;
+  /**
+   * Where a run's network requests go. An `"http-gateway"` policy's
+   * `gateway` may be a function of the run's `{ id, metadata }`, called
+   * in the host each time the run starts or resumes.
+   */
+  egress?: CodemodeEgressPolicy;
+  /**
+   * Shorthand for `egress`: `null` for no network, or a gateway, which
+   * may be a function of the run as for `egress`.
+   */
+  globalOutbound?: CodemodeEgressGateway | null;
 }
 
 type ResolvedCodemodeBackendOptions = Required<
@@ -346,7 +358,7 @@ type ResolvedCodemodeBackendOptions = Required<
   >
 > &
   Omit<CodemodeBackendOptions, "egress" | "globalOutbound" | "modules"> & {
-    egress: WorkspaceEgressPolicy;
+    egress: CodemodeEgressPolicy;
     modules: ParsedModules;
   };
 
@@ -499,7 +511,7 @@ export class CodemodeBackend implements WorkspaceModuleBackend {
       throw new Error("CodemodeBackend defaultTimeoutMs cannot exceed maxTimeoutMs.");
     }
     const { globalOutbound, egress, ...backendOptions } = options;
-    const resolvedEgress =
+    const resolvedEgress: CodemodeEgressPolicy =
       egress ??
       (globalOutbound === undefined
         ? { mode: "none" as const }
@@ -1663,6 +1675,9 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
     let started = onStarted;
     try {
       const execution = record.execution ?? this.#execution(record.id, undefined);
+      // A resumed run's execution carries its saved metadata, so a gateway
+      // function picks the same gateway as it did when the run started.
+      const egress = egressForExecution(this.#options.egress, execution);
       const bridge = new WorkspaceRuntimeBridge(spec.capability, {
         hostModules: this.#hostModuleFunctions,
         codemodeModules: this.#codemodeModules,
@@ -1687,7 +1702,7 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
           this.#notifyWait(record, call);
           void this.#release(record);
         },
-        ...hostEgressFetch(this.#options.egress),
+        ...hostEgressFetch(egress),
         ...(spec.journal === undefined ? {} : { journal: spec.journal }),
       });
       record.bridge = bridge;
@@ -1701,7 +1716,7 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
         bridge,
         timeoutMs: spec.timeoutMs,
         cpuMs: spec.cpuMs,
-        egress: this.#options.egress,
+        egress,
         compatibilityDate: this.#options.compatibilityDate,
         compatibilityFlags: this.#options.compatibilityFlags,
         maxStdioBytes: this.#options.maxStdioBytes,
