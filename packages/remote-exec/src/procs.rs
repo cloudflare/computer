@@ -839,11 +839,7 @@ mod tests {
         let app = image(1000, 1000, &[]);
         let refused = command_user("0:0", Some(&app), b"PATH=/bin\0").unwrap_err();
         assert_eq!(refused.code, "permission");
-        assert!(
-            refused.message.contains("REMOTE_EXEC_ALLOW_ROOT=1"),
-            "{}",
-            refused.message
-        );
+        assert!(refused.message.contains("REMOTE_EXEC_ALLOW_ROOT=1"));
         assert_eq!(command_user("0:1000", Some(&app), b"").unwrap_err().code, "permission");
         // Only the image's own environment allows it, and only with exactly 1.
         assert_eq!(
