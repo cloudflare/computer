@@ -326,9 +326,17 @@ and switch to another user. The commands it starts run as:
 
 | The call | Runs as |
 | --- | --- |
-| Names no `user` | The image's user, PID 1's, as `docker exec` does. Pushed files belong to it, so the command can change them |
-| Names a `user` | That user, with no capabilities if it isn't root |
+| Names no `user` | The image's user: PID 1's, with its supplementary groups. Pushed files belong to it, so the command can change them |
+| Names a `user` | That user, with no supplementary groups, and no capabilities if it isn't root |
 | Names root (`0:0`) | Root, only if the image runs as root, or its environment sets `REMOTE_EXEC_ALLOW_ROOT=1`. Otherwise the call fails with `permission` |
+
+The image's user is whoever PID 1 runs as now, read from `/proc/1/status`. That's the image's
+`USER`, as for `docker exec`, unless its entrypoint switches to another user (with `gosu` or
+`su-exec`, say), in which case it's the user it switched to.
+
+A command that runs as another user than remote-exec gets that user's `HOME`, from `/etc/passwd`
+or else `/`, unless the call sets one, as `docker exec -u` does. When remote-exec creates the
+container's root, the image's user owns it, so commands can create files at its top.
 
 So an image that runs as root behaves as it always has, and a command on an image with a non-root
 `USER` can't make itself root. To let commands ask for root on such an image, set the variable in
@@ -341,7 +349,8 @@ ENV REMOTE_EXEC_ALLOW_ROOT=1
 
 remote-exec reads it from PID 1's environment, so only the image can set it: not the call, and not
 the code that makes it. Everything remote-exec keeps (its binary, sockets and state) is root's and
-out of reach of commands that run as another user.
+out of reach of commands that run as another user. An image that brings its own remote-exec
+rather than taking the one the host installs keeps its version's rules until it's updated.
 
 Root could instead be allowed by an option the caller passes, which is simpler to wire into a
 host. It would let whoever sends commands grant itself root, though, and the image's author is

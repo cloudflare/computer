@@ -20,7 +20,7 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -341,7 +341,13 @@ impl Session {
                     waited = lock.waited.as_millis() as u32;
                     self.lock = Some(lock);
                 }
-                fs::create_dir_all(&root)?;
+                if !Path::new(&root).exists() {
+                    fs::create_dir_all(&root)?;
+                    // So that commands running as the image's user can write in it.
+                    if let Some((uid, gid)) = procs::push_owner(None, procs::image_user_if_root()?.as_ref()) {
+                        std::os::unix::fs::lchown(&root, Some(uid), Some(gid))?;
+                    }
+                }
                 private_dir(&run_dir())?;
                 self.listener = Some(sock::listen_at(&self.socket_path)?);
                 self.root = Some(root);
@@ -367,11 +373,11 @@ impl Session {
                 for entry in push.get_manifest()?.iter() {
                     manifest.push(read_entry(entry)?);
                 }
-                let owner = procs::push_owner(
-                    parse_owner(push.get_owner()?.to_str()?)?,
-                    procs::image_user()?,
-                    procs::our_user(),
-                );
+                let named = parse_owner(push.get_owner()?.to_str()?)?;
+                let owner = match named {
+                    Some(_) => named,
+                    None => procs::push_owner(None, procs::image_user_if_root()?.as_ref()),
+                };
                 let keep = if push.has_keep() {
                     text_list(push.get_keep()?)?
                 } else {
@@ -420,15 +426,24 @@ impl Session {
                 let image_env = procs::image_environ()?;
                 let user = procs::command_user(
                     spec.get_user()?.to_str()?,
-                    procs::image_user()?,
+                    procs::image_user_if_root()?.as_ref(),
                     &image_env,
-                    procs::our_user(),
                 )?;
+                if let Some(user) = &user {
+                    if user.uid != 0 && !given.iter().any(|(name, _)| name == "HOME") {
+                        let passwd = fs::read_to_string("/etc/passwd").unwrap_or_default();
+                        given.push(("HOME".into(), procs::home_of(&passwd, user.uid)));
+                    }
+                }
                 let spec = Spec {
                     argv: text_list(spec.get_argv()?)?,
                     cwd: spec.get_cwd()?.to_str()?.to_string(),
                     env: procs::environment(&image_env, &given)?,
-                    user: user.map(|(uid, gid)| format!("{uid}:{gid}")).unwrap_or_default(),
+                    user: user
+                        .as_ref()
+                        .map(|u| format!("{}:{}", u.uid, u.gid))
+                        .unwrap_or_default(),
+                    groups: user.map(|u| u.groups).unwrap_or_default(),
                 };
                 let keep_io = keeper::KeepIo {
                     stdin: prepare.get_spec()?.get_stdin(),

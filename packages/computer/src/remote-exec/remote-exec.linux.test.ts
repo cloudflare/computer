@@ -15,6 +15,7 @@ import {
   eventually,
   finish,
   harness,
+  imageStatus,
   tree,
   write,
   type Harness,
@@ -242,14 +243,23 @@ describe("remote exec", () => {
     async () => {
       await write(h.ws, { "a.txt": "x" });
       await fsp.chmod(h.base, 0o755);
-      // PID 1's environ belongs to the image's user.
-      await fsp.chown(path.join(h.base, "environ"), 1000, 1001);
-      const proc = await remoteExec(h.config, ["sh", "-c", "id -u; id -g; stat -c %u:%g a.txt"], {
-        push: ["a.txt"],
-      });
+      // PID 1's status says who the image runs as, whoever owns its environ.
+      await fsp.writeFile(path.join(h.base, "status"), imageStatus(1000, 1001, [1001, 2000]));
+      const proc = await remoteExec(
+        h.config,
+        ["sh", "-c", 'id -u; id -g; id -G; stat -c %u:%g a.txt; echo "$HOME"; echo y > made.txt'],
+        { push: ["a.txt"], pull: ["made.txt"] },
+      );
       const { stdout, exitCode } = await finish(proc);
       expect(exitCode).toBe(0);
-      expect(stdout.trim().split("\n")).toEqual(["1000", "1001", "1000:1001"]);
+      const passwd = await fsp.readFile("/etc/passwd", "utf8");
+      const home =
+        passwd
+          .split("\n")
+          .find((l) => l.split(":")[2] === "1000")
+          ?.split(":")[5] ?? "/";
+      expect(stdout.trim().split("\n")).toEqual(["1000", "1001", "1001 2000", "1000:1001", home]);
+      expect(await fsp.readFile(path.join(h.ws, "made.txt"), "utf8")).toBe("y\n");
       await expect(remoteExec(h.config, ["id", "-u"], { user: "0:0" })).rejects.toThrow(
         /can't run as root unless its environment sets REMOTE_EXEC_ALLOW_ROOT=1/,
       );
@@ -259,10 +269,8 @@ describe("remote exec", () => {
   it.skipIf(process.getuid?.() !== 0)(
     "runs a command as root when the image's environment allows it",
     async () => {
-      await fsp.chmod(h.base, 0o755);
-      const environ = path.join(h.base, "environ");
-      await fsp.appendFile(environ, "REMOTE_EXEC_ALLOW_ROOT=1\0");
-      await fsp.chown(environ, 1000, 1001);
+      await fsp.appendFile(path.join(h.base, "environ"), "REMOTE_EXEC_ALLOW_ROOT=1\0");
+      await fsp.writeFile(path.join(h.base, "status"), imageStatus(1000, 1001));
       const proc = await remoteExec(h.config, ["id", "-u"], { user: "0:0" });
       expect((await finish(proc)).stdout).toBe("0\n");
     },

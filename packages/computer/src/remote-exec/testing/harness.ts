@@ -22,6 +22,11 @@ export const TESTS_DIR = path.join(CRATE, "tests");
 /** The image's environment the harness gives remote-exec in place of PID 1's. */
 export const IMAGE_ENV = "IMAGE_ONLY=from the image\0A=image\0";
 
+/** PID 1's `status`, as remote-exec reads the image's user from it: a root image by default. */
+export function imageStatus(uid = 0, gid = 0, groups: number[] = []): string {
+  return `Uid:\t${uid}\t${uid}\t${uid}\t${uid}\nGid:\t${gid}\t${gid}\t${gid}\t${gid}\nGroups:\t${groups.join(" ")}\n`;
+}
+
 export interface Harness {
   base: string;
   /** The workspace, as a real directory; `config.fs` maps /workspace onto it. */
@@ -43,6 +48,7 @@ export async function harness(extraEnv: Record<string, string> = {}): Promise<Ha
   await fsp.mkdir(ws, { recursive: true });
   const imageEnv = path.join(base, "environ");
   await fsp.writeFile(imageEnv, IMAGE_ENV);
+  await fsp.writeFile(path.join(base, "status"), imageStatus());
   const env = {
     REMOTE_EXEC_STATE_DIR: path.join(base, "state"),
     REMOTE_EXEC_RUN_DIR: runDir,
