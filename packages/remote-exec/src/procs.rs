@@ -90,7 +90,7 @@ pub struct User {
 }
 
 /// Who a command runs as: the user it names, else the image's, with its groups. `None` when it
-/// runs as us, `us` being our effective ids. `image` is `None` when we aren't root, and so can't switch to the image's user.
+/// names us, `us` being our effective ids, or names no one and we can't switch. `image` is `None` when we aren't root, and so can't switch to the image's user.
 /// Root is refused when the image runs as another user, unless its own environment says
 /// `REMOTE_EXEC_ALLOW_ROOT=1`: whoever sends the command can't allow it.
 pub fn command_user(named: &str, image: Option<&Image>, image_env: &[u8], us: (u32, u32)) -> Res<Option<User>> {
@@ -102,6 +102,7 @@ pub fn command_user(named: &str, image: Option<&Image>, image_env: &[u8], us: (u
             groups: vec![],
         }));
     };
+    let default = named.is_none();
     let user = match named {
         Some((uid, gid)) => User {
             uid,
@@ -123,7 +124,8 @@ pub fn command_user(named: &str, image: Option<&Image>, image_env: &[u8], us: (u
             ),
         ));
     }
-    Ok(((user.uid, user.gid) != us).then_some(user))
+    // The image's ids are applied even when they're ours, for its groups.
+    Ok((default || (user.uid, user.gid) != us).then_some(user))
 }
 
 fn allows_root(image_env: &[u8]) -> bool {
@@ -133,9 +135,9 @@ fn allows_root(image_env: &[u8]) -> bool {
 }
 
 /// Who pushed files belong to: the user the push names, else the image's, so a command that runs
-/// as the image's user can change them. `None` when that's us.
-pub fn push_owner(named: Option<(u32, u32)>, image: Option<&Image>, us: (u32, u32)) -> Option<(u32, u32)> {
-    named.or(image.map(|i| (i.uid, i.gid)).filter(|&ids| ids != us))
+/// as the image's user can change them. `None` when we can't switch to the image's user.
+pub fn push_owner(named: Option<(u32, u32)>, image: Option<&Image>) -> Option<(u32, u32)> {
+    named.or(image.map(|i| (i.uid, i.gid)))
 }
 
 /// Our effective ids.
@@ -836,8 +838,11 @@ mod tests {
             command_user("", Some(&app), b"", ROOT).unwrap(),
             user(1000, 1000, &[1000, 2000])
         );
-        // An image that runs as root, or a remote-exec that isn't root: nothing to switch to.
-        assert_eq!(command_user("", Some(&image(0, 0, &[0])), b"", ROOT).unwrap(), None);
+        // An image that runs as root still gets its groups; a remote-exec that isn't root can't switch.
+        assert_eq!(
+            command_user("", Some(&image(0, 0, &[0])), b"", ROOT).unwrap(),
+            user(0, 0, &[0])
+        );
         assert_eq!(command_user("", None, b"", ROOT).unwrap(), None);
     }
 
@@ -892,13 +897,11 @@ mod tests {
     #[test]
     fn pushed_files_belong_to_the_images_user_unless_the_push_names_one() {
         let app = image(1000, 1000, &[2000]);
-        assert_eq!(push_owner(None, Some(&app), ROOT), Some((1000, 1000)));
-        assert_eq!(push_owner(None, Some(&image(0, 0, &[])), ROOT), None);
-        assert_eq!(push_owner(None, None, ROOT), None);
-        assert_eq!(push_owner(Some((0, 0)), Some(&app), ROOT), Some((0, 0)));
-        assert_eq!(push_owner(Some((65534, 65534)), Some(&app), ROOT), Some((65534, 65534)));
-        // remote-exec running as root with another group isn't the image's root.
-        assert_eq!(push_owner(None, Some(&image(0, 0, &[])), (0, 2000)), Some((0, 0)));
+        assert_eq!(push_owner(None, Some(&app)), Some((1000, 1000)));
+        assert_eq!(push_owner(None, Some(&image(0, 0, &[]))), Some((0, 0)));
+        assert_eq!(push_owner(None, None), None);
+        assert_eq!(push_owner(Some((0, 0)), Some(&app)), Some((0, 0)));
+        assert_eq!(push_owner(Some((65534, 65534)), Some(&app)), Some((65534, 65534)));
     }
 
     #[test]
@@ -909,6 +912,12 @@ mod tests {
             user(0, 0, &[])
         );
         assert_eq!(command_user("", Some(&root), b"", (0, 2000)).unwrap(), user(0, 0, &[]));
+        // The image's ids are applied even when they're ours, for its groups.
+        let shared = image(0, 2000, &[3000]);
+        assert_eq!(
+            command_user("", Some(&shared), b"", (0, 2000)).unwrap(),
+            user(0, 2000, &[3000])
+        );
     }
 
     #[test]

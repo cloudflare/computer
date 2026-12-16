@@ -344,9 +344,7 @@ impl Session {
                 if !Path::new(&root).exists() {
                     fs::create_dir_all(&root)?;
                     // So that commands running as the image's user can write in it.
-                    if let Some((uid, gid)) =
-                        procs::push_owner(None, procs::image_user_if_root()?.as_ref(), procs::our_user())
-                    {
+                    if let Some((uid, gid)) = procs::push_owner(None, procs::image_user_if_root()?.as_ref()) {
                         std::os::unix::fs::lchown(&root, Some(uid), Some(gid))?;
                     }
                 }
@@ -378,7 +376,7 @@ impl Session {
                 let named = parse_owner(push.get_owner()?.to_str()?)?;
                 let owner = match named {
                     Some(_) => named,
-                    None => procs::push_owner(None, procs::image_user_if_root()?.as_ref(), procs::our_user()),
+                    None => procs::push_owner(None, procs::image_user_if_root()?.as_ref()),
                 };
                 let keep = if push.has_keep() {
                     text_list(push.get_keep()?)?
