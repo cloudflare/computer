@@ -5,7 +5,6 @@
     "lib": ["ESNext"],
     "module": "ESNext",
     "moduleResolution": "bundler",
-    "types": ["./worker-configuration.d.ts"],
     "skipLibCheck": true,
     "noEmit": true,
     "strict": true,
@@ -14,5 +13,5 @@
     "noFallthroughCasesInSwitch": true,
     "noUncheckedIndexedAccess": true
   },
-  "include": ["worker", "shared", "worker-configuration.d.ts"]
+  "include": [".cloudflare/types", "cloudflare.config.ts", "worker", "shared"]
 }

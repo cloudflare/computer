@@ -3,7 +3,7 @@ import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const dist = join(root, "dist");
+const dist = join(root, ".cloudflare", "output");
 const localSecretNames = /^(?:\.dev\.vars(?:\..*)?|\.env(?:\..*)?)$/;
 
 async function walk(directory) {
