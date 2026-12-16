@@ -116,4 +116,34 @@ describe("racily clean index entries", () => {
     const head = await ws.git.revParse({ dir: "/", ref: "HEAD" });
     expect(await run("cat-file", "-p", `${head}:color.txt`)).toBe("color = tan\n");
   });
+  it("does not undo a git add that lands while status is checking a file", async () => {
+    let pendingAdd: Promise<unknown> | undefined;
+    let g: ReturnType<typeof memfsClient> | undefined;
+    const promises = new Proxy(memfs.promises, {
+      get(target, prop) {
+        const value: unknown = Reflect.get(target, prop, target);
+        if (prop !== "readFile" || typeof value !== "function") return value;
+        return async (path: string, ...rest: unknown[]) => {
+          const result: unknown = await value.call(target, path, ...rest);
+          if (pendingAdd === undefined && g && String(path).endsWith("/a.txt")) {
+            pendingAdd = g.add({ dir: DIR, paths: ["a.txt"] });
+          }
+          return result;
+        };
+      },
+    });
+    const adapter = async (): Promise<IsomorphicGitFSClient> => ({ promises });
+    const provider = () => ({}) as unknown as SQLiteWorkspaceProvider;
+    const client = createGitClient({ adapter })({ ws: { provider }, defaultIdentity: AUTHOR });
+    await commitV1(client);
+    await memfs.promises.writeFile(`${DIR}/a.txt`, "v2\n");
+
+    g = client;
+    await client.status({ dir: DIR });
+    await pendingAdd;
+    await client.commit({ dir: DIR, message: "two" });
+
+    expect(pendingAdd).toBeDefined();
+    expect(await headContent("a.txt")).toBe("v2\n");
+  });
 });

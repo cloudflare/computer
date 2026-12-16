@@ -78,7 +78,7 @@ import {
   type IsomorphicGitPlumbingClient,
   updateRefWith,
 } from "./plumbing";
-import { type IsomorphicGitRacyClient, withRacyCheck } from "./racy";
+import { withRacyCheck } from "./racy";
 import {
   type CommitView,
   currentBranchWith,
@@ -723,7 +723,7 @@ async function loadIsomorphicGit<T = unknown>(): Promise<T> {
     const mod = await import("isomorphic-git");
     // Every status, diff and `add -A` goes through `statusMatrix`;
     // the wrapper makes it see same-second, same-size edits.
-    return withRacyCheck((mod.default ?? mod) as unknown as IsomorphicGitRacyClient) as T;
+    return withRacyCheck(mod.default ?? mod) as unknown as T;
   } catch (cause) {
     throw new Error(
       "Failed to load @cloudflare/computer/git's bundled isomorphic-git implementation.",
