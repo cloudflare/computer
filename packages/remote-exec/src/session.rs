@@ -367,7 +367,11 @@ impl Session {
                 for entry in push.get_manifest()?.iter() {
                     manifest.push(read_entry(entry)?);
                 }
-                let owner = parse_owner(push.get_owner()?.to_str()?)?;
+                let owner = procs::push_owner(
+                    parse_owner(push.get_owner()?.to_str()?)?,
+                    procs::image_user()?,
+                    procs::our_user(),
+                );
                 let keep = if push.has_keep() {
                     text_list(push.get_keep()?)?
                 } else {
@@ -413,11 +417,18 @@ impl Session {
                         var.get_value()?.to_str()?.to_string(),
                     ));
                 }
+                let image_env = procs::image_environ()?;
+                let user = procs::command_user(
+                    spec.get_user()?.to_str()?,
+                    procs::image_user()?,
+                    &image_env,
+                    procs::our_user(),
+                )?;
                 let spec = Spec {
                     argv: text_list(spec.get_argv()?)?,
                     cwd: spec.get_cwd()?.to_str()?.to_string(),
-                    env: procs::environment(&procs::image_environ()?, &given)?,
-                    user: spec.get_user()?.to_str()?.to_string(),
+                    env: procs::environment(&image_env, &given)?,
+                    user: user.map(|(uid, gid)| format!("{uid}:{gid}")).unwrap_or_default(),
                 };
                 let keep_io = keeper::KeepIo {
                     stdin: prepare.get_spec()?.get_stdin(),
@@ -432,7 +443,6 @@ impl Session {
                 if self.retention_ms == 0 && keeps {
                     return Err(Error::protocol("stdin, mergeStderr and ignore* need Begin.retentionMs"));
                 }
-                parse_owner(&spec.user)?;
                 let pull = prepare.get_pull()?;
                 let globs = text_list(pull.get_globs()?)?;
                 proto::check_globs(&globs)?;

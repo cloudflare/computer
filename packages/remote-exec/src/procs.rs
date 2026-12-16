@@ -25,14 +25,71 @@ pub struct Spec {
 /// little of it (on Cloudflare, `PATH` only), so it's read from PID 1, the image's entrypoint.
 /// `REMOTE_EXEC_IMAGE_ENV` names another file, for tests.
 pub fn image_environ() -> Res<Vec<u8>> {
-    let path = std::env::var_os("REMOTE_EXEC_IMAGE_ENV")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| "/proc/1/environ".into());
+    let path = image_environ_path();
     read_as_owner(&path).map_err(|e| Error {
         code: "io",
         message: format!("can't read the image's environment from {}: {e}", path.display()),
         errno: e.raw_os_error().unwrap_or(0),
     })
+}
+
+fn image_environ_path() -> PathBuf {
+    std::env::var_os("REMOTE_EXEC_IMAGE_ENV")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "/proc/1/environ".into())
+}
+
+/// The image's user: PID 1's, which owns its `environ`.
+pub fn image_user() -> Res<(u32, u32)> {
+    let path = image_environ_path();
+    owner_of(&path).map_err(|e| Error {
+        code: "io",
+        message: format!("can't tell the image's user from {}: {e}", path.display()),
+        errno: e.raw_os_error().unwrap_or(0),
+    })
+}
+
+fn owner_of(path: &Path) -> std::io::Result<(u32, u32)> {
+    let meta = fs::metadata(path)?;
+    Ok((meta.uid(), meta.gid()))
+}
+
+/// Our own ids.
+pub fn our_user() -> (u32, u32) {
+    unsafe { (libc::geteuid(), libc::getegid()) }
+}
+
+/// Who a command runs as: the user it names, else the image's, as `docker exec` does. `None` when
+/// that's us, so nothing switches. Root is refused when the image runs as another user, unless its
+/// own environment says `REMOTE_EXEC_ALLOW_ROOT=1`: whoever sends the command can't allow it.
+pub fn command_user(named: &str, image: (u32, u32), image_env: &[u8], us: (u32, u32)) -> Res<Option<(u32, u32)>> {
+    let user = match parse_owner(named)? {
+        Some(user) => user,
+        None if us.0 != 0 => return Ok(None),
+        None => image,
+    };
+    if user.0 == 0 && image.0 != 0 && !allows_root(image_env) {
+        return Err(Error::new(
+            "permission",
+            format!(
+                "this image runs as {}:{}, so its commands can't run as root unless its environment sets REMOTE_EXEC_ALLOW_ROOT=1",
+                image.0, image.1
+            ),
+        ));
+    }
+    Ok((user != us).then_some(user))
+}
+
+fn allows_root(image_env: &[u8]) -> bool {
+    image_env
+        .split(|&b| b == 0)
+        .any(|entry| entry == b"REMOTE_EXEC_ALLOW_ROOT=1")
+}
+
+/// Who pushed files belong to: the user the push names, else the image's, so a command that runs
+/// as the image's user can change them. `None` when that's us.
+pub fn push_owner(named: Option<(u32, u32)>, image: (u32, u32), us: (u32, u32)) -> Option<(u32, u32)> {
+    named.or((us.0 == 0 && image != us).then_some(image))
 }
 
 /// Read `path` with its owner's filesystem ids. Another user's `environ` is readable only by them
@@ -656,5 +713,78 @@ mod tests {
         kill_all(run.pid);
         assert!(!alive(run.pid));
         assert!(children().is_empty());
+    }
+
+    const ROOT: (u32, u32) = (0, 0);
+    const IMAGE: (u32, u32) = (1000, 1000);
+
+    #[test]
+    fn a_command_without_a_user_runs_as_the_images_user() {
+        assert_eq!(command_user("", IMAGE, b"", ROOT).unwrap(), Some(IMAGE));
+        // An image that runs as root, or a remote-exec that isn't root: nothing to switch to.
+        assert_eq!(command_user("", ROOT, b"", ROOT).unwrap(), None);
+        assert_eq!(command_user("", IMAGE, b"", IMAGE).unwrap(), None);
+    }
+
+    #[test]
+    fn a_command_runs_as_the_user_it_names() {
+        assert_eq!(
+            command_user("65534:65534", IMAGE, b"", ROOT).unwrap(),
+            Some((65534, 65534))
+        );
+        assert_eq!(command_user("1000:1000", IMAGE, b"", ROOT).unwrap(), Some(IMAGE));
+        assert_eq!(command_user("0:0", ROOT, b"", ROOT).unwrap(), None);
+        assert!(command_user("root", IMAGE, b"", ROOT).is_err());
+    }
+
+    #[test]
+    fn root_needs_the_images_consent_when_the_image_runs_as_another_user() {
+        let refused = command_user("0:0", IMAGE, b"PATH=/bin\0", ROOT).unwrap_err();
+        assert_eq!(refused.code, "permission");
+        assert!(
+            refused.message.contains("REMOTE_EXEC_ALLOW_ROOT=1"),
+            "{}",
+            refused.message
+        );
+        assert_eq!(command_user("0:1000", IMAGE, b"", ROOT).unwrap_err().code, "permission");
+        // Only the image's own environment allows it, and only with exactly 1.
+        assert_eq!(
+            command_user("0:0", IMAGE, b"PATH=/bin\0REMOTE_EXEC_ALLOW_ROOT=1\0", ROOT).unwrap(),
+            None
+        );
+        assert_eq!(
+            command_user("0:0", IMAGE, b"REMOTE_EXEC_ALLOW_ROOT=0\0", ROOT)
+                .unwrap_err()
+                .code,
+            "permission"
+        );
+        assert_eq!(
+            command_user("0:0", IMAGE, b"REMOTE_EXEC_ALLOW_ROOT=yes\0", ROOT)
+                .unwrap_err()
+                .code,
+            "permission"
+        );
+    }
+
+    #[test]
+    fn pushed_files_belong_to_the_images_user_unless_the_push_names_one() {
+        assert_eq!(push_owner(None, IMAGE, ROOT), Some(IMAGE));
+        assert_eq!(push_owner(None, ROOT, ROOT), None);
+        assert_eq!(push_owner(None, IMAGE, IMAGE), None);
+        assert_eq!(push_owner(Some((65534, 65534)), IMAGE, ROOT), Some((65534, 65534)));
+    }
+
+    #[test]
+    fn the_images_user_owns_its_environment() {
+        let _g = serial();
+        let dir = TempDir::new("image-user");
+        let environ = dir.path().join("environ");
+        fs::write(&environ, b"PATH=/bin\0").unwrap();
+        std::os::unix::fs::chown(&environ, Some(1234), Some(5678)).unwrap();
+        assert_eq!(owner_of(&environ).unwrap(), (1234, 5678));
+        let run = start(&["sleep", "10"], &[], "/", "").unwrap();
+        let pid1 = PathBuf::from(format!("/proc/{}/environ", run.pid));
+        assert_eq!(owner_of(&pid1).unwrap(), unsafe { (libc::geteuid(), libc::getegid()) });
+        kill_all(run.pid);
     }
 }

@@ -64,7 +64,7 @@ export interface ExecModuleOptions {
   binaries?: RemoteExecBinaries;
   limits?: Partial<SyncLimits>;
   /**
-   * For code that may only read: commands run as `READ_ONLY_USER`, pushed files stay root's, and
+   * For code that may only read: commands run as `READ_ONLY_USER`, pushed files stay the image's, and
    * `pull` and `user` are refused. Pull writes through `fs`, past the backend's read-only guard.
    */
   readOnly?: boolean;
@@ -105,7 +105,7 @@ export const EXEC_DESCRIPTION = [
   'As with ctx.container.exec(), `exitCode` resolves, and each stream ends, only once both stdout and stderr have been read to the end or cancelled, and a pipe nobody reads blocks the command once it fills: read the streams together, call output(), cancel or `"ignore"` what you don\'t need.',
   'argv runs directly, with no shell: use `["sh", "-c", "..."]` for pipes and redirects.',
   "`push` globs are copied into the container before the command starts and `pull` globs are copied back before `exitCode` resolves; both respect .gitignore. Relative globs are relative to `cwd` (default /workspace), like the command's own paths; `/workspace/...` globs work too.",
-  'Other options, as ctx.container.exec() takes them: `user` ("uid:gid"), `env` (added over the image\'s), `stdin` ("pipe", a string or a ReadableStream), `stdout` ("pipe" or "ignore"), `stderr` ("pipe", "ignore" or "combined"), `signal`. Also `lockTimeoutMs`.',
+  'Other options, as ctx.container.exec() takes them: `user` ("uid:gid"; by default the image\'s user, and root only on an image that runs as root or allows it), `env` (added over the image\'s), `stdin` ("pipe", a string or a ReadableStream), `stdout` ("pipe" or "ignore"), `stderr` ("pipe", "ignore" or "combined"), `signal`. Also `lockTimeoutMs`.',
   "File modes cross both ways. To make a workspace file executable, call node:fs `chmod` after writing it, or `chmod +x` in the command: writeFile's `mode` option isn't kept, and rewriting a file resets it to 644.",
   "Long output keeps its tail in output(); `truncated.stdout.path` then names a workspace file with all of it.",
   "Commands that push or pull run one at a time. Everything a command starts is stopped when it exits, and a command still running when the code ends, or pauses, is killed.",

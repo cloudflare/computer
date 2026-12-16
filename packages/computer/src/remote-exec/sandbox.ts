@@ -113,9 +113,10 @@ export interface ContainerExecOptions<Egress = undefined> {
   /** The container stopped: cleanly (undefined) or with an error. */
   onStopped?: (error: unknown) => void;
   /**
-   * Who processes run as when a call doesn't say. Default root (`0:0`), whatever the image's
-   * `USER`: remote-exec installs itself under /usr/local/bin and keeps its state in /var/lib and
-   * /run.
+   * Who processes run as when a call doesn't say, remote-exec among them. Default root (`0:0`),
+   * whatever the image's `USER`: remote-exec installs itself under /usr/local/bin and keeps its
+   * state in /var/lib and /run. The commands remote-exec starts run as the image's user unless
+   * they name another.
    */
   user?: string;
   /**
@@ -585,7 +586,7 @@ export class ContainerExec<Egress = undefined> implements ExecTarget {
 export interface ExecutorOptions<Egress = undefined> {
   /** How long the container keeps running after the Durable Object goes idle, in ms. Default 10 minutes. */
   inactivityTimeoutMs?: number;
-  /** Who commands run as when a call doesn't say. Default root (`0:0`). */
+  /** Who the container's processes run as when a call doesn't say, remote-exec among them. Default root (`0:0`). */
   user?: string;
   /** Where the container's HTTP and HTTPS go, given the call's egress: see `ContainerExecOptions`. */
   outbound?: (egress: Egress | undefined) => Fetcher | undefined;

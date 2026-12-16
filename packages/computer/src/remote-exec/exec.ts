@@ -49,7 +49,7 @@ export interface RemoteExecOptions {
   push?: string[];
   pull?: string[];
   user?: string;
-  /** Who pushed files belong to, `"uid:gid"`, or `""` to leave them root's. Defaults to `user`. */
+  /** Who pushed files belong to, `"uid:gid"`, or `""` for the image's user. Defaults to `user`. */
   pushOwner?: string;
   cwd?: string;
   env?: Record<string, string>;

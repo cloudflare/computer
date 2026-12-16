@@ -237,6 +237,36 @@ describe("remote exec", () => {
     },
   );
 
+  it.skipIf(process.getuid?.() !== 0)(
+    "runs a command that names no user as the image's, and keeps it from root",
+    async () => {
+      await write(h.ws, { "a.txt": "x" });
+      await fsp.chmod(h.base, 0o755);
+      // PID 1's environ belongs to the image's user.
+      await fsp.chown(path.join(h.base, "environ"), 1000, 1001);
+      const proc = await remoteExec(h.config, ["sh", "-c", "id -u; id -g; stat -c %u:%g a.txt"], {
+        push: ["a.txt"],
+      });
+      const { stdout, exitCode } = await finish(proc);
+      expect(exitCode).toBe(0);
+      expect(stdout.trim().split("\n")).toEqual(["1000", "1001", "1000:1001"]);
+      await expect(remoteExec(h.config, ["id", "-u"], { user: "0:0" })).rejects.toThrow(
+        /can't run as root unless its environment sets REMOTE_EXEC_ALLOW_ROOT=1/,
+      );
+    },
+  );
+
+  it.skipIf(process.getuid?.() !== 0)(
+    "runs a command as root when the image's environment allows it",
+    async () => {
+      const environ = path.join(h.base, "environ");
+      await fsp.appendFile(environ, "REMOTE_EXEC_ALLOW_ROOT=1\0");
+      await fsp.chown(environ, 1000, 1001);
+      const proc = await remoteExec(h.config, ["id", "-u"], { user: "0:0" });
+      expect((await finish(proc)).stdout).toBe("0\n");
+    },
+  );
+
   it("pushes and pulls large and empty files, keeping modes", async () => {
     const big = "0123456789abcdef".repeat(200_000); // 3.2 MB: several chunks
     await write(h.ws, { "big.bin": big, "empty.txt": "", "run.sh": "#!/bin/sh\necho ran\n" });
