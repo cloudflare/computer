@@ -209,9 +209,11 @@ pub fn spawn(spec: &Spec, fds: [OwnedFd; 3]) -> Res<i32> {
     let mut cmd = Command::new(program);
     cmd.args(&spec.argv[1..]);
     cmd.env_clear().envs(spec.env.iter().map(|(name, value)| (name, value)));
-    if !spec.cwd.is_empty() {
-        cmd.current_dir(&spec.cwd);
-    }
+    // Entered as the command's user, below, so it can't reach a directory that user can't.
+    let cwd = match spec.cwd.as_str() {
+        "" => None,
+        dir => Some(std::ffi::CString::new(dir).map_err(|_| Error::protocol("cwd has a NUL"))?),
+    };
     let [stdin, stdout, stderr] = fds;
     cmd.stdin(Stdio::from(stdin))
         .stdout(Stdio::from(stdout))
@@ -243,6 +245,11 @@ pub fn spawn(spec: &Spec, fds: [OwnedFd; 3]) -> Res<i32> {
             }
             if unprivileged {
                 drop_privileges()?;
+            }
+            if let Some(dir) = &cwd {
+                if libc::chdir(dir.as_ptr()) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
             }
             Ok(())
         });
@@ -418,6 +425,7 @@ mod tests {
     use crate::testutil::TempDir;
     use std::io::Read;
     use std::os::fd::OwnedFd;
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::Mutex;
 
     /// These tests start processes and some signal every child of the test process, so they run
@@ -904,6 +912,21 @@ mod tests {
         assert_eq!(home_of(passwd, 1000), "/home/app");
         assert_eq!(home_of(passwd, 0), "/root");
         assert_eq!(home_of(passwd, 4242), "/");
+    }
+
+    #[test]
+    fn enters_the_working_directory_as_the_commands_user() {
+        let _g = serial();
+        let dir = TempDir::new("cwd-as-user");
+        let inner = dir.path().join("closed/open");
+        fs::create_dir_all(&inner).unwrap();
+        fs::set_permissions(dir.path().join("closed"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let cwd = inner.to_str().unwrap();
+        let refused = start(&["true"], &[], cwd, "1234:5678").err().unwrap();
+        assert_eq!((refused.code, refused.errno), ("spawn", libc::EACCES));
+        let (code, out) = output(start(&["pwd"], &[], cwd, "").unwrap());
+        assert_eq!((code, out.trim()), (0, cwd));
     }
 
     #[test]
