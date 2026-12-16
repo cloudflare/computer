@@ -18,7 +18,7 @@ describe("processes", () => {
 
         export default async function () {
           const options = { push: ["par/**"], pull: ["par/**"] };
-          const run = async (script) => (await exec(["sh", "-c", script], options)).output();
+          const run = (script) => exec(["sh", "-c", script], options).output();
           const [a, b] = await Promise.all([
             run("sleep 1; mkdir -p par && echo A > par/a.txt"),
             run("sleep 1; mkdir -p par && echo B > par/b.txt"),
@@ -43,8 +43,8 @@ describe("processes", () => {
 
         export default async function () {
           const count = async () => {
-            const { stdout } = await (await exec(["pgrep", "-c", "-f", "sleep 300$"])).output();
-            return new TextDecoder().decode(stdout).trim();
+            const { stdout } = await exec(["pgrep", "-c", "-f", "sleep 300$"]).output();
+            return stdout.trim();
           };
           const controller = new AbortController();
           const p = await exec(["sh", "-c", "sleep 300 & sleep 300 & wait"], {
@@ -66,8 +66,7 @@ describe("processes", () => {
         import { exec } from "codemode:exec";
 
         export default async function () {
-          const decoder = new TextDecoder();
-          const run = async (argv) => decoder.decode((await (await exec(argv)).output()).stdout);
+          const run = async (argv) => (await exec(argv).output()).stdout;
           const started = await run(["sh", "-c", "setsid sleep 301 & echo started"]);
           return { started, sleeping: (await run(["pgrep", "-c", "-f", "sleep 301$"])).trim() };
         }
@@ -91,8 +90,8 @@ describe("processes", () => {
         import { exec } from "codemode:exec";
 
         export default async function () {
-          const { stdout } = await (await exec(["pgrep", "-c", "-f", "sleep 302$"])).output();
-          return new TextDecoder().decode(stdout).trim();
+          const { stdout } = await exec(["pgrep", "-c", "-f", "sleep 302$"]).output();
+          return stdout.trim();
         }
       `),
     ).toBe("0");
@@ -141,9 +140,8 @@ describe("processes", () => {
         import { exec } from "codemode:exec";
 
         export default async function () {
-          const decoder = new TextDecoder();
           const run = async (options) =>
-            decoder.decode((await (await exec(["sh", "-c", 'echo "$IMAGE_ENV"'], options)).output()).stdout);
+            (await exec(["sh", "-c", 'echo "$IMAGE_ENV"'], options).output()).stdout;
           return { image: await run(), own: await run({ env: { IMAGE_ENV: "from-the-call" } }) };
         }
       `),

@@ -91,7 +91,7 @@ interface Proc {
   stdout: ReadableStream<Uint8Array> | null;
   stderr: ReadableStream<Uint8Array> | null;
   exitCode: Promise<number>;
-  output(): Promise<RemoteExecOutput>;
+  output(): Promise<RemoteExecOutput<null>>;
   kill(signal?: number): Promise<unknown>;
   resize(cols: number, rows: number): Promise<unknown>;
   dispose(reason?: WorkspaceModuleScopeEnd["reason"]): Promise<void>;
@@ -156,7 +156,7 @@ function asProc(object: HostObject, context = makeContext()): Proc {
       ) as Promise<number>;
       return exitCode;
     },
-    output: method("output") as () => Promise<RemoteExecOutput>,
+    output: method("output") as () => Promise<RemoteExecOutput<null>>,
     kill: (signal?: number) => method("kill")(signal ?? null),
     resize: (cols, rows) => method("resize")(cols, rows),
     dispose: async (reason = "completed") => {
@@ -186,7 +186,7 @@ const text = (buffer: ArrayBuffer) => new TextDecoder().decode(buffer);
 const encoder = new TextEncoder();
 
 describe("codemode:exec", () => {
-  it("pushes, runs and pulls, and output() gives the bytes, exit code and sync reports", async () => {
+  it("pushes, runs and pulls, and sends bytes, exit code and sync reports to the isolate", async () => {
     await write(h.ws, { "src/in.txt": "hello" });
     const proc = await exec(
       [
@@ -396,6 +396,7 @@ describe("codemode:exec", () => {
       [[["ls"], { nope: 1 }], /unknown option "nope"/],
       [[["ls"], { env: { A: 1 } }], /env "A" must be a string/],
       [[["ls"], { stdin: 3 }], /stdin must be "pipe", a string or a ReadableStream/],
+      [[["ls"], { encoding: "hex" }], /encoding must/],
       [[["ls"], { stdout: "file" }], /stdout must be one of/],
       [[["ls"], { push: "src/**" }], /push must be an array/],
       [[["ls"], { user: "root" }], /numeric/],

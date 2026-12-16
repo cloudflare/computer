@@ -7,7 +7,7 @@ import {
 } from "../../runtime/bridge";
 import type { CodemodeModuleRuntime } from "../../runtime/bridge";
 import { assertRuntimeValue, WorkspaceRuntimeCapability } from "../../runtime/capability";
-import { assertNoErrorClasses, type CodemodeErrorDeclaration } from "../../runtime/codemode-error";
+import { assertNoErrorClasses } from "../../runtime/codemode-error";
 import {
   type CodemodeContextDefinition,
   codemodeModuleDefinition,
@@ -577,8 +577,6 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
     string,
     { readonly kind: string; readonly state: unknown }
   >;
-  // The error classes codemode modules export, which code makes itself.
-  readonly #hostModuleErrors = new Map<string, ReadonlyMap<string, CodemodeErrorDeclaration>>();
   readonly #moduleHost: WorkspaceModuleHost;
   // Codemode modules with their connection context, by specifier.
   readonly #codemodeModules: ReadonlyMap<string, CodemodeModuleRuntime>;
@@ -659,7 +657,6 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
           ),
         );
       }
-      if (definition.errors.size > 0) this.#hostModuleErrors.set(specifier, definition.errors);
     }
     this.#codemodeModules = codemode;
     this.#hostObjects = hostObjects;
@@ -1505,7 +1502,7 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
         configuredModules: this.#preparedSourceModules(),
         hostModules: this.#hostModuleExports,
         hostObjects: this.#hostObjects,
-        hostModuleErrors: this.#hostModuleErrors,
+        codemodeModules: this.#codemodeModules,
         emptyHostModules: this.#emptyHostModules,
         nodeModules: hasNodeModules(this.#options.compatibilityFlags),
         maxSourceBytes: this.#options.maxSourceBytes,

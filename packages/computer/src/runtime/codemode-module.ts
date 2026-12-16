@@ -23,6 +23,7 @@ declare const codemodeModuleBrand: unique symbol;
 // symbols, so they can't collide with a method or export name.
 const CODEMODE_MODULE = Symbol.for("@cloudflare/computer/codemode-module");
 const DEFINITION = Symbol.for("@cloudflare/computer/codemode-module-definition");
+export const ISOLATE_WRAPPERS = Symbol.for("@cloudflare/computer/codemode-isolate-wrappers");
 const OBJECT = Symbol.for("@cloudflare/computer/codemode-object");
 
 /**
@@ -376,6 +377,8 @@ export interface CodemodeScopedContextOptions<Value> {
 
 /** What `createCodemodeModule()` takes. */
 export interface CodemodeModuleOptions {
+  /** Internal JavaScript wrappers for functions the isolate calls, by export name. */
+  readonly [ISOLATE_WRAPPERS]?: ReadonlyMap<string, string>;
   /** What the module does and how to call it, for a model. */
   readonly description?: string;
   /**
@@ -446,6 +449,7 @@ export interface CodemodeContextDefinition {
 
 /** Everything the backend needs from a codemode module. */
 export interface CodemodeModuleDefinition {
+  readonly wrappers?: ReadonlyMap<string, string>;
   /** Identifies the builder, so objects from another module are refused. */
   readonly owner: object;
   readonly functions: WorkspaceModuleFunctions;
@@ -623,6 +627,7 @@ export function createCodemodeModule(options: CodemodeModuleOptions = {}): Codem
       const definition: CodemodeModuleDefinition = Object.freeze({
         owner,
         functions: Object.freeze(functions),
+        ...(options[ISOLATE_WRAPPERS] && { wrappers: options[ISOLATE_WRAPPERS] }),
         objects: Object.freeze(objects),
         errors,
         kinds,

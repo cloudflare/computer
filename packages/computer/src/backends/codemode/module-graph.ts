@@ -1,9 +1,11 @@
 import { parse } from "acorn";
 
+import type { CodemodeModuleRuntime } from "../../runtime/bridge";
 import type { WorkspaceRuntimeCapability } from "../../runtime/capability";
 import { assertNoErrorClasses, type CodemodeErrorDeclaration } from "../../runtime/codemode-error";
 import {
   type CodemodeModule,
+  type CodemodeModuleDefinition,
   codemodeModuleDefinition,
   isCodemodeModule,
 } from "../../runtime/codemode-module";
@@ -298,8 +300,8 @@ export interface BuildModuleGraphOptions {
    * specifier and export name. Every other export is a function.
    */
   hostObjects?: ReadonlyMap<string, ReadonlyMap<string, readonly object[]>>;
-  /** The error classes codemode modules export, by specifier and then export name. */
-  hostModuleErrors?: ReadonlyMap<string, ReadonlyMap<string, CodemodeErrorDeclaration>>;
+  /** Supplies error declarations and isolate wrappers for codemode exports. */
+  codemodeModules?: ReadonlyMap<string, CodemodeModuleRuntime>;
   /** Host modules whose factory built no functions on this connection, so they are left out. */
   emptyHostModules?: ReadonlySet<string>;
   /** Whether the Dynamic Worker has the Node.js built-ins. */
@@ -485,7 +487,7 @@ export async function buildModuleGraph(options: BuildModuleGraphOptions) {
         specifier,
         names,
         options.hostObjects?.get(specifier),
-        options.hostModuleErrors?.get(specifier),
+        options.codemodeModules?.get(specifier)?.definition,
       ),
     };
   }
@@ -1143,7 +1145,7 @@ function hostModule(
   specifier: string,
   names: readonly string[],
   objects: ReadonlyMap<string, readonly object[]> = new Map(),
-  errors: ReadonlyMap<string, CodemodeErrorDeclaration> = new Map(),
+  definition?: CodemodeModuleDefinition,
 ) {
   const namespace = JSON.stringify(`host/${specifier}`);
   const local = (name: string, index: number) => {
@@ -1152,16 +1154,18 @@ function hostModule(
     if (descriptors !== undefined) {
       return `const fn${index} = objectFrom(JSON.parse(${JSON.stringify(JSON.stringify(descriptors))}));`;
     }
-    const error = errors.get(name);
+    const error = definition?.errors.get(name);
     if (error !== undefined) {
       return `const fn${index} = errorClass(${JSON.stringify(error.name)}, ${JSON.stringify(error.props)});`;
     }
-    return `const fn${index} = (...args) => call(${namespace}, ${JSON.stringify(name)}, args);`;
+    const invoke = `(...args) => call(${namespace}, ${JSON.stringify(name)}, args)`;
+    const wrapper = definition?.wrappers?.get(name);
+    return `const fn${index} = ${wrapper === undefined ? invoke : `(${wrapper})(${invoke})`};`;
   };
   const imports = [
     "call",
     ...(objects.size === 0 ? [] : ["objectFrom"]),
-    ...(errors.size === 0 ? [] : ["errorClass"]),
+    ...(definition?.errors.size ? ["errorClass"] : []),
   ];
   return `
     import { ${imports.join(", ")} } from ${JSON.stringify(capabilitiesImport)};

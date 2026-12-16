@@ -18,6 +18,7 @@ describe("streams", () => {
         export default async function () {
           const p = await exec(["sh", "-c", 'while read line; do echo "got: $line"; done; echo done >&2'], {
             stdin: "pipe",
+            encoding: null,
           });
           const writer = p.stdin.getWriter();
           const encoder = new TextEncoder();
@@ -54,7 +55,8 @@ describe("streams", () => {
           const half = await exec(["sh", "-c", "echo out; echo err >&2"]);
           // Before reading stdout: neither pipe ends until both are read or cancelled.
           await half.stderr.cancel();
-          const stdout = await new Response(half.stdout).text();
+          let stdout = "";
+          for await (const chunk of half.stdout) stdout += chunk;
           return {
             unread: await within(unread.exitCode, 2000),
             stdout,
@@ -73,10 +75,10 @@ describe("streams", () => {
         const refusal = (promise) => promise.then(() => "ran", (error) => error.message);
 
         export default async function () {
-          const p = await exec(["printf", "bytes\\\\000ok"]);
+          const p = await exec(["printf", "bytes\\\\000ok"], { encoding: null });
           const { stdout, stderr } = await p.output();
           const read = await exec(["echo", "x"]);
-          await new Response(read.stdout).text();
+          await read.stdout.getReader().read();
           return {
             stdout: Array.from(new Uint8Array(stdout)),
             stderr: stderr.byteLength,
@@ -94,6 +96,20 @@ describe("streams", () => {
     });
   });
 
+  it("pipes default text output into a second command as UTF-8", async () => {
+    expect(
+      await ws.run(`
+        import { exec } from "codemode:exec";
+
+        export default async function () {
+          const source = await exec(["printf", "héllo"], { stderr: "ignore" });
+          const { stdout } = await exec(["wc", "-c"], { stdin: source.stdout }).output();
+          return stdout.trim();
+        }
+      `),
+    ).toBe("6");
+  });
+
   it("takes a stream as stdin, and can send stderr to stdout", async () => {
     expect(
       await ws.run(`
@@ -105,8 +121,7 @@ describe("streams", () => {
             stderr: "combined",
           });
           const { stdout, stderr } = await p.output();
-          const decoder = new TextDecoder();
-          return { stdin: p.stdin, stderrStream: p.stderr, stdout: decoder.decode(stdout), stderr: decoder.decode(stderr) };
+          return { stdin: p.stdin, stderrStream: p.stderr, stdout, stderr };
         }
       `),
     ).toEqual({
@@ -123,12 +138,12 @@ describe("streams", () => {
         import { exec } from "codemode:exec";
 
         export default async function () {
-          const failing = await (await exec(["sh", "-c", "echo partial; exit 3"])).output();
+          const failing = await exec(["sh", "-c", "echo partial; exit 3"]).output();
           const sleeping = await exec(["sleep", "100"], { stdout: "ignore", stderr: "ignore" });
           sleeping.kill(15);
           return {
             exitCode: failing.exitCode,
-            stdout: new TextDecoder().decode(failing.stdout),
+            stdout: failing.stdout,
             killed: await sleeping.exitCode,
           };
         }
@@ -142,9 +157,9 @@ describe("streams", () => {
       import { readFile } from "node:fs/promises";
 
       export default async function () {
-        const { stdout, truncated } = await (await exec(["seq", "1", "100000"])).output();
+        const { stdout, truncated } = await exec(["seq", "1", "100000"]).output();
         const saved = await readFile(truncated.stdout.path, "utf8");
-        const lines = new TextDecoder().decode(stdout).trimEnd().split("\\n");
+        const lines = stdout.trimEnd().split("\\n");
         return {
           lines: lines.length,
           first: lines[0],

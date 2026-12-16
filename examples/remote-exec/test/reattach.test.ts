@@ -17,12 +17,11 @@ const source = (file: string) => `
   import { exec } from "codemode:exec";
 
   export default async function () {
-    const script = 'for i in $(seq 1 ${TICKS}); do echo "tick $i"; echo "$i" >> out/${file}; sleep 1; done; echo done >&2; exit 7';
+    const script = 'for i in $(seq 1 ${TICKS}); do echo "tïck $i"; echo "$i" >> out/${file}; sleep 1; done; echo done >&2; exit 7';
     const proc = await exec(["sh", "-c", "mkdir -p out && " + script], { pull: ["out/**"] });
     const text = async (stream) => {
-      const decoder = new TextDecoder();
       let all = "";
-      for await (const chunk of stream) all += decoder.decode(chunk, { stream: true });
+      for await (const chunk of stream) all += chunk;
       return all;
     };
     const [stdout, stderr] = await Promise.all([text(proc.stdout), text(proc.stderr)]);
@@ -31,7 +30,7 @@ const source = (file: string) => `
 `;
 
 const expected = {
-  stdout: Array.from({ length: TICKS }, (_, i) => `tick ${i + 1}\n`).join(""),
+  stdout: Array.from({ length: TICKS }, (_, i) => `tïck ${i + 1}\n`).join(""),
   stderr: "done\n",
   exitCode: 7,
 };

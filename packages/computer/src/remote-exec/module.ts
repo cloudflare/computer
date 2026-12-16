@@ -1,7 +1,7 @@
 /**
  * `codemode:exec`: remote exec as a codemode module.
  *
- * `exec(argv, options)` takes the platform's `ctx.container.exec()` options, plus `push`, `pull` and
+ * `exec(argv, options)` takes the platform's `ctx.container.exec()` options, plus `encoding`, `push`, `pull` and
  * `lockTimeoutMs`, and returns the platform's `ExecProcess`: `pid`, `isPty`, `stdin`, `stdout`,
  * `stderr`, `exitCode`, `output()`, `kill()` and `resize()`. The process is a codemode object, so its
  * streams and its exit code work in every run, replayable ones included, and it ends with the scope
@@ -15,6 +15,7 @@
 import {
   createCodemodeModule,
   field,
+  ISOLATE_WRAPPERS,
   promised,
   readable,
   writable,
@@ -80,10 +81,10 @@ export interface ExecModuleOptions {
   reattach?: ReattachOptions;
 }
 
-/** What `output()` resolves with: the platform's `ExecOutput`, plus remote exec's own reports. */
-export interface RemoteExecOutput {
-  readonly stdout: ArrayBuffer;
-  readonly stderr: ArrayBuffer;
+/** What `output()` resolves with: text by default, bytes with `encoding: null`, plus sync and truncation reports. */
+export interface RemoteExecOutput<E extends "utf8" | "utf-8" | null = "utf8"> {
+  readonly stdout: E extends null ? ArrayBuffer : string;
+  readonly stderr: E extends null ? ArrayBuffer : string;
   readonly exitCode: number;
   /** Where long output was saved, as the Workspace's output settings say. */
   readonly truncated?: Truncation;
@@ -98,7 +99,8 @@ export const EXEC_DESCRIPTION = [
   "Runs a command in a Linux container, copying workspace files in before and changed files back after.",
   '`const proc = await exec(["npm", "test"], { cwd: "/workspace/app", push: ["**"], pull: ["coverage/**"] })` returns a process like ctx.container.exec()\'s:',
   "`pid`, `stdin`, `stdout` and `stderr` streams, `exitCode`, `output()` and `kill()`.",
-  "`const { stdout, stderr, exitCode, truncated, sync } = await proc.output()` waits for the command and gives its output as ArrayBuffers (decode with TextDecoder), with what push and pull did.",
+  "`const { stdout, stderr, exitCode, truncated, sync } = await proc.output()` waits for the command and reports what push and pull did.",
+  "You can also call `await exec(argv, options).output()` directly. Both the streams and output() give UTF-8 strings by default. Pass `encoding: null` to exec for Uint8Array chunks and ArrayBuffers from output().",
   "output() reads the same pipes as the streams, so call it once and only before reading them.",
   'As with ctx.container.exec(), `exitCode` resolves, and each stream ends, only once both stdout and stderr have been read to the end or cancelled, and a pipe nobody reads blocks the command once it fills: read the streams together, call output(), cancel or `"ignore"` what you don\'t need.',
   'argv runs directly, with no shell: use `["sh", "-c", "..."]` for pipes and redirects.',
@@ -244,6 +246,7 @@ const OPTION_KEYS = new Set([
   "stdout",
   "stderr",
   // Remote exec's own.
+  "encoding",
   "push",
   "pull",
   "lockTimeoutMs",
@@ -256,6 +259,13 @@ function parseOptions(raw: unknown): RemoteExecOptions {
     if (!OPTION_KEYS.has(key)) throw new TypeError(`exec: unknown option ${JSON.stringify(key)}`);
   if (o.pty !== undefined && o.pty !== null && o.pty !== false)
     throw new TypeError("exec: remote exec has no pty");
+  if (
+    o.encoding !== undefined &&
+    o.encoding !== null &&
+    o.encoding !== "utf8" &&
+    o.encoding !== "utf-8"
+  )
+    throw new TypeError('exec: encoding must be "utf8", "utf-8" or null');
   const env = record(o.env, "env");
   for (const [k, v] of Object.entries(env))
     if (typeof v !== "string")
@@ -320,7 +330,7 @@ function arrayBuffer(bytes: Uint8Array): ArrayBuffer {
  * exited. A bridge that's cancelling a run waits for its calls to settle, so a call that waited for
  * the command to exit on its own would hold the cancel up for as long as the command ran.
  */
-async function takeOutput(running: Running, signal: AbortSignal): Promise<RemoteExecOutput> {
+async function takeOutput(running: Running, signal: AbortSignal): Promise<RemoteExecOutput<null>> {
   if (running.outputTaken) throw new TypeError("exec: output() can only be called once");
   if (running.streamed)
     throw new TypeError(
@@ -341,7 +351,7 @@ async function takeOutput(running: Running, signal: AbortSignal): Promise<Remote
 }
 
 /** Both pipes' tails, the exit code and the sync reports, once the command has exited. */
-async function readOutput({ proc, fs, settings, id }: Running): Promise<RemoteExecOutput> {
+async function readOutput({ proc, fs, settings, id }: Running): Promise<RemoteExecOutput<null>> {
   const capture = async (
     stream: ReadableStream<Uint8Array> | undefined,
     which: string,
@@ -372,6 +382,89 @@ async function jobId(callId: string): Promise<string> {
   return `j${[...new Uint8Array(digest).slice(0, 16)].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
 }
 
+// Decode in the isolate so the bridge journals bytes and resumes at byte offsets. Replaying
+// the reads rebuilds each decoder, including any partial character at the point of interruption.
+const EXEC_CLIENT = `start => {
+  // Outside replay, Workers RPC carries stdin directly and accepts only byte chunks.
+  function byteStream(source) {
+    const encoder = new TextEncoder();
+    let reader;
+    let pending = "";
+    return new ReadableStream({
+      async pull(controller) {
+        reader ??= source.getReader();
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done || typeof value !== "string") {
+            if (pending) controller.enqueue(encoder.encode(pending));
+            pending = "";
+            if (done) {
+              reader.releaseLock();
+              controller.close();
+            } else controller.enqueue(value);
+            return;
+          }
+          // A high surrogate may pair with the next string's first code unit.
+          const text = pending + value;
+          const last = text.charCodeAt(text.length - 1);
+          pending = last >= 0xd800 && last <= 0xdbff ? text.slice(-1) : "";
+          const complete = pending ? text.slice(0, -1) : text;
+          if (!complete) continue;
+          controller.enqueue(encoder.encode(complete));
+          return;
+        }
+      },
+      cancel: reason => (reader ?? source).cancel(reason),
+    }, { highWaterMark: 0 });
+  }
+  function textStream(source) {
+    const decoder = new TextDecoder();
+    const reader = source.getReader();
+    return new ReadableStream({
+      async pull(controller) {
+        for (;;) {
+          const { value, done } = await reader.read();
+          const text = done ? decoder.decode() : decoder.decode(value, { stream: true });
+          if (text) controller.enqueue(text);
+          if (done) controller.close();
+          if (done || text) return;
+        }
+      },
+      cancel: reason => reader.cancel(reason),
+    }, { highWaterMark: 0 });
+  }
+  function textProcess(proc) {
+    const pipes = new Map();
+    const output = async () => {
+      const result = await proc.output();
+      const decoder = new TextDecoder();
+      return { ...result, stdout: decoder.decode(result.stdout), stderr: decoder.decode(result.stderr) };
+    };
+    return new Proxy(proc, {
+      get(target, key) {
+        if (key === "output") return output;
+        if (key !== "stdout" && key !== "stderr") return target[key];
+        if (!pipes.has(key)) {
+          const pipe = target[key];
+          pipes.set(key, pipe === null ? null : textStream(pipe));
+        }
+        return pipes.get(key);
+      },
+    });
+  }
+  return (...args) => {
+    const options = args[1];
+    if (options?.stdin instanceof ReadableStream && !Array.isArray(options) && !options.stdin.locked) {
+      args[1] = { ...options, stdin: byteStream(options.stdin) };
+    }
+    const binary = options?.encoding === null;
+    const started = start(...args);
+    const pending = binary ? started : started.then(textProcess);
+    pending.output = () => pending.then(proc => proc.output());
+    return pending;
+  };
+}`;
+
 export function createExecModule(options: ExecModuleOptions): CodemodeModule {
   const settings = outputSettings(options.output);
   const agentPath = options.agentPath ?? DEFAULT_AGENT_PATH;
@@ -400,7 +493,10 @@ export function createExecModule(options: ExecModuleOptions): CodemodeModule {
     return t;
   };
 
-  const module = createCodemodeModule({ description: options.description ?? EXEC_DESCRIPTION });
+  const module = createCodemodeModule({
+    description: options.description ?? EXEC_DESCRIPTION,
+    [ISOLATE_WRAPPERS]: new Map([["exec", EXEC_CLIENT]]),
+  });
 
   // Reattaches in progress, by command id, so a stream, the exit code and output() opened at
   // once share one.

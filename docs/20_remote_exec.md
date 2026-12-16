@@ -17,13 +17,14 @@ After it exits, the files it changed are pulled back:
 import { exec } from "codemode:exec";
 
 export default async function () {
-  const proc = await exec(["npm", "test"], { cwd: "/workspace/app", push: ["**"], pull: ["coverage/**"] });
-  const { exitCode, stdout, sync } = await proc.output();
-  return { exitCode, stdout: new TextDecoder().decode(stdout), pulled: sync.pulled.files };
+  const { exitCode, stdout, sync } = await exec(["npm", "test"], {
+    cwd: "/workspace/app", push: ["**"], pull: ["coverage/**"],
+  }).output();
+  return { exitCode, stdout, pulled: sync.pulled.files };
 }
 ```
 
-`exec()` returns a process shaped exactly like `ctx.container.exec()`'s, with streams, an exit code,
+`exec()` returns a process shaped like `ctx.container.exec()`'s, with streams, an exit code,
 `output()` and `kill()`. It works with any Durable Object that has `ctx.container.exec()`, and with any Linux image.
 
 ## When to reach for it
@@ -218,19 +219,27 @@ new CodemodeBackend({
 ### `exec(argv, options?)`
 
 `exec()` comes from `codemode:exec`. It starts the command and resolves with its process, shaped
-exactly like the one `ctx.container.exec()` returns. `argv` runs without a shell: use
+like the one `ctx.container.exec()` returns. `argv` runs without a shell: use
 `["sh", "-c", "..."]` for pipes and redirects.
 
-The options are `ctx.container.exec()`'s, plus three of remote exec's own:
+`await exec(argv, options).output()` is shorthand for `(await exec(argv, options)).output()`.
+Both forms read the same pipes once. To stream instead, await `exec()` and read the process's
+`stdout` and `stderr` together. Neither is read until you ask for it.
+
+Output used to be bytes. To keep that behavior, pass `encoding: null`, including when you pipe
+output into a `Response`. Otherwise remove any `TextDecoder` calls: output is now UTF-8 text.
+
+The options are:
 
 | Option | |
 | --- | --- |
 | `cwd` | Working directory. It defaults to `/workspace`, and Workspace paths are the same in the container. |
 | `env` | Added over the image's environment. |
 | `user` | `"uid:gid"`, numeric. Pushed files are owned by this user. |
-| `stdin` | `"pipe"` for a writable `stdin`, a string to give the command as its input, or a `ReadableStream` to read its input from. |
+| `stdin` | `"pipe"` for a writable `stdin`, a string to give the command as its input, or a `ReadableStream` of bytes or strings. Strings are encoded as UTF-8, so you can pass another command's `stdout`. |
 | `stdout` | `"pipe"` (the default) or `"ignore"`. |
 | `stderr` | `"pipe"` (the default), `"ignore"`, or `"combined"` to send it to stdout. |
+| `encoding` | `"utf8"` (default) or `"utf-8"` for strings from both output streams and `output()`. Use `null` for `Uint8Array` chunks and `ArrayBuffer`s from `output()`. |
 | `signal` | An `AbortSignal`. Aborting it SIGKILLs everything the command started and skips the pull. |
 | `push` | Globs to copy into the container before the command runs. |
 | `pull` | Globs to copy back after it exits, deletions included. |
@@ -245,9 +254,9 @@ The process has the platform's members:
 | `pid` | The command's process id. |
 | `isPty` | Always `false`. |
 | `stdin` | A `WritableStream` with `stdin: "pipe"`, otherwise `null`. |
-| `stdout`, `stderr` | `ReadableStream`s of bytes, or `null` for an ignored or combined stream. |
+| `stdout`, `stderr` | `ReadableStream`s of strings or bytes, or `null` for an ignored or combined stream. |
 | `exitCode` | A promise of the exit code. It resolves after the pull, so the pulled files are in the Workspace by then. |
-| `output()` | Waits for the command and resolves with `{ stdout, stderr, exitCode }`, the output as `ArrayBuffer`s, plus `truncated` and `sync`. |
+| `output()` | Waits for the command and resolves with `{ stdout, stderr, exitCode }`, plus `truncated` and `sync`. |
 | `kill(signal?)` | Sends a signal, `SIGTERM` (15) by default, to everything the command started. |
 | `resize()` | Refused: there's no pty. |
 
@@ -267,7 +276,7 @@ const proc = await exec(["sh", "-c", "tr a-z A-Z"], { stdin: "pipe", stderr: "ig
 const writer = proc.stdin.getWriter();
 await writer.write(new TextEncoder().encode("hello\n"));
 await writer.close();
-for await (const chunk of proc.stdout) console.log(new TextDecoder().decode(chunk));
+for await (const chunk of proc.stdout) console.log(chunk);
 console.log(await proc.exitCode);
 ```
 
