@@ -24,7 +24,7 @@ import type { BackendHandle, WorkspaceBackend } from "../src/backend";
 import type { WorkspaceStub } from "../src/stub";
 import { Workspace } from "../src/workspace";
 
-// Workerd doesn't expose wrangler `vars` on process.env or globalThis,
+// Workerd doesn't expose text bindings on process.env or globalThis,
 // so flip the tracker on at module load.
 enableStubTracking();
 
@@ -146,7 +146,7 @@ export class ComputerdContainer extends DurableObject<Env> {
 
 export default class TestDriver extends WorkerEntrypoint<Env> {
   // Direct RPC entrypoint the test calls via SELF
-  // (vitest-pool-workers gives us the SELF binding).
+  // (@cloudflare/vitest-plugin gives us the SELF binding).
   async runSoak(opts: {
     iterations: number;
     disposeStubs: boolean;

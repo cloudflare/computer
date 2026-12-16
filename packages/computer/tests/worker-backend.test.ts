@@ -2,7 +2,7 @@
 //
 // Unlike worker.test.ts and entrypoint.test.ts (vitest/node, both
 // of which mock the runtime with fakes), this suite runs inside
-// the real workerd through vitest-pool-workers. It exercises the
+// the real workerd through @cloudflare/vitest-plugin. It exercises the
 // full path:
 //
 //   test                  driver Worker              HostDO

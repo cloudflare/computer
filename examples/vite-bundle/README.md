@@ -38,7 +38,7 @@ mounts: {
    computed at build time.
 2. Vite turns each file into its own small module. Under `vite dev`
    they're served by Vite's module runner; `vite build` emits them as
-   chunks next to `index.js`, and wrangler uploads each one as an ES
+   chunks next to `index.js`, and `cf deploy` uploads each one as an ES
    module.
 3. `WorkerBundle(skills)` copies the files to `/workspace/.agents/skills`
    as a read-only mount the first time the workspace is used. It loads
@@ -48,7 +48,7 @@ mounts: {
    `vite dev` it's any edit: change `src/skills/hello/SKILL.md` and the
    next request sees it, without restarting the server.
 
-There's no `find_additional_modules` rule in `wrangler.jsonc`.
+There's no `find_additional_modules` rule here.
 `@cloudflare/vite-plugin` ignores it, and nothing needs to be under
 `/bundle`.
 
@@ -95,16 +95,16 @@ npm run preview --workspace @example/computer-vite-bundle
 
 ```
 examples/vite-bundle/
-  vite.config.ts    cloudflare() + computerBundle()
-  wrangler.jsonc    Worker + DO + worker_loaders binding
-  src/index.ts      Worker handler + DO (Agent)
-  src/skills/       Files mounted read-only at /workspace/.agents/skills
+  vite.config.ts        cloudflare() + computerBundle()
+  cloudflare.config.ts  Worker + DO + worker_loaders binding
+  src/index.ts          Worker handler + DO (Agent)
+  src/skills/           Files mounted read-only at /workspace/.agents/skills
 ```
 
 ## Limits
 
 - Text files only. Files are read as UTF-8, so binary files are
-  corrupted. For binary files, use the wrangler form of `WorkerBundle`
+  corrupted. For binary files, use the Wrangler form of `WorkerBundle`
   shown in [`examples/worker-shell`](../worker-shell).
 - Dotfiles and `node_modules` are skipped, as with `import.meta.glob`.
 - The bundled files count toward the Worker's script size.

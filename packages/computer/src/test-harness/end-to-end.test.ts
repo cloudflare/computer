@@ -1,6 +1,6 @@
 // End-to-end harness for @cloudflare/computer.
 //
-// Runs inside workerd via @cloudflare/vitest-pool-workers. The
+// Runs inside workerd via @cloudflare/vitest-plugin. The
 // surrounding vitest config's globalSetup boots a computerd container
 // on the host and writes its URL into the COMPUTERD_HARNESS_URL
 // binding (or leaves it blank when docker isn't available).

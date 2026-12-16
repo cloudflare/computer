@@ -3,13 +3,13 @@
 // runner doesn't have to resolve cloudflare:workers; that means
 // proxy.ts itself is exercised here and only here.
 
-import { cloudflareTest } from "@cloudflare/vitest-pool-workers";
+import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import { defineConfig } from "vitest/config";
 
 export default defineConfig({
   plugins: [
     cloudflareTest({
-      wrangler: { configPath: "./tests/wrangler.proxy.jsonc" },
+      config: "./tests/cloudflare.proxy.config.ts",
     }),
   ],
   test: {

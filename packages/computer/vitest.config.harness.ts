@@ -2,7 +2,7 @@
 //
 // The package runs inside a Cloudflare Worker / Durable
 // Object; this config drives it through workerd via
-// @cloudflare/vitest-pool-workers. The computerd container itself
+// @cloudflare/vitest-plugin. The computerd container itself
 // is booted by test-harness/run-harness.sh (a shell wrapper
 // that owns the docker lifecycle), which exports
 // COMPUTERD_HARNESS_URL into the environment before invoking vitest.
@@ -14,13 +14,13 @@
 // The wrapper sets the URL upfront so this config can read it
 // during normal evaluation.
 
-import { cloudflareTest } from "@cloudflare/vitest-pool-workers";
+import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import { defineConfig } from "vitest/config";
 
 export default defineConfig({
   plugins: [
     cloudflareTest({
-      wrangler: { configPath: "./test-harness/wrangler.jsonc" },
+      config: "./test-harness/cloudflare.config.ts",
       // Forward the URL globalSetup wrote into process.env
       // through to the worker's `env` binding.
       miniflare: {

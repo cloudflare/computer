@@ -1,6 +1,6 @@
 // dofs micro-benchmark harness.
 //
-// Runs under @cloudflare/vitest-pool-workers (see
+// Runs under @cloudflare/vitest-plugin (see
 // vitest.config.bench.ts) so every operation drives a REAL Durable
 // Object SqlStorage. It deliberately does NOT use the node
 // SQLiteTestStorage fixture: that backend caches prepared statements
@@ -539,7 +539,7 @@ it("dofs micro-benchmark (real DO SqlStorage)", async () => {
 
   lines.push("=".repeat(96));
   lines.push(
-    "dofs micro-benchmark — backend: REAL Durable Object SqlStorage (vitest-pool-workers)",
+    "dofs micro-benchmark — backend: REAL Durable Object SqlStorage (@cloudflare/vitest-plugin)",
   );
   lines.push(`generated: ${new Date().toISOString()}`);
   lines.push(

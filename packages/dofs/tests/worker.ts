@@ -1,5 +1,5 @@
 // Minimal worker + DO shim used by the workerd-backed test runner.
-// The DO exists solely so vitest-pool-workers can hand a real
+// The DO exists solely so @cloudflare/vitest-plugin can hand a real
 // DurableObjectStorage instance to test callbacks via
 // runInDurableObject(). The DO doesn't expose any externally useful
 // surface; it lives under tests/ so it stays outside the package's

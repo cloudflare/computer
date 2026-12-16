@@ -42,5 +42,10 @@
     "sherif": "^1.11.1",
     "typescript": "^6.0.3",
     "zod": "^4.6.6"
+  },
+  "sherif": {
+    "ignoreDependency": [
+      "@cloudflare/vite-plugin@^2.0.1"
+    ]
   }
 }
