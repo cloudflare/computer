@@ -78,6 +78,22 @@ The returned value becomes the result's `value` and must be JSON-compatible plai
 
 `runtime.exec()` returns before the Dynamic Worker finishes, and the run keeps going whether or not anything reads its event stream. [Long-running executions](#long-running-executions) covers how long a run can last.
 
+## Network access
+
+A run has no network by default. `egress` takes the same policies as the other backends: `{ mode: "none" }`, `{ mode: "direct" }`, or `{ mode: "http-gateway", gateway }`, which sends every request a run makes through `gateway`, a `Fetcher`. `globalOutbound` is a shorthand: `null` for none, or a gateway.
+
+The gateway may also be a function that picks a `Fetcher` for each run from its `{ id, metadata }` (see [Host modules](#host-modules)), so the gateway can tell which run a request came from:
+
+```ts
+new CodemodeBackend({
+  loader: env.LOADER,
+  globalOutbound: ({ metadata }) =>
+    ctx.exports.Egress({ props: { conversation: metadata.conversation } }),
+});
+```
+
+The backend calls it in the host each time a run starts, and again when an interrupted run resumes or replays, with the metadata the run started with. The run's own code never sees its metadata, so it can't change which gateway it gets. The function may throw, when a run without the metadata it needs shouldn't reach the network, and the run then fails before its code starts.
+
 ## Durable imports
 
 Relative imports resolve from the importing file, as in Node, and absolute imports such as `/workspace/lib/util.js` resolve from the Workspace root. Both read through the durable Workspace filesystem, and the entry source sits in `cwd`:

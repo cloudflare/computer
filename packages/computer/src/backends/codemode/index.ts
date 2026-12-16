@@ -5,5 +5,9 @@
 //
 // Status: stable.
 
-export type { WorkspaceEgressPolicy } from "../../runtime/egress";
+export type {
+  CodemodeEgressGateway,
+  CodemodeEgressPolicy,
+  WorkspaceEgressPolicy,
+} from "../../runtime/egress";
 export { CodemodeBackend, type CodemodeBackendOptions } from "./codemode";
