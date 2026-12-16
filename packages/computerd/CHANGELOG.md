@@ -1,5 +1,13 @@
 # @cloudflare/computerd
 
+## 0.11.6
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @cloudflare/dofs@0.11.6
+  - @cloudflare/computer-rpc@0.11.6
+
 ## 0.11.5
 
 ### Patch Changes

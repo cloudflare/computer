@@ -1,5 +1,19 @@
 # @cloudflare/computer
 
+## 0.11.6
+
+### Patch Changes
+
+- [#366](https://github.com/cloudflare/computer/pull/366) The README and the container and `WorkerBundle` error messages now describe `cloudflare.config.ts` and the cf CLI instead of `wrangler.jsonc`; see the [cf migration guide](https://developers.cloudflare.com/cf/wrangler/migrate/). ([`f28705e`](https://github.com/cloudflare/computer/commit/f28705e3bdb31636a5e65dba7af3677314cb90fa)) - Thanks [@ben-reitz](https://github.com/ben-reitz)
+
+- [#372](https://github.com/cloudflare/computer/pull/372) `CodemodeBackend`'s HTTP gateway can be a function that picks a `Fetcher` for each run from its `{ id, metadata }`; see [Network access](https://github.com/cloudflare/computer/blob/main/docs/17_isolate_javascript.md#network-access). ([`f965905`](https://github.com/cloudflare/computer/commit/f9659059050fdc1b371208e60341aabc2c8d5c11)) - Thanks [@aron-cf](https://github.com/aron-cf)
+
+- [#363](https://github.com/cloudflare/computer/pull/363) Kept commands no longer leave a zombie process behind in containers whose PID 1 doesn't reap, such as `sleep infinity`; see [Surviving restarts](https://github.com/cloudflare/computer/blob/main/docs/20_remote_exec.md#surviving-restarts). ([`e683cfd`](https://github.com/cloudflare/computer/commit/e683cfddf68b7f734059df3ea6b88dddae85072e)) - Thanks [@ben-reitz](https://github.com/ben-reitz)
+
+- [#369](https://github.com/cloudflare/computer/pull/369) `codemode:exec` now returns UTF-8 text from streams and `output()` by default and supports `await exec(argv).output()`. Pass `encoding: null` for [binary output](https://github.com/cloudflare/computer/blob/main/docs/20_remote_exec.md#usage). ([`a9d32ee`](https://github.com/cloudflare/computer/commit/a9d32ee789f387fddb1775ecec86887b09a44933)) - Thanks [@aron-cf](https://github.com/aron-cf)
+
+- [#368](https://github.com/cloudflare/computer/pull/368) The codemode backend now supports streaming response bodies via fetch() removing the existing limit imposed by `maxCapabilityBytes`. See [Limits](https://github.com/cloudflare/computer/blob/main/docs/17_isolate_javascript.md#limits). ([`164b246`](https://github.com/cloudflare/computer/commit/164b246ca5b4c7437ca34c5e95ec204659c1972e)) - Thanks [@aron-cf](https://github.com/aron-cf)
+
 ## 0.11.5
 
 This release focuses on **long-running codemode and remote-exec workloads**, plus richer codemode host modules. Waiting codemode runs can now detach and reattach cleanly, let their Durable Object leave memory while paused, and survive restarts when running container commands with `remote-exec`. Codemode modules can also export objects, dynamic fallbacks, callable namespaces, replayable iterators, error classes, and a root module named after your scheme.
@@ -20,6 +34,7 @@ This release focuses on **long-running codemode and remote-exec workloads**, plu
 ### Upgrading
 
 1. **Rebuild container images that bake in `remote-exec` (protocol 2).** `remote-exec` moved from protocol 1 to protocol 2 so commands can survive Durable Object restarts.
+
    - If your Worker passes `binaries` (for example with `@cloudflare/computer/vite`'s `remoteExec()` or `bundledRemoteExec()`), the Worker carries the new binary and replaces the older one in the container automatically.
    - If your Dockerfile copies `remote-exec` into the image, rebuild the image from the matching `ghcr.io/cloudflare/computer-remote-exec` tag before deploying. Until then, `createExecModule()` and `remoteExec()` refuse the protocol 1 binary.
 
