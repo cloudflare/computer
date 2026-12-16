@@ -152,6 +152,33 @@ describe("codemode:exec in the isolate", () => {
     expect(bytes).toEqual([new Uint8Array([0, 255])]);
   });
 
+  it("joins split surrogate pairs in stdin and flushes a lone high surrogate before bytes or EOF", async () => {
+    const exec = await client(async (_namespace, _name, [, options]) => {
+      const { stdin } = options as { stdin: ReadableStream<Uint8Array> };
+      return { output: async () => new Response(stdin).arrayBuffer() };
+    });
+    const stdin = new ReadableStream({
+      start(controller) {
+        for (const chunk of ["a\ud83d", "", "\ude00", "\ud83d", new Uint8Array([255]), "\ud83d"]) {
+          controller.enqueue(chunk);
+        }
+        controller.close();
+      },
+    });
+    const bytes = await exec(["cat"], { stdin, encoding: null }).output();
+    const replacement = [0xef, 0xbf, 0xbd];
+    expect([...new Uint8Array(bytes)]).toEqual([
+      97,
+      0xf0,
+      0x9f,
+      0x98,
+      0x80,
+      ...replacement,
+      255,
+      ...replacement,
+    ]);
+  });
+
   it("keeps bytes with encoding: null and propagates start failures", async () => {
     const raw = {
       stdout: pipe([255]),

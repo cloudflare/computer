@@ -389,15 +389,29 @@ const EXEC_CLIENT = `start => {
   function byteStream(source) {
     const encoder = new TextEncoder();
     let reader;
+    let pending = "";
     return new ReadableStream({
       async pull(controller) {
         reader ??= source.getReader();
-        const { value, done } = await reader.read();
-        if (done) {
-          reader.releaseLock();
-          controller.close();
-        } else {
-          controller.enqueue(typeof value === "string" ? encoder.encode(value) : value);
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done || typeof value !== "string") {
+            if (pending) controller.enqueue(encoder.encode(pending));
+            pending = "";
+            if (done) {
+              reader.releaseLock();
+              controller.close();
+            } else controller.enqueue(value);
+            return;
+          }
+          // A high surrogate may pair with the next string's first code unit.
+          const text = pending + value;
+          const last = text.charCodeAt(text.length - 1);
+          pending = last >= 0xd800 && last <= 0xdbff ? text.slice(-1) : "";
+          const complete = pending ? text.slice(0, -1) : text;
+          if (!complete) continue;
+          controller.enqueue(encoder.encode(complete));
+          return;
         }
       },
       cancel: reason => (reader ?? source).cancel(reason),
