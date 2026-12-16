@@ -267,6 +267,17 @@ describe("remote exec", () => {
   );
 
   it.skipIf(process.getuid?.() !== 0)(
+    "keeps the HOME the image sets for a command that runs as its user",
+    async () => {
+      await fsp.chmod(h.base, 0o755);
+      await fsp.appendFile(path.join(h.base, "environ"), "HOME=/data\0");
+      await fsp.writeFile(path.join(h.base, "status"), imageStatus(1000, 1001));
+      const proc = await remoteExec(h.config, ["sh", "-c", 'echo "$HOME"']);
+      expect((await finish(proc)).stdout).toBe("/data\n");
+    },
+  );
+
+  it.skipIf(process.getuid?.() !== 0)(
     "runs a command as root when the image's environment allows it",
     async () => {
       await fsp.appendFile(path.join(h.base, "environ"), "REMOTE_EXEC_ALLOW_ROOT=1\0");

@@ -335,7 +335,8 @@ The image's user is whoever PID 1 runs as now, read from `/proc/1/status`. That'
 `su-exec`, say), in which case it's the user it switched to.
 
 A command that runs as another user than remote-exec gets that user's `HOME`, from `/etc/passwd`
-or else `/`, unless the call sets one, as `docker exec -u` does. When remote-exec creates the
+or else `/`, unless the call or the image sets one, as `docker exec -u` does. It enters its
+working directory as that user, so it can't reach one that user can't. When remote-exec creates the
 container's root, the image's user owns it, so commands can create files at its top.
 
 So an image that runs as root behaves as it always has, and a command on an image with a non-root

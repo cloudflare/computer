@@ -344,7 +344,9 @@ impl Session {
                 if !Path::new(&root).exists() {
                     fs::create_dir_all(&root)?;
                     // So that commands running as the image's user can write in it.
-                    if let Some((uid, gid)) = procs::push_owner(None, procs::image_user_if_root()?.as_ref()) {
+                    if let Some((uid, gid)) =
+                        procs::push_owner(None, procs::image_user_if_root()?.as_ref(), procs::our_user())
+                    {
                         std::os::unix::fs::lchown(&root, Some(uid), Some(gid))?;
                     }
                 }
@@ -376,7 +378,7 @@ impl Session {
                 let named = parse_owner(push.get_owner()?.to_str()?)?;
                 let owner = match named {
                     Some(_) => named,
-                    None => procs::push_owner(None, procs::image_user_if_root()?.as_ref()),
+                    None => procs::push_owner(None, procs::image_user_if_root()?.as_ref(), procs::our_user()),
                 };
                 let keep = if push.has_keep() {
                     text_list(push.get_keep()?)?
@@ -428,9 +430,10 @@ impl Session {
                     spec.get_user()?.to_str()?,
                     procs::image_user_if_root()?.as_ref(),
                     &image_env,
+                    procs::our_user(),
                 )?;
                 if let Some(user) = &user {
-                    if user.uid != 0 && !given.iter().any(|(name, _)| name == "HOME") {
+                    if user.uid != 0 && procs::needs_home(&image_env, &given) {
                         let passwd = fs::read_to_string("/etc/passwd").unwrap_or_default();
                         given.push(("HOME".into(), procs::home_of(&passwd, user.uid)));
                     }

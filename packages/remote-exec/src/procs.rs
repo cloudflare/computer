@@ -60,7 +60,9 @@ pub fn image_user() -> Res<Image> {
             format!("can't tell the image's user from {}: {reason}", path.display()),
         )
     };
-    let text = fs::read_to_string(&path).map_err(|e| unreadable(e.to_string()))?;
+    // Lossily: the kernel can cut PID 1's name in the middle of a character.
+    let bytes = fs::read(&path).map_err(|e| unreadable(e.to_string()))?;
+    let text = String::from_utf8_lossy(&bytes);
     parse_status(&text).ok_or_else(|| unreadable("no Uid, Gid or Groups line".into()))
 }
 
@@ -88,10 +90,10 @@ pub struct User {
 }
 
 /// Who a command runs as: the user it names, else the image's, with its groups. `None` when it
-/// runs as us. `image` is `None` when we aren't root, and so can't switch to the image's user.
+/// runs as us, `us` being our effective ids. `image` is `None` when we aren't root, and so can't switch to the image's user.
 /// Root is refused when the image runs as another user, unless its own environment says
 /// `REMOTE_EXEC_ALLOW_ROOT=1`: whoever sends the command can't allow it.
-pub fn command_user(named: &str, image: Option<&Image>, image_env: &[u8]) -> Res<Option<User>> {
+pub fn command_user(named: &str, image: Option<&Image>, image_env: &[u8], us: (u32, u32)) -> Res<Option<User>> {
     let named = parse_owner(named)?;
     let Some(image) = image else {
         return Ok(named.map(|(uid, gid)| User {
@@ -121,7 +123,7 @@ pub fn command_user(named: &str, image: Option<&Image>, image_env: &[u8]) -> Res
             ),
         ));
     }
-    Ok(((user.uid, user.gid) != (0, 0)).then_some(user))
+    Ok(((user.uid, user.gid) != us).then_some(user))
 }
 
 fn allows_root(image_env: &[u8]) -> bool {
@@ -132,8 +134,19 @@ fn allows_root(image_env: &[u8]) -> bool {
 
 /// Who pushed files belong to: the user the push names, else the image's, so a command that runs
 /// as the image's user can change them. `None` when that's us.
-pub fn push_owner(named: Option<(u32, u32)>, image: Option<&Image>) -> Option<(u32, u32)> {
-    named.or(image.map(|i| (i.uid, i.gid)).filter(|&ids| ids != (0, 0)))
+pub fn push_owner(named: Option<(u32, u32)>, image: Option<&Image>, us: (u32, u32)) -> Option<(u32, u32)> {
+    named.or(image.map(|i| (i.uid, i.gid)).filter(|&ids| ids != us))
+}
+
+/// Our effective ids.
+pub fn our_user() -> (u32, u32) {
+    unsafe { (libc::geteuid(), libc::getegid()) }
+}
+
+/// Whether a command needs `HOME` set for the user it switches to: neither the call nor the image
+/// sets one, as `docker exec -u` does.
+pub fn needs_home(image_env: &[u8], given: &[(String, String)]) -> bool {
+    !given.iter().any(|(name, _)| name == "HOME") && !image_env.split(|&b| b == 0).any(|e| e.starts_with(b"HOME="))
 }
 
 /// The image's user, when we're root and so would switch to it.
@@ -798,6 +811,8 @@ mod tests {
         assert!(children().is_empty());
     }
 
+    const ROOT: (u32, u32) = (0, 0);
+
     fn image(uid: u32, gid: u32, groups: &[u32]) -> Image {
         Image {
             uid,
@@ -818,50 +833,56 @@ mod tests {
     fn a_command_without_a_user_runs_as_the_images_user_with_its_groups() {
         let app = image(1000, 1000, &[1000, 2000]);
         assert_eq!(
-            command_user("", Some(&app), b"").unwrap(),
+            command_user("", Some(&app), b"", ROOT).unwrap(),
             user(1000, 1000, &[1000, 2000])
         );
         // An image that runs as root, or a remote-exec that isn't root: nothing to switch to.
-        assert_eq!(command_user("", Some(&image(0, 0, &[0])), b"").unwrap(), None);
-        assert_eq!(command_user("", None, b"").unwrap(), None);
+        assert_eq!(command_user("", Some(&image(0, 0, &[0])), b"", ROOT).unwrap(), None);
+        assert_eq!(command_user("", None, b"", ROOT).unwrap(), None);
     }
 
     #[test]
     fn a_command_runs_as_the_user_it_names_without_supplementary_groups() {
         let app = image(1000, 1000, &[1000, 2000]);
         assert_eq!(
-            command_user("65534:65534", Some(&app), b"").unwrap(),
+            command_user("65534:65534", Some(&app), b"", ROOT).unwrap(),
             user(65534, 65534, &[])
         );
         assert_eq!(
-            command_user("1000:1000", Some(&app), b"").unwrap(),
+            command_user("1000:1000", Some(&app), b"", ROOT).unwrap(),
             user(1000, 1000, &[])
         );
-        assert_eq!(command_user("0:0", Some(&image(0, 0, &[])), b"").unwrap(), None);
-        assert_eq!(command_user("1234:5678", None, b"").unwrap(), user(1234, 5678, &[]));
-        assert!(command_user("root", Some(&app), b"").is_err());
+        assert_eq!(command_user("0:0", Some(&image(0, 0, &[])), b"", ROOT).unwrap(), None);
+        assert_eq!(
+            command_user("1234:5678", None, b"", ROOT).unwrap(),
+            user(1234, 5678, &[])
+        );
+        assert!(command_user("root", Some(&app), b"", ROOT).is_err());
     }
 
     #[test]
     fn root_needs_the_images_consent_when_the_image_runs_as_another_user() {
         let app = image(1000, 1000, &[]);
-        let refused = command_user("0:0", Some(&app), b"PATH=/bin\0").unwrap_err();
+        let refused = command_user("0:0", Some(&app), b"PATH=/bin\0", ROOT).unwrap_err();
         assert_eq!(refused.code, "permission");
         assert!(refused.message.contains("REMOTE_EXEC_ALLOW_ROOT=1"));
-        assert_eq!(command_user("0:1000", Some(&app), b"").unwrap_err().code, "permission");
+        assert_eq!(
+            command_user("0:1000", Some(&app), b"", ROOT).unwrap_err().code,
+            "permission"
+        );
         // Only the image's own environment allows it, and only with exactly 1.
         assert_eq!(
-            command_user("0:0", Some(&app), b"PATH=/bin\0REMOTE_EXEC_ALLOW_ROOT=1\0").unwrap(),
+            command_user("0:0", Some(&app), b"PATH=/bin\0REMOTE_EXEC_ALLOW_ROOT=1\0", ROOT).unwrap(),
             None
         );
         assert_eq!(
-            command_user("0:0", Some(&app), b"REMOTE_EXEC_ALLOW_ROOT=0\0")
+            command_user("0:0", Some(&app), b"REMOTE_EXEC_ALLOW_ROOT=0\0", ROOT)
                 .unwrap_err()
                 .code,
             "permission"
         );
         assert_eq!(
-            command_user("0:0", Some(&app), b"REMOTE_EXEC_ALLOW_ROOT=yes\0")
+            command_user("0:0", Some(&app), b"REMOTE_EXEC_ALLOW_ROOT=yes\0", ROOT)
                 .unwrap_err()
                 .code,
             "permission"
@@ -871,11 +892,31 @@ mod tests {
     #[test]
     fn pushed_files_belong_to_the_images_user_unless_the_push_names_one() {
         let app = image(1000, 1000, &[2000]);
-        assert_eq!(push_owner(None, Some(&app)), Some((1000, 1000)));
-        assert_eq!(push_owner(None, Some(&image(0, 0, &[]))), None);
-        assert_eq!(push_owner(None, None), None);
-        assert_eq!(push_owner(Some((0, 0)), Some(&app)), Some((0, 0)));
-        assert_eq!(push_owner(Some((65534, 65534)), Some(&app)), Some((65534, 65534)));
+        assert_eq!(push_owner(None, Some(&app), ROOT), Some((1000, 1000)));
+        assert_eq!(push_owner(None, Some(&image(0, 0, &[])), ROOT), None);
+        assert_eq!(push_owner(None, None, ROOT), None);
+        assert_eq!(push_owner(Some((0, 0)), Some(&app), ROOT), Some((0, 0)));
+        assert_eq!(push_owner(Some((65534, 65534)), Some(&app), ROOT), Some((65534, 65534)));
+        // remote-exec running as root with another group isn't the image's root.
+        assert_eq!(push_owner(None, Some(&image(0, 0, &[])), (0, 2000)), Some((0, 0)));
+    }
+
+    #[test]
+    fn root_with_another_group_isnt_us() {
+        let root = image(0, 0, &[]);
+        assert_eq!(
+            command_user("0:0", Some(&root), b"", (0, 2000)).unwrap(),
+            user(0, 0, &[])
+        );
+        assert_eq!(command_user("", Some(&root), b"", (0, 2000)).unwrap(), user(0, 0, &[]));
+    }
+
+    #[test]
+    fn home_is_set_only_when_neither_the_call_nor_the_image_sets_it() {
+        assert!(needs_home(b"PATH=/bin\0", &[]));
+        assert!(!needs_home(b"PATH=/bin\0HOME=/data\0", &[]));
+        assert!(!needs_home(b"", &[("HOME".into(), "/x".into())]));
+        assert!(needs_home(b"HOMEDIR=/x\0", &[("A".into(), "1".into())]));
     }
 
     #[test]
@@ -895,7 +936,10 @@ mod tests {
         let _g = serial();
         let dir = TempDir::new("image-user");
         let environ = dir.write("environ", "A=1\0");
-        dir.write("status", "Uid:\t7\t7\t7\t7\nGid:\t8\t8\t8\t8\nGroups:\t9\n");
+        // A name the kernel cut in the middle of a character.
+        let mut status = b"Name:\t\xc3\xa9\xc3\n".to_vec();
+        status.extend_from_slice(b"Uid:\t7\t7\t7\t7\nGid:\t8\t8\t8\t8\nGroups:\t9\n");
+        fs::write(dir.path().join("status"), status).unwrap();
         std::env::set_var("REMOTE_EXEC_IMAGE_ENV", &environ);
         assert_eq!(image_user().unwrap(), image(7, 8, &[9]));
         std::env::set_var("REMOTE_EXEC_IMAGE_ENV", dir.path().join("missing/environ"));
