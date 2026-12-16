@@ -144,4 +144,60 @@ describe("racily clean index entries", () => {
     expect(pendingAdd).toBeDefined();
     expect(await headContent("a.txt")).toBe("v2\n");
   });
+  it("sees a same-second edit that fills an empty tracked file", async () => {
+    const g = memfsClient();
+    await commitV1(g, "");
+
+    await memfs.promises.writeFile(`${DIR}/a.txt`, "hello\n");
+    await g.add({ dir: DIR, paths: [], all: true });
+    await g.commit({ dir: DIR, message: "two" });
+
+    expect(await headContent("a.txt")).toBe("hello\n");
+  });
+
+  it("sees a same-second edit made after a clean status", async () => {
+    const g = memfsClient();
+    await commitV1(g);
+    expect(await g.status({ dir: DIR })).toEqual([]);
+
+    await memfs.promises.writeFile(`${DIR}/a.txt`, "v2\n");
+    await g.add({ dir: DIR, paths: [], all: true });
+    await g.commit({ dir: DIR, message: "two" });
+
+    expect(await headContent("a.txt")).toBe("v2\n");
+  });
+
+  it("still sees the edit after a status in a later second", async () => {
+    const g = memfsClient();
+    await g.init({ dir: DIR });
+    await memfs.promises.writeFile(`${DIR}/a.txt`, "v1\n");
+    await memfs.promises.writeFile(`${DIR}/b.txt`, "b\n");
+    await g.add({ dir: DIR, paths: ["a.txt", "b.txt"] });
+    await g.commit({ dir: DIR, message: "one" });
+    await memfs.promises.writeFile(`${DIR}/a.txt`, "v2\n");
+
+    vi.setSystemTime(new Date("2026-01-01T00:00:01.250Z"));
+    expect(await g.status({ dir: DIR })).toEqual([{ path: "a.txt", index: " ", worktree: "M" }]);
+    await g.add({ dir: DIR, paths: [], all: true });
+    await g.commit({ dir: DIR, message: "two" });
+
+    expect(await headContent("a.txt")).toBe("v2\n");
+  });
+
+  it("does not stage a mode change when core.filemode is false", async () => {
+    const g = memfsClient();
+    await g.init({ dir: DIR });
+    await memfs.promises.writeFile(`${DIR}/run.sh`, "echo hi\n", { mode: 0o755 });
+    await g.add({ dir: DIR, paths: ["run.sh"] });
+    await g.commit({ dir: DIR, message: "one" });
+    expect(await git.getConfig({ fs: memfs, dir: DIR, path: "core.filemode" })).toBe(false);
+
+    await memfs.promises.chmod(`${DIR}/run.sh`, 0o644);
+    await g.status({ dir: DIR });
+    await g.commit({ dir: DIR, message: "two" });
+
+    const oid = await git.resolveRef({ fs: memfs, dir: DIR, ref: "HEAD" });
+    const { tree } = await git.readTree({ fs: memfs, dir: DIR, oid });
+    expect(tree.find((entry) => entry.path === "run.sh")?.mode).toBe("100755");
+  });
 });

@@ -1,13 +1,12 @@
 // isomorphic-git compares modification times in whole seconds and lacks
 // git's racy-git rule (isomorphic-git/isomorphic-git#608, #1245), so a
 // same-size edit in the same second as the index write looks unchanged.
-// Git records size 0 for any entry whose mtime isn't older than the
-// index, which forces a content check: https://git-scm.com/docs/racy-git
-// Doing that when the index is written doesn't help here, because
-// isomorphic-git keeps reading its in-memory copy. Instead, `lstat`
-// reports size 0 for those files during `statusMatrix`, so isomorphic-git
-// hashes them under its own index lock. A file that really is empty
-// can't change without changing size, so it needs no check.
+// Git re-checks the content of any entry whose mtime isn't older than
+// the index: https://git-scm.com/docs/racy-git
+// Here `lstat` reports an mtime of NaN for those files during
+// `statusMatrix`. NaN never equals the saved mtime, so isomorphic-git
+// hashes the file. `refresh: false` stops it saving that fake stat to
+// the index, and keeps status from writing the index at all.
 
 interface StatusMatrixArgs {
   fs: object;
@@ -25,16 +24,20 @@ interface FsPromises {
   lstat(path: string, ...rest: unknown[]): Promise<Stat>;
 }
 
-export function withRacyCheck<T extends { statusMatrix(args: StatusMatrixArgs): Promise<unknown> }>(
-  git: T,
-): T {
+export function withRacyCheck<
+  T extends { statusMatrix(args: StatusMatrixArgs & { refresh?: boolean }): Promise<unknown> },
+>(git: T): T {
   return {
     ...git,
     async statusMatrix(args: StatusMatrixArgs) {
-      return git.statusMatrix({ ...args, fs: await racyFs(args) });
+      return git.statusMatrix({ ...args, refresh: false, fs: await racyFs(args) });
     },
   };
 }
+
+// isomorphic-git reads `mtimeSeconds` and `mtimeNanoseconds` ahead of
+// `mtimeMs` when both are set.
+const NEVER_MATCHES = { mtimeSeconds: Number.NaN, mtimeNanoseconds: 0 };
 
 async function racyFs({ fs, dir, gitdir }: StatusMatrixArgs): Promise<object> {
   const promises = (fs as { promises: FsPromises }).promises;
@@ -49,7 +52,7 @@ async function racyFs({ fs, dir, gitdir }: StatusMatrixArgs): Promise<object> {
 
   async function lstat(path: string, ...rest: unknown[]): Promise<Stat> {
     const stat = await promises.lstat(path, ...rest);
-    return isRacy(path, stat) ? withOverrides(stat, { size: 0 }) : stat;
+    return isRacy(path, stat) ? withOverrides(stat, NEVER_MATCHES) : stat;
   }
 
   return { promises: withOverrides(promises, { lstat }) };
