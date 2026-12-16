@@ -31,7 +31,7 @@ import {
   type ExecModuleOptions,
   type RemoteExecOutput,
 } from "./module";
-import { BIN, harness, type Harness, write } from "./testing/harness";
+import { BIN, harness, type Harness, imageStatus, write } from "./testing/harness";
 import { RESET_ERROR, ResettableTarget } from "./testing/resettable";
 
 let h: Harness;
@@ -428,6 +428,8 @@ describe("codemode:exec", () => {
     async () => {
       await write(h.ws, { "a.txt": "x" });
       await fsp.chmod(h.base, 0o755);
+      // Even when the image runs as someone other than root.
+      await fsp.writeFile(path.join(h.base, "status"), imageStatus(1000, 1000));
       const readOnly = {
         module: { readOnly: true, output: { maxLines: 5, dir: "/workspace/.out" } },
         context: { access: "read" as const },

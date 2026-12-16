@@ -64,7 +64,7 @@ export interface ExecModuleOptions {
   binaries?: RemoteExecBinaries;
   limits?: Partial<SyncLimits>;
   /**
-   * For code that may only read: commands run as `READ_ONLY_USER`, pushed files stay the image's, and
+   * For code that may only read: commands run as `READ_ONLY_USER`, pushed files stay root's, and
    * `pull` and `user` are refused. Pull writes through `fs`, past the backend's read-only guard.
    */
   readOnly?: boolean;
@@ -309,7 +309,7 @@ function readOnlyOptions(options: RemoteExecOptions): RemoteExecOptions {
     throw new TypeError(
       `exec: this agent can only read files, so its commands run as nobody (${READ_ONLY_USER}) and it can't choose a user`,
     );
-  return { ...options, user: READ_ONLY_USER, pushOwner: "" };
+  return { ...options, user: READ_ONLY_USER, pushOwner: "0:0" };
 }
 
 function signalOf(value: unknown): number {

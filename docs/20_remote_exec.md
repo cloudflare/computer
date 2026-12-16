@@ -445,8 +445,8 @@ The container must outlast a reset:
 
 `codemode:exec` needs a read-write backend. For code that may only read files, register the
 module on a read-only backend with `readOnly: true`. Commands then run as `nobody` (65534:65534)
-with no capabilities, pushed files stay owned by the image's user so commands can read them but
-not change them, and `pull` and `user` are refused.
+with no capabilities, pushed files stay owned by root so commands can read them but not change
+them, and `pull` and `user` are refused.
 
 ### Routing the container's network
 
