@@ -259,6 +259,7 @@ describe("remote exec", () => {
   it.skipIf(process.getuid?.() !== 0)(
     "runs a command as root when the image's environment allows it",
     async () => {
+      await fsp.chmod(h.base, 0o755);
       const environ = path.join(h.base, "environ");
       await fsp.appendFile(environ, "REMOTE_EXEC_ALLOW_ROOT=1\0");
       await fsp.chown(environ, 1000, 1001);
