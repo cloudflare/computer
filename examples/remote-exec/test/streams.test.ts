@@ -96,6 +96,20 @@ describe("streams", () => {
     });
   });
 
+  it("pipes default text output into a second command as UTF-8", async () => {
+    expect(
+      await ws.run(`
+        import { exec } from "codemode:exec";
+
+        export default async function () {
+          const source = await exec(["printf", "héllo"], { stderr: "ignore" });
+          const { stdout } = await exec(["wc", "-c"], { stdin: source.stdout }).output();
+          return stdout.trim();
+        }
+      `),
+    ).toBe("6");
+  });
+
   it("takes a stream as stdin, and can send stderr to stdout", async () => {
     expect(
       await ws.run(`

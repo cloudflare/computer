@@ -236,7 +236,7 @@ The options are:
 | `cwd` | Working directory. It defaults to `/workspace`, and Workspace paths are the same in the container. |
 | `env` | Added over the image's environment. |
 | `user` | `"uid:gid"`, numeric. Pushed files are owned by this user. |
-| `stdin` | `"pipe"` for a writable `stdin`, a string to give the command as its input, or a `ReadableStream` to read its input from. |
+| `stdin` | `"pipe"` for a writable `stdin`, a string to give the command as its input, or a `ReadableStream` of bytes or strings. Strings are encoded as UTF-8, so you can pass another command's `stdout`. |
 | `stdout` | `"pipe"` (the default) or `"ignore"`. |
 | `stderr` | `"pipe"` (the default), `"ignore"`, or `"combined"` to send it to stdout. |
 | `encoding` | `"utf8"` (default) or `"utf-8"` for strings from both output streams and `output()`. Use `null` for `Uint8Array` chunks and `ArrayBuffer`s from `output()`. |

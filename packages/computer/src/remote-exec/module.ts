@@ -385,6 +385,24 @@ async function jobId(callId: string): Promise<string> {
 // Decode in the isolate so the bridge journals bytes and resumes at byte offsets. Replaying
 // the reads rebuilds each decoder, including any partial character at the point of interruption.
 const EXEC_CLIENT = `start => {
+  // Outside replay, Workers RPC carries stdin directly and accepts only byte chunks.
+  function byteStream(source) {
+    const encoder = new TextEncoder();
+    let reader;
+    return new ReadableStream({
+      async pull(controller) {
+        reader ??= source.getReader();
+        const { value, done } = await reader.read();
+        if (done) {
+          reader.releaseLock();
+          controller.close();
+        } else {
+          controller.enqueue(typeof value === "string" ? encoder.encode(value) : value);
+        }
+      },
+      cancel: reason => (reader ?? source).cancel(reason),
+    }, { highWaterMark: 0 });
+  }
   function textStream(source) {
     const decoder = new TextDecoder();
     const reader = source.getReader();
@@ -421,7 +439,11 @@ const EXEC_CLIENT = `start => {
     });
   }
   return (...args) => {
-    const binary = args[1]?.encoding === null;
+    const options = args[1];
+    if (options?.stdin instanceof ReadableStream && !Array.isArray(options) && !options.stdin.locked) {
+      args[1] = { ...options, stdin: byteStream(options.stdin) };
+    }
+    const binary = options?.encoding === null;
     const started = start(...args);
     const pending = binary ? started : started.then(textProcess);
     pending.output = () => pending.then(proc => proc.output());

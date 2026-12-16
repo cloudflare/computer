@@ -39,7 +39,9 @@ describe("codemode:exec", () => {
 });
 
 // Run the isolate's export against byte streams like the bridge's, without a container.
-async function client(start: () => Promise<unknown>) {
+async function client(
+  start: (namespace: string, name: string, args: unknown[]) => Promise<unknown>,
+) {
   const module = createExecModule({ target: () => Promise.reject(), fs: () => ({}) as SyncFs });
   const definition = codemodeModuleDefinition(module);
   if (!definition) throw new Error("not a codemode module");
@@ -134,6 +136,20 @@ describe("codemode:exec in the isolate", () => {
     expect(proc.stderr).toBeNull();
     await stdout.cancel("done");
     expect(cancelled).toBe("done");
+  });
+
+  it("encodes text piped into another command before crossing the byte-only boundary", async () => {
+    const exec = await client(async (_namespace, _name, [, options]) => {
+      if (!options) return { stdout: pipe([0x68, 0xc3], [0xa9]) };
+      const { stdin } = options as { stdin: ReadableStream<Uint8Array> };
+      return { output: async () => Array.fromAsync(stdin) };
+    });
+    const source = await exec(["printf", "hé"]);
+    const pending = exec(["cat"], { stdin: source.stdout, encoding: null });
+    expect(source.stdout.locked).toBe(false);
+    expect(await pending.output()).toEqual([new Uint8Array([0x68]), new Uint8Array([0xc3, 0xa9])]);
+    const bytes = await exec(["cat"], { stdin: pipe([0, 255]), encoding: null }).output();
+    expect(bytes).toEqual([new Uint8Array([0, 255])]);
   });
 
   it("keeps bytes with encoding: null and propagates start failures", async () => {
