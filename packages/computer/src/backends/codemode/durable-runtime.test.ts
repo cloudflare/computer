@@ -41,8 +41,10 @@ function load(
     DOMException,
     Request,
     Response,
+    ReadableStream,
+    TextDecoder,
   });
-  const source = durableRuntimeModule().replace(/export function/g, "function");
+  const source = durableRuntimeModule(1024 * 1024).replace(/export function/g, "function");
   const durable = vm.runInContext(
     `${source}\n({ install, request, failed, deliver, takeLog });`,
     context,
@@ -214,7 +216,8 @@ describe("durable runtime", () => {
       status: 302,
       statusText: "Found",
       headers: [],
-      body: null,
+      first: new Uint8Array(0),
+      done: true,
     }));
     const { run } = load([], undefined, call);
     const status = await run<Promise<number>>(
@@ -224,6 +227,21 @@ describe("durable runtime", () => {
     expect(call).toHaveBeenCalledWith("net", "fetch", [
       expect.objectContaining({ url: "https://example.test/a", method: "GET", redirect: "manual" }),
     ]);
+  });
+
+  it("reads the whole body from an answer that carries it, as a host from before streaming sends", async () => {
+    const call = vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => ({
+      status: 200,
+      statusText: "OK",
+      headers: [],
+      body: new TextEncoder().encode("pong"),
+    }));
+    const { run } = load([], undefined, call);
+    const text = await run<Promise<string>>(
+      "fetch('https://example.test/a').then((response) => response.text())",
+    );
+    expect(text).toBe("pong");
+    expect(call).toHaveBeenCalledTimes(1);
   });
 
   it("lets a signal cancel scheduler.wait", async () => {
@@ -249,7 +267,8 @@ describe("durable runtime", () => {
       status: 200,
       statusText: "OK",
       headers: [],
-      body: null,
+      first: new Uint8Array(0),
+      done: true,
     }));
     const { run } = load([], undefined, call);
     const signals = run<Record<string, AbortSignal>>(`

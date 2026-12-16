@@ -306,6 +306,8 @@ export interface BuildModuleGraphOptions {
   nodeModules: boolean;
   maxSourceBytes: number;
   maxCapabilityBytes: number;
+  /** The most bytes a fetch response's buffering readers read. Defaults to `maxCapabilityBytes`. */
+  maxFetchBufferBytes?: number;
   maxModules?: number;
   maxDepth?: number;
   /** The scheme host modules use. Defaults to `codemode`. */
@@ -380,7 +382,9 @@ export async function buildModuleGraph(options: BuildModuleGraphOptions) {
   const entryName = moduleName(entryPath);
   const modules: Record<string, string | { js?: string }> = Object.assign(Object.create(null), {
     [CAPABILITIES_MODULE]: capabilitiesModule(options.maxCapabilityBytes),
-    [DURABLE_MODULE]: durableRuntimeModule(),
+    [DURABLE_MODULE]: durableRuntimeModule(
+      options.maxFetchBufferBytes ?? options.maxCapabilityBytes,
+    ),
   });
   const seen = new Set<string>();
   let totalBytes = new TextEncoder().encode(options.source).byteLength;
@@ -651,10 +655,13 @@ function isInternalModuleName(name: string, scheme: string) {
  * The generated modules every graph carries. A durable execution
  * compares them to tell whether the runtime changed under it.
  */
-export function internalModuleSources(maxCapabilityBytes: number): string[] {
+export function internalModuleSources(
+  maxCapabilityBytes: number,
+  maxFetchBufferBytes: number = maxCapabilityBytes,
+): string[] {
   return [
     capabilitiesModule(maxCapabilityBytes),
-    durableRuntimeModule(),
+    durableRuntimeModule(maxFetchBufferBytes),
     nodeFsPromisesModule(),
     nodeFsModule(),
   ];
