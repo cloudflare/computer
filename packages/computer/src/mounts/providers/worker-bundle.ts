@@ -4,10 +4,10 @@
 // - A directory under /bundle. With nodejs_compat, workerd exposes
 //   every module in the upload as a read-only file there, readable
 //   through node:fs. A module's name is its path, so a directory
-//   survives only when wrangler uploads each file as its own module
-//   under its relative path, which it does for files matched by
-//   `rules` when `find_additional_modules` is on. A file imported from
-//   code is renamed to a content hash instead.
+//   survives only when the Wrangler bundler uploads each file as its
+//   own module under its relative path, which it does for files matched
+//   by `rules` when `findAdditionalModules` is on in wrangler.config.ts.
+//   A file imported from code is renamed to a content hash instead.
 //
 // - A tree of paths to file contents, imported from code. That is what
 //   Vite projects use, because @cloudflare/vite-plugin never puts
@@ -192,7 +192,7 @@ function directoryReader(root: string, bundleDir: string): Reader {
   };
 }
 
-// A missing directory almost always means the wrangler rule is
+// A missing directory almost always means the Wrangler bundler rule is
 // missing, or that a Vite project passed a path instead of a tree, so
 // fail when the durable object starts, with the fix in the message,
 // rather than mount an empty directory.
@@ -222,8 +222,8 @@ function assertDirectory(root: string, bundleDir: string): void {
   }
   throw new Error(
     `WorkerBundle: ${root} does not exist. Files only appear under /bundle when they are ` +
-      'uploaded as modules. With wrangler, set "find_additional_modules": true and add a rule ' +
-      `such as { "type": "Data", "globs": ["${name}/**/*"] } in wrangler.jsonc. With Vite, ${viteFix}`,
+      "uploaded as modules. With the Wrangler bundler, set `findAdditionalModules: true` and add a rule " +
+      `such as { type: "Data", globs: ["${name}/**/*"] } in wrangler.config.ts. With Vite, ${viteFix}`,
   );
 }
 

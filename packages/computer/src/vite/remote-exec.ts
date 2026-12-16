@@ -33,7 +33,7 @@ export type RemoteExecArch = "x86_64" | "aarch64";
 export interface RemoteExecPluginOptions {
   /**
    * The architectures to carry. The default is `x86_64` alone: Cloudflare runs containers as
-   * `linux/amd64`, and so do `vite dev` and `wrangler dev`.
+   * `linux/amd64`, and so do `cf dev`, `vite dev` and `wrangler dev`.
    */
   arch?: RemoteExecArch | RemoteExecArch[];
   /** The `@cloudflare/computer` release to take the builds from. The default is the installed package's version. */

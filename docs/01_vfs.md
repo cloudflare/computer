@@ -129,7 +129,7 @@ to use any naming convention you like for your own data.
 (default `/workspace`) via FUSE by default. The backend is picked
 by the in-image `FUSE_MOUNT` env var (`auto` by default; see doc 07).
 On Cloudflare Containers `/dev/fuse` is exposed and the real kernel
-FUSE backend mounts; under `wrangler dev` it isn't, and `auto` falls
+FUSE backend mounts; under `cf dev` it isn't, and `auto` falls
 back to the userspace shim. Either way the in-container view is a
 live mirror of the DO-side VFS. Earlier revisions of the container backend
 pinned `DISABLE_FUSE=1`, which produced a degraded mode where:
