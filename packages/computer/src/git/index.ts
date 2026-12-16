@@ -721,8 +721,6 @@ export function createGitClient({
 async function loadIsomorphicGit<T = unknown>(): Promise<T> {
   try {
     const mod = await import("isomorphic-git");
-    // Every status, diff and `add -A` goes through `statusMatrix`;
-    // the wrapper makes it see same-second, same-size edits.
     return withRacyCheck(mod.default ?? mod) as unknown as T;
   } catch (cause) {
     throw new Error(

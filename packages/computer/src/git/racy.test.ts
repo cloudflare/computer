@@ -1,8 +1,5 @@
-// Racy git: a file rewritten with same-size content in the same
-// second the index was written keeps a stat that matches its index
-// entry, because isomorphic-git compares modification times in whole
-// seconds. These tests freeze the clock so every write lands in the
-// same second as the commit before it.
+// The clock is frozen so every write lands in the same second as the
+// index write before it, which is when isomorphic-git's stats lie.
 
 import type { SQLiteWorkspaceProvider } from "@cloudflare/dofs";
 import { SQLiteTestStorage } from "@cloudflare/dofs/testing";
@@ -117,6 +114,7 @@ describe("racily clean index entries", () => {
     expect(await run("cat-file", "-p", `${head}:color.txt`)).toBe("color = tan\n");
   });
   it("does not undo a git add that lands while status is checking a file", async () => {
+    // Starts `git add` from inside status's read of a.txt.
     let pendingAdd: Promise<unknown> | undefined;
     let g: ReturnType<typeof memfsClient> | undefined;
     const promises = new Proxy(memfs.promises, {
