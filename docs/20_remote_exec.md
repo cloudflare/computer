@@ -46,7 +46,8 @@ should see the whole Workspace all the time.
 
 `executor()` runs commands in a Durable Object's container. It starts the container on the first
 command, with the options `ctx.container.start()` takes, and keeps it running for 10 minutes
-after the last one. Commands run as root unless the call names another user.
+after the last one. remote-exec itself runs as root, and the commands it starts run as the user
+the call names, or else the image's: see [Who commands run as](#who-commands-run-as).
 
 ```ts
 import { DurableObject } from "cloudflare:workers";
@@ -256,7 +257,7 @@ The options are:
 | --- | --- |
 | `cwd` | Working directory. It defaults to `/workspace`, and Workspace paths are the same in the container. |
 | `env` | Added over the image's environment. |
-| `user` | `"uid:gid"`, numeric. Pushed files are owned by this user. |
+| `user` | `"uid:gid"`, numeric. Defaults to the image's user. Pushed files are owned by this user. Root is refused unless the image runs as root or allows it: see [Who commands run as](#who-commands-run-as). |
 | `stdin` | `"pipe"` for a writable `stdin`, a string to give the command as its input, or a `ReadableStream` of bytes or strings. Strings are encoded as UTF-8, so you can pass another command's `stdout`. |
 | `stdout` | `"pipe"` (the default) or `"ignore"`. |
 | `stderr` | `"pipe"` (the default), `"ignore"`, or `"combined"` to send it to stdout. |
@@ -317,6 +318,45 @@ Rules for push and pull:
 - Commands that push or pull take turns.
 
 Everything a command starts is stopped when it exits.
+
+### Who commands run as
+
+remote-exec runs as root, so it can install itself, keep its state where commands can't reach it
+and switch to another user. The commands it starts run as:
+
+| The call | Runs as |
+| --- | --- |
+| Names no `user` | The image's user: PID 1's, with its supplementary groups, unless its ids are remote-exec's own, when nothing switches. Pushed files belong to it, so the command can change them |
+| Names a `user` | That user, with no supplementary groups, and no capabilities if it isn't root |
+| Names root (`0:0`) | Root, only if the image runs as root, or its environment sets `REMOTE_EXEC_ALLOW_ROOT=1`. Otherwise the call fails with `permission` |
+
+The image's user is whoever PID 1 runs as now, read from `/proc/1/status`. That's the image's
+`USER`, as for `docker exec`, unless its entrypoint switches to another user (with `gosu` or
+`su-exec`, say), in which case it's the user it switched to.
+
+A command that runs as another user than remote-exec gets that user's `HOME`, from `/etc/passwd`
+or else `/`, unless the call or the image sets one, as `docker exec -u` does. It enters its
+working directory as that user, so it can't reach one that user can't. When remote-exec creates the
+container's root, the image's user owns it, so commands can create files at its top.
+
+So an image that runs as root behaves as it always has, and a command on an image with a non-root
+`USER` can't make itself root. To let commands ask for root on such an image, set the variable in
+its Dockerfile:
+
+```dockerfile
+USER app
+ENV REMOTE_EXEC_ALLOW_ROOT=1
+```
+
+remote-exec reads it from PID 1's environment, so only the image can set it: not the call, and not
+the code that makes it. Everything remote-exec keeps (its binary, sockets and state) is root's and
+out of reach of commands that run as another user. An image that brings its own remote-exec
+rather than taking the one the host installs keeps its version's rules until it's updated.
+
+Root could instead be allowed by an option the caller passes, which is simpler to wire into a
+host. It would let whoever sends commands grant itself root, though, and the image's author is
+the one who knows whether root is safe in that container, so it's the image's to allow. That
+choice is open to revisit if hosts need to decide it per call.
 
 ### When the code ends
 

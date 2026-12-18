@@ -35,6 +35,8 @@ impl Container {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("root")).unwrap();
         fs::write(dir.join("environ"), "PATH=/usr/local/bin:/usr/bin:/bin\0").unwrap();
+        // PID 1's status, next to its environ: an image that runs as root.
+        fs::write(dir.join("status"), "Uid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nGroups:\n").unwrap();
         Container { dir }
     }
 

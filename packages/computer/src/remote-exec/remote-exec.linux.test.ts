@@ -15,6 +15,7 @@ import {
   eventually,
   finish,
   harness,
+  imageStatus,
   tree,
   write,
   type Harness,
@@ -237,6 +238,55 @@ describe("remote exec", () => {
     },
   );
 
+  it.skipIf(process.getuid?.() !== 0)(
+    "runs a command that names no user as the image's, and keeps it from root",
+    async () => {
+      await write(h.ws, { "a.txt": "x" });
+      await fsp.chmod(h.base, 0o755);
+      // PID 1's status says who the image runs as, whoever owns its environ.
+      await fsp.writeFile(path.join(h.base, "status"), imageStatus(1000, 1001, [1001, 2000]));
+      const proc = await remoteExec(
+        h.config,
+        ["sh", "-c", 'id -u; id -g; id -G; stat -c %u:%g a.txt; echo "$HOME"; echo y > made.txt'],
+        { push: ["a.txt"], pull: ["made.txt"] },
+      );
+      const { stdout, exitCode } = await finish(proc);
+      expect(exitCode).toBe(0);
+      const passwd = await fsp.readFile("/etc/passwd", "utf8");
+      const home =
+        passwd
+          .split("\n")
+          .find((l) => l.split(":")[2] === "1000")
+          ?.split(":")[5] ?? "/";
+      expect(stdout.trim().split("\n")).toEqual(["1000", "1001", "1001 2000", "1000:1001", home]);
+      expect(await fsp.readFile(path.join(h.ws, "made.txt"), "utf8")).toBe("y\n");
+      await expect(remoteExec(h.config, ["id", "-u"], { user: "0:0" })).rejects.toThrow(
+        /can't run as root unless its environment sets REMOTE_EXEC_ALLOW_ROOT=1/,
+      );
+    },
+  );
+
+  it.skipIf(process.getuid?.() !== 0)(
+    "keeps the HOME the image sets for a command that runs as its user",
+    async () => {
+      await fsp.chmod(h.base, 0o755);
+      await fsp.appendFile(path.join(h.base, "environ"), "HOME=/data\0");
+      await fsp.writeFile(path.join(h.base, "status"), imageStatus(1000, 1001));
+      const proc = await remoteExec(h.config, ["sh", "-c", 'echo "$HOME"']);
+      expect((await finish(proc)).stdout).toBe("/data\n");
+    },
+  );
+
+  it.skipIf(process.getuid?.() !== 0)(
+    "runs a command as root when the image's environment allows it",
+    async () => {
+      await fsp.appendFile(path.join(h.base, "environ"), "REMOTE_EXEC_ALLOW_ROOT=1\0");
+      await fsp.writeFile(path.join(h.base, "status"), imageStatus(1000, 1001));
+      const proc = await remoteExec(h.config, ["id", "-u"], { user: "0:0" });
+      expect((await finish(proc)).stdout).toBe("0\n");
+    },
+  );
+
   it("pushes and pulls large and empty files, keeping modes", async () => {
     const big = "0123456789abcdef".repeat(200_000); // 3.2 MB: several chunks
     await write(h.ws, { "big.bin": big, "empty.txt": "", "run.sh": "#!/bin/sh\necho ran\n" });
@@ -416,7 +466,7 @@ describe("remote exec", () => {
     const broken = await harness({ REMOTE_EXEC_IMAGE_ENV: "/nonexistent/environ" });
     try {
       await expect(remoteExec(broken.config, ["true"])).rejects.toThrow(
-        /can't read the image's environment from \/nonexistent\/environ/,
+        /can't (read the image's environment|tell the image's user) from \/nonexistent\//,
       );
     } finally {
       await broken.cleanup();
