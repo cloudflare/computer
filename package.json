@@ -45,7 +45,7 @@
   },
   "sherif": {
     "ignoreDependency": [
-      "@cloudflare/vite-plugin@^2.0.1"
+      "@cloudflare/vite-plugin@^2.1.0"
     ]
   }
 }

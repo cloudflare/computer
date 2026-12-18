@@ -113,7 +113,7 @@ From the repository root:
 ```sh
 npm install
 npm run build --workspace @cloudflare/computer
-npx wrangler login
+npx cf auth login
 npm run dev --workspace @cloudflare/example-rlm
 ```
 
@@ -189,17 +189,15 @@ npm run typecheck --workspace @cloudflare/example-rlm
 npm run build --workspace @cloudflare/example-rlm
 ```
 
-The build checks that local secret files and values do not appear in `dist`.
+The build checks that local secret files and values do not appear in its output, `.cloudflare/output`.
 
 ## Optional deployment
 
-This repository example is designed for learning and local experiments, not as a public multi-user application. If you deploy it, set a strong token before exposing the Worker:
+This repository example is designed for learning and local experiments, not as a public multi-user application. If you deploy it, set a strong token right after the first deploy. Until then the Worker refuses the model routes:
 
 ```sh
-cd examples/rlm
-openssl rand -hex 32 | npx wrangler secret put DEMO_TOKEN
-cd ../..
 npm run deploy --workspace @cloudflare/example-rlm
+npx cf workers secrets update DEMO_TOKEN --worker computer-rlm-example --text "$(openssl rand -hex 32)"
 ```
 
 The token protects access to the costly model routes. Add your own access control, rate limits, usage monitoring, and Workspace retention policy for a shared or long-lived deployment.
