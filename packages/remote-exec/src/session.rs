@@ -342,12 +342,15 @@ impl Session {
                     self.lock = Some(lock);
                 }
                 if !Path::new(&root).exists() {
+                    // So that commands running as the image's user can write in it. Worked out
+                    // first, and undone if the chown fails, so a retry doesn't find a root's root.
+                    let owner = procs::push_owner(None, procs::image_user_if_root()?.as_ref(), procs::our_user());
                     fs::create_dir_all(&root)?;
-                    // So that commands running as the image's user can write in it.
-                    if let Some((uid, gid)) =
-                        procs::push_owner(None, procs::image_user_if_root()?.as_ref(), procs::our_user())
-                    {
-                        std::os::unix::fs::lchown(&root, Some(uid), Some(gid))?;
+                    if let Some((uid, gid)) = owner {
+                        if let Err(e) = std::os::unix::fs::lchown(&root, Some(uid), Some(gid)) {
+                            let _ = fs::remove_dir(&root);
+                            return Err(e.into());
+                        }
                     }
                 }
                 private_dir(&run_dir())?;

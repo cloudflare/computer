@@ -90,7 +90,7 @@ pub struct User {
 }
 
 /// Who a command runs as: the user it names, else the image's, with its groups. `None` when it
-/// runs as us, `us` being our effective ids. `image` is `None` when we aren't root, and so can't switch to the image's user.
+/// runs as us, `us` being our effective ids, which then keeps our own groups. `image` is `None` when we aren't root, and so can't switch to the image's user.
 /// Root is refused when the image runs as another user, unless its own environment says
 /// `REMOTE_EXEC_ALLOW_ROOT=1`: whoever sends the command can't allow it.
 pub fn command_user(named: &str, image: Option<&Image>, image_env: &[u8], us: (u32, u32)) -> Res<Option<User>> {

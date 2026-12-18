@@ -326,7 +326,7 @@ and switch to another user. The commands it starts run as:
 
 | The call | Runs as |
 | --- | --- |
-| Names no `user` | The image's user: PID 1's, with its supplementary groups. Pushed files belong to it, so the command can change them |
+| Names no `user` | The image's user: PID 1's, with its supplementary groups, unless its ids are remote-exec's own, when nothing switches. Pushed files belong to it, so the command can change them |
 | Names a `user` | That user, with no supplementary groups, and no capabilities if it isn't root |
 | Names root (`0:0`) | Root, only if the image runs as root, or its environment sets `REMOTE_EXEC_ALLOW_ROOT=1`. Otherwise the call fails with `permission` |
 
