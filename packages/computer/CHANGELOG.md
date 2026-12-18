@@ -1,5 +1,11 @@
 # @cloudflare/computer
 
+## 0.12.0
+
+### Minor Changes
+
+- [#376](https://github.com/cloudflare/computer/pull/376) Commands started through remote-exec now run as the image's user unless they name one, and run as root only on an image that runs as root or sets `REMOTE_EXEC_ALLOW_ROOT=1`; see [Who commands run as](https://github.com/cloudflare/computer/blob/main/docs/20_remote_exec.md#who-commands-run-as). ([`af627e1`](https://github.com/cloudflare/computer/commit/af627e1a6f6ffe77ff7664666e7733be6b115c61)) - Thanks [@scuffi](https://github.com/scuffi)
+
 ## 0.11.6
 
 ### Patch Changes
