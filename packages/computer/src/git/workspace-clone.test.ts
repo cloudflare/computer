@@ -20,12 +20,18 @@ const TIP = "91de1934bd91b8bb8b845826ba9df86cb1937b43";
 const A_TXT = "ad2ee65797220e167f69128e183acd598f545498";
 
 function pkt(data: string | Uint8Array): Buffer {
-  const bytes = typeof data === "string" ? Buffer.from(data) : Buffer.from(data);
+  const bytes = Buffer.from(data);
   return Buffer.concat([Buffer.from((bytes.length + 4).toString(16).padStart(4, "0")), bytes]);
 }
 
-async function smartHttpRemote(): Promise<HttpClient> {
+// `nak: false` leaves out the NAK line, and `packetSize` splits the
+// pack across many side-band packets.
+async function smartHttpRemote({ nak = true, packetSize = Infinity } = {}): Promise<HttpClient> {
   const pack = await readFile(join(fixtures, "deltified.pack"));
+  const packets: Buffer[] = [];
+  for (let at = 0; at < pack.length; at += packetSize) {
+    packets.push(pkt(Buffer.concat([Buffer.from([1]), pack.subarray(at, at + packetSize)])));
+  }
   const advertisement = Buffer.concat([
     pkt("# service=git-upload-pack\n"),
     Buffer.from("0000"),
@@ -33,11 +39,7 @@ async function smartHttpRemote(): Promise<HttpClient> {
     pkt(`${TIP} refs/heads/main\n`),
     Buffer.from("0000"),
   ]);
-  const result = Buffer.concat([
-    pkt("NAK\n"),
-    pkt(Buffer.concat([Buffer.from([1]), pack])),
-    Buffer.from("0000"),
-  ]);
+  const result = Buffer.concat([...(nak ? [pkt("NAK\n")] : []), ...packets, Buffer.from("0000")]);
   return {
     async request({ url, method = "GET" }) {
       const post = method === "POST";
@@ -59,11 +61,20 @@ async function smartHttpRemote(): Promise<HttpClient> {
   };
 }
 
+type Promises = Record<string, (...args: never[]) => Promise<unknown>>;
+
+async function workspaceFs(): Promise<{ ws: Workspace; fs: FsClient; promises: Promises }> {
+  const ws = new Workspace({ storage: new SQLiteTestStorage() });
+  await ws.ready();
+  const client = (await workspaceIsomorphicGitClient(ws.provider())) as unknown as {
+    promises: Promises;
+  };
+  return { ws, fs: client as unknown as FsClient, promises: client.promises };
+}
+
 describe("clone into a workspace", () => {
   it("writes the remote's tip tree through the dofs provider", async () => {
-    const ws = new Workspace({ storage: new SQLiteTestStorage() });
-    await ws.ready();
-    const fs = (await workspaceIsomorphicGitClient(ws.provider())) as unknown as FsClient;
+    const { ws, fs } = await workspaceFs();
 
     await git.clone({
       fs,
@@ -76,5 +87,66 @@ describe("clone into a workspace", () => {
     const sha = createHash("sha1").update(`blob ${text.byteLength}\0`).update(text).digest("hex");
     expect(sha).toBe(A_TXT);
     expect(await git.resolveRef({ fs, dir: "/repo", ref: "HEAD" })).toBe(TIP);
+  });
+
+  it("writes the working tree one file at a time", async () => {
+    const { promises } = await workspaceFs();
+    let writing = 0;
+    let mostAtOnce = 0;
+    const writeFile = promises.writeFile;
+    const fs = {
+      promises: {
+        ...promises,
+        async writeFile(...args: never[]) {
+          mostAtOnce = Math.max(mostAtOnce, ++writing);
+          try {
+            return await writeFile(...args);
+          } finally {
+            writing--;
+          }
+        },
+      },
+    } as unknown as FsClient;
+
+    await git.clone({
+      fs,
+      http: await smartHttpRemote(),
+      dir: "/repo",
+      url: "https://example.test/r.git",
+    });
+
+    expect(mostAtOnce).toBe(1);
+  });
+
+  it("clones a reply whose pack spans many packets and has no NAK", async () => {
+    const { fs } = await workspaceFs();
+
+    await git.clone({
+      fs,
+      http: await smartHttpRemote({ nak: false, packetSize: 64 }),
+      dir: "/repo",
+      url: "https://example.test/r.git",
+    });
+
+    expect(await git.resolveRef({ fs, dir: "/repo", ref: "HEAD" })).toBe(TIP);
+  });
+
+  it("keeps cloning after another repository's pack index fails to load", async () => {
+    const { fs, promises } = await workspaceFs();
+    const cache = {};
+    const http = await smartHttpRemote();
+    await git.clone({ fs, http, dir: "/bad", url: "https://example.test/r.git", cache });
+    const packDir = "/bad/.git/objects/pack";
+    const idx = ((await promises.readdir(packDir as never)) as string[]).find((name) =>
+      name.endsWith(".idx"),
+    );
+    await promises.writeFile(`${packDir}/${idx}` as never, new Uint8Array(0) as never);
+    await expect(git.readBlob({ fs, dir: "/bad", oid: A_TXT, cache })).rejects.toThrow(
+      "Cannot read",
+    );
+
+    await git.clone({ fs, http, dir: "/good", url: "https://example.test/r.git", cache });
+
+    expect(await git.resolveRef({ fs, dir: "/good", ref: "HEAD" })).toBe(TIP);
   });
 });

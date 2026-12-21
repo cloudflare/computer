@@ -32,11 +32,10 @@ const name = `computer-git-clone-probe-${label}`;
 const wrangler = (...args) =>
   execFileSync("npx", ["wrangler", ...args, "-c", config, "--name", name], { encoding: "utf8" });
 
-const deployed = wrangler("deploy");
-const origin = deployed.match(/https:\/\/\S+\.workers\.dev/)?.[0];
-if (!origin) throw new Error(`no workers.dev URL in wrangler output:\n${deployed}`);
-
 try {
+  const deployed = wrangler("deploy");
+  const origin = deployed.match(/https:\/\/\S+\.workers\.dev/)?.[0];
+  if (!origin) throw new Error(`no workers.dev URL in wrangler output:\n${deployed}`);
   for (const repo of repos) {
     const response = await fetch(`${origin}/?url=${encodeURIComponent(repo)}`, {
       signal: AbortSignal.timeout(600_000),

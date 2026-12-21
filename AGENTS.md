@@ -50,8 +50,10 @@ without it and those paths are served by `computerd` instead.
 If the addon build fails, `npm install` aborts the whole install, not
 just that one package. When you only need the rest of the workspace,
 install with `npm install --ignore-scripts`. That also skips the root
-`postinstall`, so run `npm run build:types` before building the
-examples, and build the addon yourself when you need it:
+`postinstall`, so run `npx patch-package && npm run build:types`
+before building the examples (the first patches the isomorphic-git
+that `@cloudflare/computer` bundles), and build the addon yourself
+when you need it:
 
 ```bash
 cd packages/computerd/vendor/fuse-napi && npx node-gyp rebuild
