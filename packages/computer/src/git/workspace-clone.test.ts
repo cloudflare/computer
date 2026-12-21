@@ -149,4 +149,55 @@ describe("clone into a workspace", () => {
 
     expect(await git.resolveRef({ fs, dir: "/good", ref: "HEAD" })).toBe(TIP);
   });
+
+  it("reports checkout progress in order up to the total", async () => {
+    const { fs, promises } = await workspaceFs();
+    const author = { name: "a", email: "a@example.test" };
+    await git.init({ fs, dir: "/repo", defaultBranch: "main" });
+    for (const name of ["root", "gone"]) {
+      await promises.writeFile(`/repo/${name}.txt` as never, name as never);
+      await git.add({ fs, dir: "/repo", filepath: `${name}.txt` });
+    }
+    await git.commit({ fs, dir: "/repo", message: "root", author });
+    await git.branch({ fs, dir: "/repo", ref: "more", checkout: true });
+    await git.remove({ fs, dir: "/repo", filepath: "gone.txt" });
+    await promises.mkdir("/repo/d" as never);
+    for (const name of ["x", "y", "z"]) {
+      await promises.writeFile(`/repo/d/${name}.txt` as never, name as never);
+      await git.add({ fs, dir: "/repo", filepath: `d/${name}.txt` });
+    }
+    await git.commit({ fs, dir: "/repo", message: "more", author });
+    await git.checkout({ fs, dir: "/repo", ref: "main" });
+    const events: { loaded: number; total?: number }[] = [];
+
+    await git.checkout({
+      fs,
+      dir: "/repo",
+      ref: "more",
+      onProgress: (event) => {
+        if (event.phase === "Updating workdir") events.push(event);
+      },
+    });
+
+    const loaded = events.map((event) => event.loaded);
+    expect(loaded).toEqual(loaded.map((_, i) => i + 1));
+    expect(events.at(-1)?.loaded).toBe(events.at(-1)?.total);
+  });
+
+  it("leaves other repositories' cached index in place after a checkout", async () => {
+    const { fs } = await workspaceFs();
+    const cache: Record<symbol, { map: Map<string, unknown> }> = {};
+    const http = await smartHttpRemote();
+    for (const dir of ["/a", "/b"]) {
+      await git.clone({ fs, http, dir, url: "https://example.test/r.git", cache });
+    }
+    await git.listFiles({ fs, dir: "/b", cache });
+
+    await git.checkout({ fs, dir: "/a", ref: "main", force: true, cache });
+
+    const indexCache = Object.getOwnPropertySymbols(cache).find(
+      (key) => key.description === "IndexCache",
+    );
+    expect(indexCache && cache[indexCache].map.has("/b/.git/index")).toBe(true);
+  });
 });

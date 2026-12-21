@@ -23,9 +23,11 @@ describe("isomorphic-git patch", () => {
     for (const source of sources) {
       expect(source).toContain("static _entryToBuffer(entry)");
       expect(source).toContain("const deltaOffsets = []");
-      expect(source).toContain("const MAX_INFLATE_CHUNK = 4 * 1024 * 1024");
+      expect(source).toContain("const MAX_INFLATE_CHUNK = 32 * 1024 * 1024");
       expect(source).toContain("const OFFSET_CACHE_BYTES = 8 * 1024 * 1024");
       expect(source).toContain("releasePackfiles(cache, packfilesBefore)");
+      expect(source).toContain("await releaseIndex(cache, indexGitdir)");
+      expect(source).toContain("if (key === start) break");
       expect(source).toContain("nonBlocking ? batchSize : 1");
       expect(source).toContain("if (!this._reading || this._queue.length < 16) return");
       expect(source).not.toContain("streamedFullpath");
