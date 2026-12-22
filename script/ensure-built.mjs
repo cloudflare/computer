@@ -15,16 +15,26 @@
 // tracked and untracked files git does not ignore under src/, plus
 // package.json, tsconfig*.json, tsdown.config.* and the root
 // package-lock.json. Test and bench files are left out, so editing a
-// test does not trigger a rebuild. When everything is up to date this
-// prints nothing and takes a fraction of a second.
+// test does not trigger a rebuild.
+//
+// Deleting or renaming a file leaves no newer timestamp behind, so the
+// script also keeps the list of source files a build saw in
+// dist/.ensure-built-sources, and rebuilds when a file on that list is
+// gone. It writes the list after its own builds, and after finding a
+// build it didn't make, such as one from `npm run build`, up to date.
+//
+// When everything is up to date this prints nothing and takes a
+// fraction of a second.
 
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const testFile = /\.(test|bench)\.[cm]?[jt]sx?$/;
+const sourceListName = ".ensure-built-sources";
+const sourceCache = new Map();
 
 const workspaces = loadWorkspaces();
 const targets = process.argv.slice(2);
@@ -38,14 +48,16 @@ for (const name of targets) {
 const rebuilt = new Set();
 for (const pkg of buildOrder(targets)) {
   const reason = staleReason(pkg);
-  if (!reason) continue;
-  console.error(`ensure-built: building ${pkg.name} (${reason})`);
-  const result = spawnSync("npm", ["run", "build", "--workspace", pkg.name], {
-    cwd: repoRoot,
-    stdio: "inherit",
-  });
-  if (result.status !== 0) fail(`building ${pkg.name} failed`);
-  rebuilt.add(pkg.name);
+  if (reason) {
+    console.error(`ensure-built: building ${pkg.name} (${reason})`);
+    const result = spawnSync("npm", ["run", "build", "--workspace", pkg.name], {
+      cwd: repoRoot,
+      stdio: "inherit",
+    });
+    if (result.status !== 0) fail(`building ${pkg.name} failed`);
+    rebuilt.add(pkg.name);
+  }
+  recordSources(pkg);
 }
 
 // Maps each workspace package name to its directory and manifest.
@@ -110,9 +122,34 @@ function staleReason(pkg) {
 
   const sources = sourceFiles(pkg);
   if (!sources) return "git could not list its source files";
-  const newer = sources.find((file) => existsSync(file) && mtime(file) > builtAt);
-  if (newer) return `${relative(repoRoot, newer)} changed`;
+  const newer = sources.find((path) => {
+    const file = join(pkg.dir, path);
+    return existsSync(file) && mtime(file) > builtAt;
+  });
+  if (newer) return `${relative(repoRoot, join(pkg.dir, newer))} changed`;
+
+  const listFile = join(pkg.dir, "dist", sourceListName);
+  if (existsSync(listFile)) {
+    const current = new Set(sources);
+    const gone = readFileSync(listFile, "utf8")
+      .split("\n")
+      .find((path) => path && !current.has(path));
+    if (gone) return `${relative(repoRoot, join(pkg.dir, gone))} was removed`;
+  }
   return undefined;
+}
+
+// Writes the source list next to an up-to-date build, for the removal
+// check above.
+function recordSources(pkg) {
+  if (distOutputs(pkg).length === 0) return;
+  const sources = sourceFiles(pkg);
+  if (!sources) return;
+  const listFile = join(pkg.dir, "dist", sourceListName);
+  const list = `${sources.join("\n")}\n`;
+  if (!existsSync(listFile) || readFileSync(listFile, "utf8") !== list) {
+    writeFileSync(listFile, list);
+  }
 }
 
 // The files under dist/ that the manifest's entry points name.
@@ -132,7 +169,14 @@ function distOutputs(pkg) {
     .filter((file) => relative(pkg.dir, file).startsWith("dist/"));
 }
 
+// Source paths relative to the package directory, or undefined when git
+// can't list them.
 function sourceFiles(pkg) {
+  if (!sourceCache.has(pkg.name)) sourceCache.set(pkg.name, listSourceFiles(pkg));
+  return sourceCache.get(pkg.name);
+}
+
+function listSourceFiles(pkg) {
   let listing;
   try {
     listing = execFileSync(
@@ -157,8 +201,8 @@ function sourceFiles(pkg) {
   return listing
     .split("\0")
     .filter((path) => path && !testFile.test(path))
-    .map((path) => join(pkg.dir, path))
-    .concat(join(repoRoot, "package-lock.json"));
+    .concat(relative(pkg.dir, join(repoRoot, "package-lock.json")))
+    .sort();
 }
 
 function mtime(file) {
