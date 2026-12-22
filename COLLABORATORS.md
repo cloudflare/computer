@@ -120,6 +120,8 @@ A pull request tells the story behind a set of commits. Full guidance lives in [
 
 Keep pull requests scoped to one logical change where you can. Do not include lists of changed files. The diff is right there.
 
+[`REVIEW.md`](REVIEW.md) says what reviewers, people and the AI review bots alike, should look for here. The review bots read it on their own.
+
 External pull requests are closed automatically unless they come from an owner, member, collaborator, Dependabot, Renovate, or carry the `allow-pr` label. Add `allow-pr` before reopening an external pull request that should go through review.
 
 ## Releases
