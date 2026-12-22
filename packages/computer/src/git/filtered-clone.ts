@@ -565,13 +565,22 @@ async function advertiseWithFetch(
   if (authorization) headers.Authorization = authorization;
 
   for (const candidate of candidates) {
-    const res = await fetchImpl(`${candidate}${INFO_REFS_SUFFIX}`, { headers });
+    const expectedOrigin = new URL(candidate).origin;
+    let res = await fetchImpl(`${candidate}${INFO_REFS_SUFFIX}`, {
+      headers,
+      redirect: "manual",
+    });
+    // Follow a single same-origin redirect (such as GitLab's 301 from /repo to /repo.git).
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get("location");
+      if (!location) return null;
+      const target = new URL(location, `${candidate}${INFO_REFS_SUFFIX}`);
+      if (target.origin !== expectedOrigin) return null;
+      res = await fetchImpl(target.toString(), { headers, redirect: "manual" });
+    }
     if (res.ok) {
-      if (res.url && new URL(res.url).origin !== new URL(candidate).origin) {
-        throw new GitError(
-          "EREMOTE",
-          `refusing to follow cross-origin redirect from ${new URL(candidate).origin} to ${new URL(res.url).origin}`,
-        );
+      if (res.url && new URL(res.url).origin !== expectedOrigin) {
+        return null;
       }
       const raw = new Uint8Array(await res.arrayBuffer());
       const capabilities = pktLines(raw)
@@ -772,11 +781,16 @@ async function fetchBlobs(
   }
 
   /** Reads `body` for `oids`, handing on each blob it holds and removing it from `left`. */
-  const readStream = (body: ReadableStream<Uint8Array>, left: Set<string>) =>
+  const readStream = (
+    body: ReadableStream<Uint8Array>,
+    left: Set<string>,
+    streamOpts: { deliverBlobs?: boolean; onOversizeOid?: (oid: string) => void } = {},
+  ) =>
     streamBlobs(
       body,
       left,
       async (oid, blob) => {
+        if (streamOpts.deliverBlobs === false) return;
         const named = byOid.get(oid);
         if (!named) return;
         left.delete(oid);
@@ -801,6 +815,7 @@ async function fetchBlobs(
           const named = byOid.get(oid);
           if (!named) return;
           if (!onOversize) throw tooLarge(named[0]);
+          streamOpts.onOversizeOid?.(oid);
           left.delete(oid);
           await onOversize(named, size);
         },
@@ -906,30 +921,10 @@ async function fetchBlobs(
       // instead of halving and re-downloading the batch per oversize file.
       const left = new Set(oids);
       const oversizeOids = new Set<string>();
-      await streamBlobs(
-        packToV2Stream(pack),
-        left,
-        async (oid, blob) => {
-          if (!options.keepPacks) {
-            const named = byOid.get(oid);
-            if (named) {
-              left.delete(oid);
-              await onBlob(blob, named);
-            }
-          }
-        },
-        {
-          maxDeflatedBytes: maxBlobResponseBytes,
-          maxInflatedBytes: maxInflatedBlobBytes,
-          baseCacheBytes: STREAM_BASE_CACHE_BYTES,
-          applyDelta: git.applyDelta,
-          onOversize: async (oid, size) => {
-            oversizeOids.add(oid);
-            left.delete(oid);
-            await handleOversize(oid, size);
-          },
-        },
-      );
+      await readStream(packToV2Stream(pack), left, {
+        deliverBlobs: !options.keepPacks,
+        onOversizeOid: (oid) => oversizeOids.add(oid),
+      });
       const rest = oids.filter((oid) => left.has(oid));
       if (oversizeOids.size === 0) {
         // Fallback if a delta's base wasn't available in-stream: split in half.
@@ -1129,8 +1124,8 @@ export async function filteredShallowClone(options: FilteredShallowCloneOptions)
       onOversize: onOversize
         ? async (named, size) => {
             for (const file of named) {
+              const path = joinPath(dir, file.rel);
               if (!worktreeSet || worktreeSet.has(file.rel)) {
-                const path = joinPath(dir, file.rel);
                 const created = await writeEntry(fs, dir, path, file, new Uint8Array(0));
                 if (created) createdPaths.push(path);
                 await onOversize(path, size);
@@ -1140,6 +1135,8 @@ export async function filteredShallowClone(options: FilteredShallowCloneOptions)
                   stats: indexStats(await fs.promises.lstat(path)),
                 });
                 unreadable.add(file.rel);
+              } else {
+                await onOversize(path, size);
               }
               written++;
               onProgress?.({ phase: "Receiving objects", loaded: written, total: files.length });

@@ -669,7 +669,8 @@ describe("streamBlobs", () => {
     await ws.git.clone({ url: noGitUrl, depth: 1 });
     expect(await ws.fs.readFile("/a.txt", "utf8")).toBe("ok\n");
 
-    // Cross-origin redirect must be rejected before sending credentials on POST.
+    // Cross-origin redirect (including http -> https) returns false to fall back
+    // without sending POST credentials to the redirect target.
     let postSent = false;
     const crossOriginFetch: typeof globalThis.fetch = async (input, init) => {
       const req = new Request(input, init);
@@ -677,23 +678,22 @@ describe("streamBlobs", () => {
         postSent = true;
         return new Response("should not happen", { status: 500 });
       }
-      const res = await remote.fetch(`${REMOTE}/info/refs?service=git-upload-pack`, init);
-      Object.defineProperty(res, "url", {
-        value: "https://evil.example.test/owner/repo.git/info/refs?service=git-upload-pack",
+      return new Response(null, {
+        status: 301,
+        headers: {
+          location: "https://evil.example.test/owner/repo.git/info/refs?service=git-upload-pack",
+        },
       });
-      return res;
     };
-    const wsEvil = new Workspace({
-      storage: new SQLiteTestStorage(),
-      git: createGitClient({ fetch: crossOriginFetch }),
+    const fsCross = createFsFromVolume(new Volume());
+    const crossResult = await filteredShallowClone({
+      git: git as unknown as FilteredCloneGitClient,
+      fs: fsCross as unknown as Parameters<typeof filteredShallowClone>[0]["fs"],
+      fetch: crossOriginFetch,
+      url: "https://user:secret@git.example.test/owner/repo",
+      dir: "/repo",
     });
-    await wsEvil.ready();
-    await expect(
-      wsEvil.git.clone({
-        url: "https://user:secret@git.example.test/owner/repo",
-        depth: 1,
-      }),
-    ).rejects.toThrow("cross-origin redirect");
+    expect(crossResult).toBe(false);
     expect(postSent).toBe(false);
   });
 
@@ -764,6 +764,28 @@ describe("streamBlobs", () => {
         maxInflatedBlobBytes: 1000,
       }),
     ).rejects.toThrow("maximum cloneable file size");
+
+    // With paths in default mode (discardBlobPacks=false) + onOversize, the hook is
+    // still notified for excluded oversize files without writing them to the worktree.
+    const wsPathsDefault = new Workspace({
+      storage: new SQLiteTestStorage(),
+      git: createGitClient({ fetch: remoteMulti.fetch }),
+    });
+    await wsPathsDefault.ready();
+    const excludedOversized: string[] = [];
+    await wsPathsDefault.git.clone({
+      url: REMOTE,
+      depth: 1,
+      paths: ["a.txt"],
+      maxBlobBytes: 1024,
+      maxInflatedBlobBytes: 1000,
+      onOversize: async (path) => {
+        excludedOversized.push(path);
+      },
+    });
+    expect(await wsPathsDefault.fs.readFile("/a.txt", "utf8")).toBe("small\n");
+    expect(excludedOversized.toSorted()).toEqual(["/big1.txt", "/big2.txt"]);
+    await expect(wsPathsDefault.fs.readFile("/big1.txt")).rejects.toThrow("no such file");
 
     // With paths + discardBlobPacks=true, excluded oversize files are never fetched.
     const wsPaths = new Workspace({

@@ -60,11 +60,13 @@ Deliberate omissions, with rationale:
   `http://`, and `file://` are the only supported URL schemes;
   every command that takes a URL validates the scheme up
   front and refuses anything else.
-- **Partial clone (`--filter=blob:none`).** `isomorphic-git`
-  doesn't speak the v2 `filter` capability. `paths` on
-  `clone` provides partial *checkout* (the working tree is
-  restricted), which is the agent-relevant subset; every blob
-  reachable from the tip tree is still fetched.
+- **Full-history partial clone (`--filter=blob:none`).**
+  Single-branch `depth: 1` clones use protocol-v2
+  `filter blob:none` automatically when the remote advertises
+  it, fetching blobs in bounded batches (or streamed one object
+  at a time with `discardBlobPacks: true`). Full-history clones
+  still delegate to `isomorphic-git` and download every
+  reachable blob in one pack.
 - **`git gc`, `repack`, `prune`, hooks, worktrees, submodules.**
   No `isomorphic-git` surface for any of them.
 - **`reset --soft` / `--mixed`, `cherry-pick`, `revert`,
@@ -599,14 +601,18 @@ ws.git.clone({
   url: string,
   dir?: string,
   ref?: string,
-  paths?: string[],         // partial checkout only
-  depth?: number,           // default: full history
+  paths?: string[],                   // partial checkout (skips excluded blobs when discardBlobPacks is true)
+  depth?: number,                     // default: full history
   singleBranch?: boolean,
   noTags?: boolean,
   headers?: Record<string, string>,
   corsProxy?: string,
   onProgress?: ProgressCallback,
   onMessage?: MessageCallback,
+  discardBlobPacks?: boolean,         // depth-1 streaming mode; omits blob packs from .git/objects/pack
+  maxBlobBytes?: number,              // depth-1 single-blob compressed cap (default: 26 MiB; Infinity disables)
+  maxInflatedBlobBytes?: number,      // depth-1 single-blob inflated cap (default: 64 MiB; Infinity disables)
+  onOversize?: (path: string, size: number) => Promise<void>,
 }): Promise<void>
 ```
 
@@ -623,6 +629,16 @@ Clone fetches the full history unless `--depth` asks otherwise. A shallow
 clone is faster, but it can only push the commits it actually fetched: the
 push succeeds and the remote's tip matches, while every earlier commit is
 missing. Ask for a shallow clone when the history genuinely is not needed.
+
+On single-branch `depth: 1` clones against protocol-v2 filtering remotes,
+clone fetches the commit and trees with `filter blob:none` and then fetches
+blobs in bounded batches (default, keeping `.git/objects/pack` intact) or
+streamed one object at a time when `discardBlobPacks: true`. Per-file size
+limits default to 26 MiB compressed (`maxBlobBytes`) and 64 MiB inflated
+(`maxInflatedBlobBytes`); files over either limit throw
+`GitError("EFILETOOLARGE")` unless `onOversize` is supplied or the limit is
+raised (e.g. `Infinity`). The shell CLI (`git clone --depth 1`) uses the
+defaults and does not currently expose flags to override those limits.
 
 When `<dir>` is omitted, the CLI derives it from the last path
 segment of the URL, stripping a trailing `.git` — `git clone
