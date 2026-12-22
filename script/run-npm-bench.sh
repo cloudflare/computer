@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Runs npm-bench.sh inside a privileged Docker container with computerd mounted.
-# with computerd mounted, comparing npm install speed on native disk vs the
-# FUSE mount. Boot computerd, run the bench, and drop the results on the host.
+# Runs npm-bench.sh inside a privileged Docker container with computerd
+# mounted, comparing npm install speed on native disk vs the FUSE mount.
+# Boots computerd, runs the bench, and drops the results on the host.
+# run-npm-bench-inner.sh is the entrypoint inside the container.
 #
 # Usage:
 #   script/run-npm-bench.sh

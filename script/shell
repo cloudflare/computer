@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Launch a debian-slim container with the linux computerd binary mounted as /usr/local/bin/computerd.
+# The starting point for anything that needs a real FUSE mount.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
