@@ -24,7 +24,8 @@
 // build it didn't make, such as one from `npm run build`, up to date.
 //
 // When everything is up to date this prints nothing and takes a
-// fraction of a second.
+// fraction of a second. Its tests run with
+// `node --test script/ensure-built.test.mjs`.
 
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -198,11 +199,15 @@ function listSourceFiles(pkg) {
   } catch {
     return undefined;
   }
-  return listing
-    .split("\0")
-    .filter((path) => path && !testFile.test(path))
-    .concat(relative(pkg.dir, join(repoRoot, "package-lock.json")))
-    .sort();
+  return (
+    listing
+      .split("\0")
+      // A tracked file deleted from the working tree but not from the
+      // index is still listed; leave it out so the removal check sees it.
+      .filter((path) => path && !testFile.test(path) && existsSync(join(pkg.dir, path)))
+      .concat(relative(pkg.dir, join(repoRoot, "package-lock.json")))
+      .sort()
+  );
 }
 
 function mtime(file) {
