@@ -70,15 +70,13 @@ Linux. Nothing else in the workspace needs Rust, and the npm package
 doesn't ship the binary. `packages/remote-exec/dev/run.sh` runs any
 command in a Linux container that has everything.
 
-**Build before you test.** The test scripts don't build the sibling
-packages first. Several suites need build output that is absent in
-a clean checkout: `packages/computerd` imports the sibling `@cloudflare/dofs`
-and `@cloudflare/computer-rpc` packages from their `dist/`
-directories, `packages/computerd`'s `src/cli/computerd.test.ts` spawns the bundled
-CLI at `dist/cli/computerd.js`, and `examples/think-compare-runtimes`
-imports `@cloudflare/computer/backends/container-legacy`, which exists only
-after the `computer` package is built. Run `npm run build` across the
-npm workspace before `npm test` on a clean checkout.
+**Tests import build output.** Most suites import sibling packages
+through their `dist/` exports, and `packages/computerd`'s
+`src/cli/computerd.test.ts` spawns its own bundled CLI. Each `npm test`
+script builds what it needs first, through
+[`script/ensure-built.mjs`](script/ensure-built.mjs), whenever a
+`dist/` is missing or older than its source. Running `vitest` directly
+skips that step.
 
 **Real FUSE needs privilege.** `packages/computerd`'s `src/cli/computerd.test.ts`
 runs its real-FUSE case only when `/dev/fuse` is reachable; otherwise

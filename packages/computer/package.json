@@ -155,10 +155,10 @@
     "vite-client.d.ts"
   ],
   "scripts": {
-    "build:deps": "npm run build --workspace @cloudflare/computer-rpc",
+    "build:deps": "node ../../script/ensure-built.mjs @cloudflare/computer-rpc",
     "build:shell-bundle": "node ./src/backends/worker-shell/script/build-bundle.mjs",
     "prebuild": "npm run build:deps && npm run build:shell-bundle",
-    "pretest": "npm run build:shell-bundle",
+    "pretest": "node ../../script/ensure-built.mjs @cloudflare/computer-rpc && npm run build:shell-bundle",
     "pretypecheck": "npm run build:deps && npm run build:shell-bundle",
     "prepare": "npm run build:shell-bundle",
     "build": "tsdown",
