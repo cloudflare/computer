@@ -66,10 +66,9 @@ export interface GitCloneOptions {
   ref?: string;
   /**
    * If set, only these paths are written into the working tree.
-   * By default `.git/` is still populated with all tip-tree blobs (subject to
-   * `depth` and, on depth-1 filtered clones, `maxBlobBytes` /
-   * `maxInflatedBlobBytes`). Combine with `discardBlobPacks: true` on depth-1
-   * clones to avoid fetching blobs outside `paths` altogether.
+   * On single-branch `depth: 1` clones against protocol-v2 filtering remotes,
+   * blobs outside `paths` are not fetched. On full-history clones or
+   * non-filtering remotes, `.git/` still holds every reachable blob.
    * Globs are not supported; pass directory or file paths.
    */
   paths?: string[];
@@ -77,9 +76,8 @@ export interface GitCloneOptions {
    * Shallow-clone depth. Defaults to full history. Pass a positive
    * number for a shallow clone, which is faster but cannot be pushed
    * elsewhere without losing the commits it did not fetch. `0` and
-   * `Infinity` both mean full history. Even at depth 1, every blob
-   * reachable from the tip tree is fetched — see the package README
-   * for why.
+   * `Infinity` both mean full history. Single-branch `depth: 1` clones
+   * use protocol-v2 object filtering when the remote advertises it.
    */
   depth?: number;
   /** Fetch only the requested ref's branch. Default: true. */
@@ -97,7 +95,8 @@ export interface GitCloneOptions {
   /**
    * For depth-1 clones against a protocol-v2 filtering remote, stream blobs
    * directly into the working tree without retaining blob packs in
-   * `.git/objects/pack`. Keeps peak memory to a single object at a time.
+   * `.git/objects/pack`. Holds one object at a time during the streaming pass
+   * (any leftover blobs fall back to bounded 9 MiB / `maxBlobBytes` batches).
    * Commands that read committed blob contents (`git diff`, `git show`)
    * need blob packs kept (`false`, the default).
    */

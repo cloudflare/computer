@@ -288,7 +288,7 @@ describe("filteredShallowClone through Workspace", () => {
     expect(packFiles.length).toBe(1);
   });
 
-  it("keeps full .git when paths is set with discardBlobPacks=false, and skips outside blobs when discardBlobPacks=true", async () => {
+  it("skips fetching blobs outside paths in both default and streaming modes", async () => {
     const remoteKeep = await filteringRemote({
       "keep/one.txt": { content: "one\n" },
       "skip/big.bin": { content: new Uint8Array(4096).fill(0x42) },
@@ -304,8 +304,10 @@ describe("filteredShallowClone through Workspace", () => {
     await expect(wsKeep.fs.readFile("/skip/big.bin")).rejects.toThrow("no such file");
     const skippedOidKeep = remoteKeep.blobsByPath.get("skip/big.bin");
     expect(skippedOidKeep).toBeDefined();
-    const cat = await wsKeep.git.catFile({ oid: skippedOidKeep ?? "" });
-    expect(cat.type).toBe("blob");
+    expect(remoteKeep.fetches.slice(1).flat()).not.toContain(`want ${skippedOidKeep}\n`);
+    // Kept pack still holds the checked-out file's blob so git diff on that path works.
+    await wsKeep.fs.writeFile("/keep/one.txt", "two-updated\n");
+    expect(await wsKeep.git.diff({ paths: ["keep"] })).toContain("+two-updated");
 
     const remoteDiscard = await filteringRemote({
       "keep/one.txt": { content: "one\n" },
@@ -765,8 +767,8 @@ describe("streamBlobs", () => {
       }),
     ).rejects.toThrow("maximum cloneable file size");
 
-    // With paths in default mode (discardBlobPacks=false) + onOversize, the hook is
-    // still notified for excluded oversize files without writing them to the worktree.
+    // With paths in default mode (discardBlobPacks=false), excluded oversize files
+    // are never fetched — neither failing the clone nor calling onOversize.
     const wsPathsDefault = new Workspace({
       storage: new SQLiteTestStorage(),
       git: createGitClient({ fetch: remoteMulti.fetch }),
@@ -784,8 +786,23 @@ describe("streamBlobs", () => {
       },
     });
     expect(await wsPathsDefault.fs.readFile("/a.txt", "utf8")).toBe("small\n");
-    expect(excludedOversized.toSorted()).toEqual(["/big1.txt", "/big2.txt"]);
+    expect(excludedOversized).toEqual([]);
     await expect(wsPathsDefault.fs.readFile("/big1.txt")).rejects.toThrow("no such file");
+
+    // Without onOversize, paths in default mode still succeeds when only excluded files are oversize.
+    const wsPathsNoHook = new Workspace({
+      storage: new SQLiteTestStorage(),
+      git: createGitClient({ fetch: remoteMulti.fetch }),
+    });
+    await wsPathsNoHook.ready();
+    await wsPathsNoHook.git.clone({
+      url: REMOTE,
+      depth: 1,
+      paths: ["a.txt"],
+      maxBlobBytes: 1024,
+      maxInflatedBlobBytes: 1000,
+    });
+    expect(await wsPathsNoHook.fs.readFile("/a.txt", "utf8")).toBe("small\n");
 
     // With paths + discardBlobPacks=true, excluded oversize files are never fetched.
     const wsPaths = new Workspace({

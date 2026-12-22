@@ -577,6 +577,7 @@ async function advertiseWithFetch(
       const target = new URL(location, `${candidate}${INFO_REFS_SUFFIX}`);
       if (target.origin !== expectedOrigin) return null;
       res = await fetchImpl(target.toString(), { headers, redirect: "manual" });
+      if (res.status >= 300 && res.status < 400) return null;
     }
     if (res.ok) {
       if (res.url && new URL(res.url).origin !== expectedOrigin) {
@@ -780,17 +781,17 @@ async function fetchBlobs(
     byOid.set(file.oid, entries);
   }
 
-  /** Reads `body` for `oids`, handing on each blob it holds and removing it from `left`. */
+  /** Reads `body` for `oids`, handing on each blob it holds (when packs are not kept) and removing it from `left`. */
   const readStream = (
     body: ReadableStream<Uint8Array>,
     left: Set<string>,
-    streamOpts: { deliverBlobs?: boolean; onOversizeOid?: (oid: string) => void } = {},
+    onOversizeOid?: (oid: string) => void,
   ) =>
     streamBlobs(
       body,
       left,
       async (oid, blob) => {
-        if (streamOpts.deliverBlobs === false) return;
+        if (options.keepPacks) return;
         const named = byOid.get(oid);
         if (!named) return;
         left.delete(oid);
@@ -815,7 +816,7 @@ async function fetchBlobs(
           const named = byOid.get(oid);
           if (!named) return;
           if (!onOversize) throw tooLarge(named[0]);
-          streamOpts.onOversizeOid?.(oid);
+          onOversizeOid?.(oid);
           left.delete(oid);
           await onOversize(named, size);
         },
@@ -921,10 +922,7 @@ async function fetchBlobs(
       // instead of halving and re-downloading the batch per oversize file.
       const left = new Set(oids);
       const oversizeOids = new Set<string>();
-      await readStream(packToV2Stream(pack), left, {
-        deliverBlobs: !options.keepPacks,
-        onOversizeOid: (oid) => oversizeOids.add(oid),
-      });
+      await readStream(packToV2Stream(pack), left, (oid) => oversizeOids.add(oid));
       const rest = oids.filter((oid) => left.has(oid));
       if (oversizeOids.size === 0) {
         // Fallback if a delta's base wasn't available in-stream: split in half.
@@ -1071,25 +1069,22 @@ export async function filteredShallowClone(options: FilteredShallowCloneOptions)
       throw error;
     }
 
-    // When blob packs are kept, `.git/` is documented to hold every blob
-    // reachable from the tip tree even when `paths` narrows the working tree.
-    // When `discardBlobPacks` is true, skip fetching blobs outside `paths`.
-    const worktreeEntries = paths ? filterByPaths(allEntries, paths) : allEntries;
-    const worktreeSet = paths ? new Set(worktreeEntries.map((entry) => entry.rel)) : null;
-    const entriesToFetch = options.discardBlobPacks ? worktreeEntries : allEntries;
+    // Narrow to `paths` before fetching blobs so excluded files (including
+    // excluded oversize files) are never downloaded in either mode.
+    const entries = paths ? filterByPaths(allEntries, paths) : allEntries;
 
     await fs.promises.writeFile(joinPath(dir, ".git/shallow"), `${remote.oid}\n`);
     await writeRefs(git, fs, dir, options.url, remote, ref === undefined);
 
     const index: { filepath: string; oid: string; stats: unknown }[] = [];
-    for (const entry of worktreeEntries) {
+    for (const entry of entries) {
       if (entry.mode !== GITLINK) continue;
       const parts = assertSafeTreePath(entry.rel);
       await assertNoSymlinkInPath(fs, dir, parts);
       await fs.promises.mkdir(joinPath(dir, entry.rel), { recursive: true });
       index.push({ filepath: entry.rel, oid: entry.oid, stats: { ...UNSTATTED, mode: 0o160000 } });
     }
-    const files = entriesToFetch.filter((entry) => entry.mode !== GITLINK);
+    const files = entries.filter((entry) => entry.mode !== GITLINK);
     let written = 0;
     const unreadable = new Set<string>();
     onProgress?.({ phase: "Receiving objects", loaded: 0, total: files.length });
@@ -1100,10 +1095,7 @@ export async function filteredShallowClone(options: FilteredShallowCloneOptions)
       uploadPackStream: (args) =>
         uploadPackStreamWithFetch({ ...args, authorization }, fetchWithHeaders),
       readBlob: async (named) => {
-        const file = named.find(
-          (candidate) =>
-            !unreadable.has(candidate.rel) && (!worktreeSet || worktreeSet.has(candidate.rel)),
-        );
+        const file = named.find((candidate) => !unreadable.has(candidate.rel));
         if (!file) return undefined;
         const path = joinPath(dir, file.rel);
         if (file.mode === SYMLINK) {
@@ -1125,19 +1117,15 @@ export async function filteredShallowClone(options: FilteredShallowCloneOptions)
         ? async (named, size) => {
             for (const file of named) {
               const path = joinPath(dir, file.rel);
-              if (!worktreeSet || worktreeSet.has(file.rel)) {
-                const created = await writeEntry(fs, dir, path, file, new Uint8Array(0));
-                if (created) createdPaths.push(path);
-                await onOversize(path, size);
-                index.push({
-                  filepath: file.rel,
-                  oid: file.oid,
-                  stats: indexStats(await fs.promises.lstat(path)),
-                });
-                unreadable.add(file.rel);
-              } else {
-                await onOversize(path, size);
-              }
+              const created = await writeEntry(fs, dir, path, file, new Uint8Array(0));
+              if (created) createdPaths.push(path);
+              await onOversize(path, size);
+              index.push({
+                filepath: file.rel,
+                oid: file.oid,
+                stats: indexStats(await fs.promises.lstat(path)),
+              });
+              unreadable.add(file.rel);
               written++;
               onProgress?.({ phase: "Receiving objects", loaded: written, total: files.length });
             }
@@ -1145,16 +1133,14 @@ export async function filteredShallowClone(options: FilteredShallowCloneOptions)
         : undefined,
       onBlob: async (blob, named) => {
         for (const file of named) {
-          if (!worktreeSet || worktreeSet.has(file.rel)) {
-            const path = joinPath(dir, file.rel);
-            const created = await writeEntry(fs, dir, path, file, blob);
-            if (created) createdPaths.push(path);
-            index.push({
-              filepath: file.rel,
-              oid: file.oid,
-              stats: indexStats(await fs.promises.lstat(path)),
-            });
-          }
+          const path = joinPath(dir, file.rel);
+          const created = await writeEntry(fs, dir, path, file, blob);
+          if (created) createdPaths.push(path);
+          index.push({
+            filepath: file.rel,
+            oid: file.oid,
+            stats: indexStats(await fs.promises.lstat(path)),
+          });
           written++;
           onProgress?.({ phase: "Receiving objects", loaded: written, total: files.length });
         }

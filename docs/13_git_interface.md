@@ -601,7 +601,7 @@ ws.git.clone({
   url: string,
   dir?: string,
   ref?: string,
-  paths?: string[],                   // partial checkout (skips excluded blobs when discardBlobPacks is true)
+  paths?: string[],                   // partial checkout (skips excluded blobs on depth-1 v2 filtered clones)
   depth?: number,                     // default: full history
   singleBranch?: boolean,
   noTags?: boolean,
