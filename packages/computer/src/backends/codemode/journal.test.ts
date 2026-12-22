@@ -286,6 +286,38 @@ describe("ExecutionJournal", () => {
     });
   });
 
+  it("reads a response only when its call replays", () => {
+    const db = database();
+    const first = new ExecutionJournal(db, "js", "run");
+    const bodies = ["a", "b"].map((name) => name.repeat(300_000));
+    for (const [index, body] of bodies.entries()) {
+      const step = first.begin("fs.readFile", [`/${index}`]);
+      if (step.kind !== "live") throw new Error("expected a live call");
+      first.commit(step.seq, { result: body });
+    }
+    const loaded: string[] = [];
+    const all = db.all.bind(db);
+    const one = db.one.bind(db);
+    vi.spyOn(db, "all").mockImplementation(((sql: string, ...args: unknown[]) => {
+      const rows = (all as (...a: unknown[]) => unknown[])(sql, ...args);
+      for (const row of rows as { response?: string; data?: string }[])
+        loaded.push(row.response ?? row.data ?? "");
+      return rows;
+    }) as typeof db.all);
+    vi.spyOn(db, "one").mockImplementation(((sql: string, ...args: unknown[]) => {
+      const row = (one as (...a: unknown[]) => unknown)(sql, ...args) as
+        | { response?: string }
+        | undefined;
+      loaded.push(row?.response ?? "");
+      return row;
+    }) as typeof db.one);
+    const replay = new ExecutionJournal(db, "js", "run");
+    expect(loaded.join("").length).toBe(0);
+    expect(replay.begin("fs.readFile", ["/0"])).toMatchObject({ response: { result: bodies[0] } });
+    expect(loaded.join("").length).toBeLessThan(400_000);
+    expect(replay.begin("fs.readFile", ["/1"])).toMatchObject({ response: { result: bodies[1] } });
+  });
+
   it("saves the event log in chunks that can arrive out of order", () => {
     const db = database();
     const first = new ExecutionJournal(db, "js", "run");
