@@ -13,6 +13,7 @@
   "scripts": {
     "build": "npm run build --workspaces --if-present",
     "test": "npm test --workspaces --if-present",
+    "test:script": "node --test script/*.test.mjs",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "build:bin": "npm run build:bin --workspaces --if-present",
     "build:docker": "npm run build:docker --workspaces --if-present",

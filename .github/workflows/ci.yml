@@ -130,6 +130,24 @@ jobs:
         if: matrix.extra-test
         run: npm run ${{ matrix.extra-test }} --workspace ${{ matrix.workspace }}
 
+  # Tests for the scripts in script/ that builds and tests depend on. They
+  # use only Node, npm and git, so nothing is installed.
+  script:
+    name: script
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
+      - name: Test
+        run: npm run test:script
+
   example:
     name: example/${{ matrix.name }}
     runs-on: ubuntu-24.04
