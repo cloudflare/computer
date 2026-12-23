@@ -6,6 +6,7 @@
   "description": "Example Worker + Durable Object that serves Managed Agents' `agent` and `agent:tools` interface from codemode host modules, against fake MCP servers.",
   "scripts": {
     "dev": "wrangler dev",
+    "pretest": "node ../../script/ensure-built.mjs @cloudflare/computer",
     "test": "vitest run --config vitest.config.ts",
     "typecheck": "tsc --noEmit",
     "build:types": "wrangler types"

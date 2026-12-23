@@ -7,6 +7,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build && node scripts/sanitize-build.mjs",
+    "pretest": "node ../../script/ensure-built.mjs @cloudflare/computer",
     "test": "vitest run",
     "typecheck": "tsc -b --pretty false",
     "preview": "npm run build && vite preview",

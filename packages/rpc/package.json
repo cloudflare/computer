@@ -27,10 +27,11 @@
   },
   "types": "./dist/index.d.ts",
   "scripts": {
-    "prebuild": "npm run build --workspace @cloudflare/dofs",
+    "prebuild": "node ../../script/ensure-built.mjs @cloudflare/dofs",
     "build": "tsdown",
-    "pretypecheck": "npm run build --workspace @cloudflare/dofs",
+    "pretypecheck": "node ../../script/ensure-built.mjs @cloudflare/dofs",
     "typecheck": "tsc -p tsconfig.build.json --noEmit",
+    "pretest": "node ../../script/ensure-built.mjs @cloudflare/dofs",
     "test": "vitest run",
     "bench": "vitest run --config vitest.config.bench.ts"
   },

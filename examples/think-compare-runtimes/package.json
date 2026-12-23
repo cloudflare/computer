@@ -9,6 +9,7 @@
     "predeploy": "npm run build:computerd",
     "dev": "vite",
     "build": "tsc -b && vite build",
+    "pretest": "node ../../script/ensure-built.mjs @cloudflare/computer",
     "test": "vitest run",
     "typecheck": "tsc -b --pretty false",
     "preview": "npm run build && vite preview",

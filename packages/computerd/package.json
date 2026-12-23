@@ -17,6 +17,7 @@
     "build:bin": "node ./scripts/build-bin.mjs",
     "build:docker": "node ./scripts/build-docker.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
+    "pretest": "node ../../script/ensure-built.mjs @cloudflare/computerd",
     "test": "vitest run",
     "publish:docker": "node ./scripts/build-docker.mjs --push"
   },
