@@ -24,8 +24,7 @@
 // build it didn't make, such as one from `npm run build`, up to date.
 //
 // When everything is up to date this prints nothing and takes a
-// fraction of a second. Its tests run with
-// `node --test script/ensure-built.test.mjs`.
+// fraction of a second. Its tests run with `npm run test:script`.
 
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";

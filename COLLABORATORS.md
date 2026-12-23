@@ -75,6 +75,12 @@ For a single test file inside a package:
 npm test --workspace @cloudflare/dofs -- src/path/to/file.test.ts
 ```
 
+For the tests of the scripts in `script/`, which the root `npm test` doesn't include:
+
+```bash
+npm run test:script
+```
+
 `packages/computerd` includes FUSE-backed tests that only run on Linux. On other platforms they are skipped automatically.
 
 New behavior needs a test. Bug fixes need a reproduction test that failed before the fix. See [`.agents/skills/test-driven-development/SKILL.md`](.agents/skills/test-driven-development/SKILL.md) for the testing approach this repo follows.

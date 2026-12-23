@@ -1,7 +1,7 @@
 // Tests for ensure-built.mjs. Each one builds a small npm workspace in a
 // temporary git repository, with two packages whose build scripts only
 // write their dist/ entry point, and checks which packages the script
-// decides to build. Run with `node --test script/ensure-built.test.mjs`.
+// decides to build. Run with `npm run test:script` from the repo root.
 
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
