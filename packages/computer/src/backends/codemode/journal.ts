@@ -114,7 +114,6 @@ interface JournalEntry {
   // An interrupted call is `waiting` until it's answered, then `answered`
   // until the resumed run makes it again.
   readonly state: "executing" | "applied" | "waiting" | "answered";
-  readonly response: string | null;
   readonly answer: string | null;
   readonly at: number | null;
   readonly ordinal: number | null;
@@ -445,12 +444,12 @@ export class ExecutionJournal implements BridgeJournal {
         call_key: string;
         label: string;
         state: string;
-        response: string | null;
+        missing: number;
         answer: string | null;
         journaled_at: number | null;
         journal_order: number | null;
       }>(
-        `SELECT seq, call_key, label, state, response, answer, journaled_at, journal_order
+        `SELECT seq, call_key, label, state, response IS NULL AS missing, answer, journaled_at, journal_order
          FROM workspace_runtime_journal
          WHERE backend = ? AND execution_id = ? ORDER BY seq`,
         backend,
@@ -460,9 +459,8 @@ export class ExecutionJournal implements BridgeJournal {
         seq: Number(row.seq),
         key: row.call_key,
         label: row.label,
-        state: journalState(row.state, row.response),
-        // An empty response marks one stored in chunks.
-        response: row.response === "" ? this.#chunkedResponse(Number(row.seq)) : row.response,
+        // Only the index is kept: a response is read when its call replays.
+        state: journalState(row.state, Number(row.missing) === 1),
         answer: row.answer,
         at: row.journaled_at === null ? null : Number(row.journaled_at),
         ordinal: row.journal_order === null ? null : Number(row.journal_order),
@@ -506,6 +504,18 @@ export class ExecutionJournal implements BridgeJournal {
       position as number,
       JSON.stringify(events),
     );
+  }
+
+  #responseOf(seq: number): string {
+    const row = this.#db.one<{ response: string | null }>(
+      `SELECT response FROM workspace_runtime_journal
+       WHERE backend = ? AND execution_id = ? AND seq = ?`,
+      this.#backend,
+      this.#id,
+      seq,
+    );
+    // An empty response marks one stored in chunks.
+    return row?.response === "" ? this.#chunkedResponse(seq) : (row?.response ?? "null");
   }
 
   #chunkedResponse(seq: number): string {
@@ -560,7 +570,7 @@ export class ExecutionJournal implements BridgeJournal {
         this.#unanswered -= 1;
         return {
           kind: "replay",
-          response: decodeValue(entry.response ?? "null") as BridgeResponse,
+          response: decodeValue(this.#responseOf(entry.seq)) as BridgeResponse,
           at: entry.at ?? 0,
           ordinal: entry.ordinal ?? 0,
         };
@@ -754,8 +764,8 @@ function cyrb53(text: string, seed: number): string {
   return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36).padStart(11, "0");
 }
 
-function journalState(state: string, response: string | null): JournalEntry["state"] {
-  if (state === "applied") return response === null ? "executing" : "applied";
+function journalState(state: string, missing: boolean): JournalEntry["state"] {
+  if (state === "applied") return missing ? "executing" : "applied";
   return state === "waiting" || state === "answered" ? state : "executing";
 }
 
