@@ -1,11 +1,12 @@
 # Changesets-driven release. A green CI run on main either opens/updates the
-# Version Packages PR, or publishes the release after that PR merges.
+# release PR, titled "Release v<version>", or publishes the release after that
+# PR merges.
 #
 # Version PR path:
 #   - contributors commit `.changeset/*.md` files;
 #   - `.github/changeset-version.mjs` applies the pending versions;
 #   - create-pull-request commits those changes to the `release` branch;
-#   - the Version Packages PR includes package versions, changelogs, lockfile
+#   - the release PR includes package versions, changelogs, lockfile
 #     updates, remote-exec's Cargo version, and the Dockerfile/docs pins for
 #     the computerd and remote-exec images;
 #   - this workflow dispatches CI on `release`, which publishes the package
@@ -115,7 +116,14 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node .github/changeset-version.mjs
 
-      - name: Build the Version Packages PR body
+      # Every published package is in one changesets `fixed` group, so they
+      # share a version and @cloudflare/computer's version names the release.
+      - name: Read the release version
+        id: release-version
+        if: steps.pending-changesets.outputs.present == 'true'
+        run: echo "version=$(jq -r .version packages/computer/package.json)" >> "$GITHUB_OUTPUT"
+
+      - name: Build the release PR body
         if: steps.pending-changesets.outputs.present == 'true'
         run: |
           trap 'rm -f .changeset/release-status.json' EXIT
@@ -124,22 +132,22 @@ jobs:
             "$RUNNER_TEMP/changeset-pr-body.md"
 
       # changesets/action fixes its branch name to changeset-release/<base>.
-      # Use create-pull-request so the stable Version Packages branch is the
+      # Use create-pull-request so the stable release PR branch is the
       # shorter `release` name.
-      - name: Create or update the Version Packages PR
+      - name: Create or update the release PR
         id: version-pr
         if: steps.pending-changesets.outputs.present == 'true'
         uses: peter-evans/create-pull-request@v8
         with:
           branch: release
           base: main
-          commit-message: Version Packages
+          commit-message: Release v${{ steps.release-version.outputs.version }}
           committer: github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>
           author: github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>
-          title: Version Packages
+          title: Release v${{ steps.release-version.outputs.version }}
           body-path: ${{ runner.temp }}/changeset-pr-body.md
 
-      - name: Close the old Version Packages PR
+      - name: Close the old release PR
         if: steps.version-pr.outputs.pull-request-number
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -154,7 +162,7 @@ jobs:
           fi
 
       # The following Docker setup is only needed on the publish path. The
-      # Version Packages PR path should not need registry credentials.
+      # release PR path should not need registry credentials.
       # The remote-exec image is multi-platform; its stages only COPY, so
       # buildx needs no emulation.
       - name: Set up buildx
