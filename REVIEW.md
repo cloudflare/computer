@@ -6,10 +6,10 @@
 
 - Give evidence: the file and line, and the order of events that makes it fail. "This could race" without a sequence is not a finding.
 - Skip what CI already checks: formatting, lint, types, `sherif`, and the tests it runs.
-- Report every failure from the list below that you can show. Report at most five minor findings, and leave out style preferences.
+- Report every defect you can show, listed below or not. The lists say where to look hardest; they are not the whole job. A serious bug, such as a plain logic error, data loss by a new route or a security hole, is never minor and never capped. Report at most five minor findings, and leave out style preferences.
 - Don't hold code to the design in [`docs/`](docs/README.md), which looks ahead and differs from `main` on purpose. The exception is the RPC contract in [`docs/08_capnweb_interface.md`](docs/08_capnweb_interface.md): flag it, like a README, when it says something false about the code.
 
-## What failure means here
+## Where this project has failed before
 
 Each of these has shipped as a bug and been fixed. Look hardest for them.
 
@@ -28,6 +28,16 @@ Each of these has shipped as a bug and been fixed. Look hardest for them.
 **Bytes treated as text.** File content is bytes. Decoding and re-encoding it double-encoded non-ASCII files ([#286](https://github.com/cloudflare/computer/issues/286)).
 
 **A host and a container that disagree.** `@cloudflare/computer`, the `computerd` image and the `remote-exec` binary ship together. Flag a wire or protocol change that an older peer would misread without an error ([#62](https://github.com/cloudflare/computer/issues/62)), and a runtime file missing from the published package ([#106](https://github.com/cloudflare/computer/issues/106)).
+
+## Security
+
+Look hard for these too:
+
+- A path from agent code or a container escaping its workspace, backend or mount root, including by symbolic link, `..` or `git -C`.
+- A write bypassing a read-only backend or mount, such as through sync, pull or a link.
+- Secrets leaking into command environments ([#110](https://github.com/cloudflare/computer/pull/110)), `.git/config` ([#346](https://github.com/cloudflare/computer/pull/346)), model context, workspace files or logs.
+- Callers gaining unearned authority, like network access or root ([#376](https://github.com/cloudflare/computer/pull/376)).
+- One session reaching another's data.
 
 ## Also worth flagging
 
