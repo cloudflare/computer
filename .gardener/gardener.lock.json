@@ -550,7 +550,7 @@
     },
     "pr-review-fix": {
       "source": "tasks/pr-review-fix/TASK.md",
-      "bundleHash": "193dbb909d8e87d11edf3ca59dc4aa53080d5ea8fa95f762c4d202ceeef1d883",
+      "bundleHash": "c5b3f381db534d9b45e355b01c6c7c2b5524b8cd4ac1ff31131fc3dcc6d2d0e9",
       "workflow": ".github/workflows/gardener-pr-review-fix.yml",
       "bundle": {
         "schemaVersion": "gardener.task-bundle/v1",
@@ -601,7 +601,7 @@
           "outputTokens": 200000,
           "maxEffectOperations": 40
         },
-        "model": "anthropic/claude-opus-5-5"
+        "model": "anthropic/claude-opus-5-6"
       },
       "deployment": {
         "schemaVersion": "gardener.github-actions-task-plan/v1",
@@ -657,7 +657,7 @@
     },
     "resolved-check": {
       "source": "tasks/resolved-check/TASK.md",
-      "bundleHash": "4a01555786dfe9fc6460879608b0f062af3ed3ed61829798109fe23bb2841038",
+      "bundleHash": "0b57c236e1d3896df80d988195bc0c9d6401067799c5269c5d22b19f0cf86d49",
       "workflow": ".github/workflows/gardener-resolved-check.yml",
       "bundle": {
         "schemaVersion": "gardener.task-bundle/v1",
@@ -698,7 +698,7 @@
           "maxEffectOperations": 20,
           "runs": "15/day"
         },
-        "model": "anthropic/claude-opus-5-5"
+        "model": "anthropic/claude-opus-5-6"
       },
       "deployment": {
         "schemaVersion": "gardener.github-actions-task-plan/v1",

@@ -8,7 +8,7 @@ description: >-
   describe, and closes them with the evidence. Run it by hand with a
   `backdate` prompt to check older issues against everything that has changed
   since they were opened.
-model: anthropic/claude-opus-5-5
+model: anthropic/claude-opus-5-6
 trigger:
   event: github.schedule
   cron: "0 7 * * 1-5"

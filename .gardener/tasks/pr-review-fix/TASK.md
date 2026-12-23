@@ -3,7 +3,7 @@ schema: gardener.task/v1
 id: pr-review-fix
 name: Pull request review fix
 description: Fixes review feedback on pull requests Gardener opened, one round per review.
-model: anthropic/claude-opus-5-5
+model: anthropic/claude-opus-5-6
 checkout: pull-request-head
 trigger:
   event: github.pull_request_review.submitted
