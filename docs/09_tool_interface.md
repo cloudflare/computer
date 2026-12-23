@@ -182,7 +182,7 @@ createAITools({
 | Option | Default | Notes |
 | --- | --- | --- |
 | `workspace` | required | A `Workspace` or structural equivalent. |
-| `readonly` | `false` | Omit `write`, `edit`, `delete`, `exec`, and `publish`. Search remains available. |
+| `readonly` | `false` | Omit `write`, `edit`, `delete`, and `publish`, and offer `exec` only on backends that can't change the Workspace. Search remains available. |
 | `root` | none | Confine the file tools and `publish` to one directory. See [Root](#root). |
 | `assets` | `true` | Set to `false` to omit `publish`. |
 | `read` | default caps | Options passed to `createReadTool`. |
@@ -422,7 +422,7 @@ A host can also reattach the tool to a detached run. When the call repeats, have
 
 If your host always reattaches on the same tool call and keeps the model's call open until the run finishes, pass `detach: { reattach: "same-call" }`. Detaching works the same way, including `afterMs`. Because the model never sees an early reply, the tool leaves detaching out of its description and writes the reply's `note` for the host instead. The tool detaches with `detachExec()`'s `keepUntilAttached` option so the backend keeps a run that ends while detached until the call returns. Repeating the call then gets the run's result as if the tool had read it live. To save full output to a file as on a live read, have your host's `getExec()` forward the `output` option that the tool passes to `exec()`. `onDetachedExit` still receives the exit so the host knows to repeat the call. [`examples/codemode`](../examples/codemode/README.md#making-the-same-tool-call-again) shows a host that does this.
 
-Wire this tool carefully: it executes arbitrary shell commands inside the configured backend. Treat its output as untrusted text when including it in later model input. Pass `exec: { backends: {} }` or `readonly: true` when command execution is not part of the agent's job, and list backends explicitly when the Workspace has one the model should not use directly.
+Wire this tool carefully: it executes arbitrary shell commands inside the configured backend. Treat its output as untrusted text when including it in later model input. Pass `exec: { backends: {} }` when command execution is not part of the agent's job, and list backends explicitly when the Workspace has one the model should not use directly. A `readonly: true` set offers `exec` only on backends whose `runtime.backends()` entry has `access: "read"`, such as a `CodemodeBackend` built with `access: "read"`, whose code can read the Workspace but not change it; with none, it has no `exec`. Its `exec` saves nothing either: long output and large return values come back cut, with no file, because the runtime writes those files from the host, past the backend's guard. `createExecTool({ saveOutput: false })` does the same for any exec tool. A read-only set keeps `exec.detach` only if a backend it kept can detach.
 
 ## `publish`
 
