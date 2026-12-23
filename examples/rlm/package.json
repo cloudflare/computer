@@ -5,13 +5,13 @@
   "type": "module",
   "description": "A long-context RLM example built with Cloudflare Computer and generated JavaScript.",
   "scripts": {
-    "dev": "vite",
-    "build": "tsc -b && vite build && node scripts/sanitize-build.mjs",
+    "dev": "cf dev",
+    "build": "tsc -b && cf build && node scripts/sanitize-build.mjs",
     "test": "vitest run",
     "typecheck": "tsc -b --pretty false",
     "preview": "npm run build && vite preview",
-    "deploy": "npm run build && wrangler deploy",
-    "build:types": "wrangler types --env-file=.dev.vars.example"
+    "deploy": "npm run build && cf deploy --prebuilt",
+    "build:types": "cf workers types"
   },
   "dependencies": {
     "@cloudflare/ai-chat": "^0.12.2",
@@ -25,13 +25,13 @@
     "zod": "^4.6.6"
   },
   "devDependencies": {
-    "@cloudflare/vite-plugin": "^1.68.0",
+    "@cloudflare/vite-plugin": "^2.1.0",
     "@types/react": "^19.2.14",
     "@types/react-dom": "^19.2.3",
     "@vitejs/plugin-react": "^6.0.1",
+    "cf": "^1.1.0",
     "typescript": "^6.0.3",
     "vite": "^8.3.4",
-    "vitest": "^4.1.12",
-    "wrangler": "^4.148.0"
+    "vitest": "^4.1.12"
   }
 }
