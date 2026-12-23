@@ -140,8 +140,10 @@ The prompt asks which bump the change warrants — patch, minor, or
 major — and for a one-line summary. It writes a small markdown file
 under `.changeset/`. Commit that file with your change. The summary
 becomes a line in the changelog, so write it for someone reading the
-release notes months from now, not for your reviewer today. A change
-that touches only tests, CI, docs, or an example needs no changeset.
+release notes months from now, not for your reviewer today. Keep it to
+that one line. When the docs say more, link to them, and put longer
+upgrade steps there rather than in the changeset. A change that touches
+only tests, CI, docs, or an example needs no changeset.
 
 Once your pull request merges to `main`, the release workflow takes
 over in two steps:
