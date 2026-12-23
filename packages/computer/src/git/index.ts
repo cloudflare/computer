@@ -411,6 +411,7 @@ export function createGitClient({
           fs: await fs(),
           git: await loadGit<IsomorphicGitClient>(),
           http: await loadHttp(),
+          fetch: fetcher ?? globalThis.fetch,
           cache,
         });
       },
