@@ -525,7 +525,8 @@ function statusKiB(pid: number, field: "VmRSS" | "VmHWM"): number {
 export function workerdMemory(action: "reset" | "peak"): Record<string, unknown> {
   if (process.platform !== "linux") return { supported: false };
   const pids = workerdProcesses();
-  if (pids.length === 0) return { supported: false };
+  // On Linux this should always find workerd: fail rather than skip the bound.
+  if (pids.length === 0) throw new Error("found no workerd process to measure");
   if (action === "reset") {
     // Writing 5 to clear_refs resets VmHWM to the current VmRSS.
     for (const pid of pids) writeFileSync(`/proc/${pid}/clear_refs`, "5");

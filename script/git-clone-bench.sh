@@ -81,6 +81,16 @@ link_dependencies() {
     version="${base##*+}"
     name="${base%+*}"
     name="${name//+//}"
+    # A scope is linked whole from this checkout: make it a directory of
+    # links first, so the patched copy doesn't land in this checkout.
+    if [[ "$name" == */* && -L "$dir/node_modules/${name%%/*}" ]]; then
+      local scope="${name%%/*}"
+      rm "$dir/node_modules/$scope"
+      mkdir "$dir/node_modules/$scope"
+      for entry in "$ROOT/node_modules/$scope"/*; do
+        ln -s "$entry" "$dir/node_modules/$scope/$(basename "$entry")"
+      done
+    fi
     rm -rf "${dir:?}/node_modules/$name"
     mkdir -p "$dir/node_modules/$name"
     (cd "$work" && npm pack --silent "$name@$version" >/dev/null)
