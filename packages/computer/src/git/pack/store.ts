@@ -658,6 +658,13 @@ export async function storePack(options: StorePackOptions): Promise<StoredPack> 
           onProgress?.({ phase: "Resolving deltas", loaded: resolvedDeltas, total: deltas });
           stack.push(child);
         }
+        // Its deltas are rebuilt: drop its scratch copy rather than keep
+        // one of every large base on disk. Writing rebuilds it if needed.
+        const copy = scratch.get(index);
+        if (copy !== undefined && kinds[index] !== EXTERNAL) {
+          scratch.delete(index);
+          await files.remove(copy);
+        }
       }
     };
     for (let root = 0; root < count; root++) {
