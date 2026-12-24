@@ -12,12 +12,19 @@
 // none, and the CLI dispatcher rejects ssh:// URLs at the
 // argument-parsing boundary.
 
+import { gitdirOf } from "./clone";
 import {
   GitError,
   isNotARepositoryCause,
   MissingIdentityError,
   NotARepositoryError,
 } from "./errors";
+import type { GitHttpClient } from "./http";
+import { CHECKOUT_BATCH, checkoutLargeBlobs, type TreeReader } from "./pack/checkout";
+import { interceptPack } from "./pack/fetch";
+import type { PackFiles } from "./pack/files";
+import { largeBlobsOnDisk } from "./pack/local";
+import { DEFAULT_LARGE_OBJECT_SIZE } from "./pack/store";
 
 /** Shape isomorphic-git accepts for HTTP basic / bearer auth. */
 export interface GitAuth {
@@ -50,7 +57,26 @@ export interface PushResult {
 }
 
 /** isomorphic-git subset used by the network family. */
-export interface IsomorphicGitNetworkClient {
+export interface IsomorphicGitNetworkClient extends Partial<TreeReader> {
+  currentBranch?(args: { fs: object; dir: string }): Promise<string | undefined>;
+  writeRef?(args: {
+    fs: object;
+    dir: string;
+    ref: string;
+    value: string;
+    force?: boolean;
+  }): Promise<void>;
+  checkout?(args: {
+    fs: object;
+    dir: string;
+    ref: string;
+    remote?: string;
+    onProgress?: ProgressCallback;
+    dryRun?: boolean;
+    nonBlocking?: boolean;
+    batchSize?: number;
+    cache?: object;
+  }): Promise<void>;
   fetch(args: {
     fs: object;
     http: object;
@@ -68,7 +94,11 @@ export interface IsomorphicGitNetworkClient {
     onProgress?: ProgressCallback;
     onMessage?: MessageCallback;
     cache?: object;
-  }): Promise<{ defaultBranch: string | null; fetchHead: string | null }>;
+  }): Promise<{
+    defaultBranch: string | null;
+    fetchHead: string | null;
+    fetchHeadDescription?: string | null;
+  }>;
   push(args: {
     fs: object;
     http: object;
@@ -169,7 +199,14 @@ export interface GitFetchOptions {
   onMessage?: MessageCallback;
 }
 
-export interface FetchWithDeps extends GitFetchOptions {
+/** What fetch and pull need to stream the pack. See `CloneWithDeps`. */
+export interface StreamingDeps {
+  files?: PackFiles;
+  largeObjectSize?: number;
+  packSize?: number;
+}
+
+export interface FetchWithDeps extends GitFetchOptions, StreamingDeps {
   git: IsomorphicGitNetworkClient;
   fs: object;
   http: object;
@@ -186,7 +223,13 @@ export async function fetchWith(opts: FetchWithDeps): Promise<FetchResult> {
   try {
     return await opts.git.fetch({
       fs: opts.fs,
-      http: opts.http,
+      http: opts.files
+        ? interceptPack(opts.http as GitHttpClient, {
+            ...opts,
+            files: opts.files,
+            gitdir: gitdirOf(dir),
+          }).http
+        : opts.http,
       dir,
       url: opts.url,
       remote: opts.remote,
@@ -287,7 +330,7 @@ export interface GitPullOptions {
   env?: Record<string, string>;
 }
 
-export interface PullWithDeps extends GitPullOptions {
+export interface PullWithDeps extends GitPullOptions, StreamingDeps {
   git: IsomorphicGitNetworkClient;
   fs: object;
   http: object;
@@ -314,6 +357,7 @@ export async function pullWith(opts: PullWithDeps): Promise<void> {
       opts.defaultIdentity,
     ) ?? author;
   try {
+    if (opts.files && (await streamingPull(opts, opts.files, dir, author, committer))) return;
     await opts.git.pull({
       fs: opts.fs,
       http: opts.http,
@@ -346,6 +390,95 @@ export async function pullWith(opts: PullWithDeps): Promise<void> {
     }
     throw new GitError("EPULLFAIL", `git pull failed: ${errorMessage(cause)}`, { cause });
   }
+}
+
+/**
+ * isomorphic-git's pull (fetch, merge, check out), with the large files
+ * written by streaming between the merge and the checkout. Returns
+ * false, having done nothing, when the client lacks what it needs.
+ */
+async function streamingPull(
+  opts: PullWithDeps,
+  files: PackFiles,
+  dir: string,
+  author: { name: string; email: string } | undefined,
+  committer: { name: string; email: string } | undefined,
+): Promise<boolean> {
+  const { git, fs, cache } = opts;
+  const { currentBranch, checkout, resolveRef, readTree, writeRef } = git;
+  if (!currentBranch || !checkout || !resolveRef || !readTree || !writeRef) return false;
+  const ref = opts.ref ?? (await currentBranch({ fs, dir })) ?? undefined;
+  if (!ref) return false;
+  const before = await resolveRef({ fs, dir, ref }).catch(() => undefined);
+  const gitdir = gitdirOf(dir);
+  const { fetchHead, fetchHeadDescription } = await git.fetch({
+    fs,
+    http: interceptPack(opts.http as GitHttpClient, { ...opts, files, gitdir }).http,
+    dir,
+    url: opts.url,
+    remote: opts.remote,
+    ref,
+    remoteRef: opts.remoteRef,
+    singleBranch: opts.singleBranch,
+    headers: opts.headers,
+    onAuth: opts.onAuth,
+    onProgress: opts.onProgress,
+    onMessage: opts.onMessage,
+    cache,
+  });
+  await git.merge({
+    fs,
+    dir,
+    ours: ref,
+    theirs: fetchHead ?? "",
+    fastForward: opts.fastForward,
+    fastForwardOnly: opts.fastForwardOnly,
+    message: `Merge ${fetchHeadDescription ?? fetchHead}`,
+    author,
+    committer,
+    cache,
+  });
+  try {
+    const large = await largeBlobsOnDisk(
+      files,
+      gitdir,
+      opts.largeObjectSize ?? DEFAULT_LARGE_OBJECT_SIZE,
+    );
+    if (large.size > 0 && before !== undefined) {
+      await checkout({ fs, dir, ref, remote: opts.remote, dryRun: true, cache });
+      await checkoutLargeBlobs({
+        git: { resolveRef, readTree },
+        fs: fs as { promises: object },
+        files,
+        dir,
+        gitdir,
+        ref,
+        large,
+        largeObjectSize: opts.largeObjectSize,
+        cache,
+        before,
+      });
+    }
+    await checkout({
+      fs,
+      dir,
+      ref,
+      remote: opts.remote,
+      onProgress: opts.onProgress,
+      nonBlocking: true,
+      batchSize: CHECKOUT_BATCH,
+      cache,
+    });
+  } catch (error) {
+    // As Git does when a merge's checkout is refused, leave the branch
+    // where it was, so the next pull merges and checks out again.
+    if (before !== undefined) {
+      const branch = ref.startsWith("refs/") ? ref : `refs/heads/${ref}`;
+      await writeRef({ fs, dir, ref: branch, value: before, force: true });
+    }
+    throw error;
+  }
+  return true;
 }
 
 // ---------------------------------------------------------------

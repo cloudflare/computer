@@ -1,3 +1,7 @@
+import { writeFileSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   applyChanges,
   applyChangesSync,
@@ -10,7 +14,10 @@ import {
   writePushCursor,
 } from "@cloudflare/dofs";
 import { SQLiteTestStorage } from "@cloudflare/dofs/testing";
+
 import { describe, expect, it, vi } from "vitest";
+
+import { run, uploadPack } from "../../tests/utilities/git-upload-pack";
 
 import { WorkspaceFsAdapter } from "../backends/worker-shell/adapter";
 import { createGitClient } from "../git/index";
@@ -467,6 +474,47 @@ describe("read-write passthrough mounts", () => {
       expect.objectContaining({ path: `${ROOT}/sync.md`, reason: "mount-error" }),
     ]);
     expect(mount.files.has("sync.md")).toBe(false);
+  });
+
+  it("lets git pull into a repository in the root", async () => {
+    const source = await mkdtemp(join(tmpdir(), "computer-passthrough-pull-"));
+    try {
+      run(source, "init", "-q", "-b", "main");
+      writeFileSync(join(source, "a.md"), "one\n");
+      run(source, "add", "-A");
+      run(source, "commit", "-q", "-m", "one");
+      const upstream = uploadPack(source);
+      const fetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const body = init?.body
+          ? [new Uint8Array(await new Response(init.body).arrayBuffer())]
+          : undefined;
+        const response = await upstream.request({
+          url: String(input),
+          method: init?.method,
+          body,
+        });
+        const parts: Uint8Array[] = [];
+        for await (const part of response.body ?? []) parts.push(part);
+        return new Response(Buffer.concat(parts), { status: response.statusCode });
+      }) as typeof fetch;
+      const mount = writableMount();
+      const ws = new Workspace({
+        storage: new SQLiteTestStorage(),
+        mounts: { "/repo": mount },
+        git: createGitClient({ fetch: fetcher }),
+        defaultGitIdentity: { name: "Test", email: "test@example.com" },
+      });
+      await ws.git.clone({ url: "https://example.test/source.git", dir: "/repo" });
+      writeFileSync(join(source, "b.md"), "two\n");
+      run(source, "add", "-A");
+      run(source, "commit", "-q", "-m", "two");
+
+      await ws.git.pull({ dir: "/repo", ref: "main" });
+
+      expect(await ws.fs.readFile("/repo/b.md", "utf8")).toBe("two\n");
+    } finally {
+      await rm(source, { recursive: true, force: true });
+    }
   });
 
   it("lets git write a repository into the root", async () => {
