@@ -450,11 +450,14 @@ async function streamingPull(
   // refused or cut short, a retry finds HEAD already at the target: the
   // commit kept here until the checkout finishes is the true baseline.
   const baseFile = `${gitdir}/${PULL_BASE}`;
-  const pending = opts.files ? await readPullBase(opts.files, baseFile) : undefined;
+  // Written whole, as isomorphic-git writes its own files, so a
+  // passthrough mount takes it. Only an optimisation for a retry: a
+  // pull carries on without it.
+  const marker = (fs as { promises: MarkerFs }).promises;
+  const pending = await readPullBase(marker, baseFile);
   const before = pending ?? head;
   if (opts.files && head !== undefined && pending === undefined) {
-    await opts.files.create(baseFile);
-    await opts.files.write(baseFile, new TextEncoder().encode(`${head}\n`), 0);
+    await marker.writeFile(baseFile, `${head}\n`).catch(() => undefined);
   }
   const intercepted = streaming(opts, gitdir);
   const { fetchHead, fetchHeadDescription } = await git.fetch({
@@ -520,16 +523,22 @@ async function streamingPull(
     batchSize: CHECKOUT_BATCH,
     cache,
   });
-  if (opts.files) await opts.files.remove(baseFile).catch(() => undefined);
+  await marker.unlink(baseFile).catch(() => undefined);
   return true;
 }
 
 /** Under the Git directory while a pull's checkout is unfinished: the commit it started from. */
 const PULL_BASE = "COMPUTER_PULL_BASE";
 
-async function readPullBase(files: PackFiles, path: string): Promise<string | undefined> {
+interface MarkerFs {
+  readFile(path: string, options: { encoding: "utf8" }): Promise<string>;
+  writeFile(path: string, data: string): Promise<void>;
+  unlink(path: string): Promise<void>;
+}
+
+async function readPullBase(fs: MarkerFs, path: string): Promise<string | undefined> {
   try {
-    const text = new TextDecoder().decode(await files.read(path, 0, 64)).trim();
+    const text = (await fs.readFile(path, { encoding: "utf8" })).trim();
     return /^[0-9a-f]{40}$/.test(text) ? text : undefined;
   } catch {
     return undefined;
