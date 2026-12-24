@@ -628,7 +628,9 @@ missing. Ask for a shallow clone when the history genuinely is not needed.
 
 Clone streams the fetched pack to the workspace and indexes it
 from there, so its memory doesn't grow with the size of the pack
-or of the files in it.
+or of the files in it. It still grows with the number of objects,
+by a few dozen bytes each for the index, and holds the largest
+ordinary object and up to about 8 MiB of cached objects at once.
 Blobs over 8 MiB are stored in packs of their own, one each,
 and written to the working tree a piece at a time. Everything
 else goes in packs of about 8 MiB, so later
