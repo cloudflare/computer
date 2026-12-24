@@ -9,9 +9,9 @@ import { join } from "node:path";
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
+import { promiseFiles } from "../../../tests/utilities/promise-files";
 import type { GitHttpClient } from "../http";
 import { interceptPack } from "./fetch";
-import { promiseFiles } from "./files";
 
 const ENV = {
   ...process.env,
@@ -182,18 +182,6 @@ describe("interceptPack", () => {
 
     expect(await readAll(result.body)).toEqual(response);
     expect(intercepted.stored()).toBeUndefined();
-  });
-
-  it("streams a fetch through a proxy that carries the remote in its query", async () => {
-    const response = Buffer.concat([pkt("NAK\n"), ...sideband(1, pack), Buffer.from("0000")]);
-    const intercepted = interceptPack(answering(response), { files, gitdir: freshGitdir() });
-
-    await intercepted.http.request({
-      url: `https://proxy.test/?url=${encodeURIComponent(FETCH.url)}`,
-      method: "POST",
-    });
-
-    expect(intercepted.stored()?.packs).toHaveLength(1);
   });
 
   it("asks for no thin pack when it leaves the fetch to isomorphic-git", async () => {

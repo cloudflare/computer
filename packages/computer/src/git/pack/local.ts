@@ -27,21 +27,18 @@ import {
 import { inflateStreaming, inflateWhole } from "./inflate";
 import type { LargeBlob } from "./store";
 
-/** An object read from the repository. */
 export interface LocalObject {
   type: number;
   size: number;
-  /** The object, when it is no larger than `largeObjectSize`. */
+  /** Up to `largeObjectSize`, the object. */
   bytes?: Uint8Array;
-  /** A scratch file holding the object, when it is larger. */
+  /** Over `largeObjectSize`, a scratch file holding it. */
   file?: FileReader;
 }
 
 export interface LocalObjectsOptions {
   files: PackFiles;
-  /** The repository's `.git` directory. */
   gitdir: string;
-  /** Objects larger than this go to scratch files rather than memory. */
   largeObjectSize: number;
 }
 
@@ -63,7 +60,6 @@ interface Sink {
   discard(): Promise<void>;
 }
 
-/** Hands an object's bytes on as they come. */
 class StreamSink implements Sink {
   readonly #onData: (bytes: Uint8Array) => void | Promise<void>;
   type = 0;
@@ -89,7 +85,6 @@ class StreamSink implements Sink {
   async discard(): Promise<void> {}
 }
 
-/** Collects an object's bytes, in memory or in a scratch file by size. */
 class ObjectSink implements Sink {
   readonly #limit: number;
   readonly #files: PackFiles;
@@ -132,7 +127,6 @@ class ObjectSink implements Sink {
     };
   }
 
-  /** Remove the scratch file, if there is one. */
   async discard(): Promise<void> {
     if (this.#writer) await this.#files.remove(this.#scratch).catch(() => undefined);
   }
@@ -150,7 +144,6 @@ export class LocalObjects {
     this.#limit = options.largeObjectSize;
   }
 
-  /** Read the object `oid`, or undefined if the repository lacks it. */
   async read(oid: string): Promise<LocalObject | undefined> {
     const loose = await this.#readLoose(oid);
     if (loose !== undefined) return loose;
@@ -161,7 +154,6 @@ export class LocalObjects {
     return undefined;
   }
 
-  /** Stream the object whose entry is at `offset` in `pack`, a piece at a time. */
   async stream(
     pack: string,
     offset: number,
@@ -172,8 +164,7 @@ export class LocalObjects {
     await this.#readPacked(found, offset, new StreamSink(onData));
   }
 
-  /** Remove an object's scratch file, if it has one. */
-  async release(object: LocalObject): Promise<void> {
+  async #release(object: LocalObject): Promise<void> {
     if (object.file) await this.#files.remove(object.file.path).catch(() => undefined);
   }
 
@@ -195,7 +186,7 @@ export class LocalObjects {
     }
     const reader = new FileReader(this.#files, path, size);
     const sink = this.#sink();
-    // The object's header, "<type> <size>\0", comes first.
+    // A loose object inflates to "<type> <size>\0" and the object.
     let header: number[] | undefined = [];
     try {
       await inflateStreaming(reader, 0, async (bytes) => {
@@ -256,7 +247,6 @@ export class LocalObjects {
     return this.#packs;
   }
 
-  /** The offset of `oid` in `pack`, found by binary search of its index. */
   async #find(pack: PackIndexFile, oid: string): Promise<number | undefined> {
     const target = Buffer.from(oid, "hex");
     const first = target[0];
@@ -345,7 +335,7 @@ export class LocalObjects {
         }
         return await sink.finish();
       } finally {
-        await this.release(base);
+        await this.#release(base);
       }
     } catch (error) {
       await sink.discard();
@@ -354,35 +344,39 @@ export class LocalObjects {
   }
 }
 
-/** Ranged reads of an object, from memory or its scratch file. */
-export function readerOf(
-  object: LocalObject,
-): (position: number, length: number) => Promise<Uint8Array> {
+function readerOf(object: LocalObject): (position: number, length: number) => Promise<Uint8Array> {
   const { bytes, file } = object;
   if (bytes) return async (position, length) => bytes.subarray(position, position + length);
   if (file) return (position, length) => file.read(position, length);
   throw new Error("object has no content");
 }
 
-/**
- * The large blobs in the repository's large-object packs (see
- * ./store.ts), by object ID: the packs whose first entry is a whole
- * blob over `largeObjectSize`. A pull after a separate fetch finds what
- * to stream here.
- */
-export async function largeBlobsOnDisk(
+/** A large-object pack (see ./store.ts), as its index and entries describe it. */
+export interface LargeObjectPack {
+  pack: string;
+  size: number;
+  /** Where its whole first blob's entry ends. */
+  wholeEnd: number;
+  /** Whether it holds only blobs, as the packs ./store.ts writes do. */
+  onlyBlobs: boolean;
+  /** Every entry; `size` is a blob's, rebuilt. */
+  entries: { oid: Uint8Array; crc: number; offset: number; size?: number }[];
+}
+
+/** The repository's large-object packs: those whose first entry is a blob over `largeObjectSize`. */
+export async function largeObjectPacks(
   files: PackFiles,
   gitdir: string,
   largeObjectSize: number,
-): Promise<Map<string, LargeBlob>> {
+): Promise<LargeObjectPack[]> {
   const dir = `${gitdir}/objects/pack`;
-  const found = new Map<string, LargeBlob>();
   let names: string[];
   try {
     names = await files.list(dir);
   } catch {
-    return found;
+    return [];
   }
+  const found: LargeObjectPack[] = [];
   for (const name of names) {
     if (!/^pack-[0-9a-f]+\.idx$/.test(name)) continue;
     const pack = `${dir}/${name.replace(/\.idx$/, ".pack")}`;
@@ -398,27 +392,60 @@ export async function largeBlobsOnDisk(
     if (u32(index, 0) !== 0xff744f63 || u32(index, 4) !== 2) continue;
     const count = u32(index, 8 + 255 * 4);
     const oidsAt = 8 + 1024;
-    const offsetsAt = oidsAt + count * 24;
+    const crcsAt = oidsAt + count * 20;
+    const offsetsAt = crcsAt + count * 4;
+    const size = await files.size(pack);
+    const entries: LargeObjectPack["entries"] = [];
+    let onlyBlobs = true;
     for (let at = 0; at < count; at++) {
-      const offset = u32(index, offsetsAt + at * 4);
-      if (offset & 0x80000000) continue;
-      const head = await files.read(pack, offset, 1024);
+      let offset = u32(index, offsetsAt + at * 4);
+      if (offset & 0x80000000) {
+        const wide = oidsAt + count * 28 + (offset & 0x7fffffff) * 8;
+        offset = u32(index, wide) * 2 ** 32 + u32(index, wide + 4);
+      }
+      const head = await files.read(pack, offset, Math.min(1024, size - offset));
       const entry = parseEntryHeader(head, offset);
-      let size = entry.size;
-      if (entry.kind === REF_DELTA) {
+      let blobSize: number | undefined;
+      if (entry.kind === BLOB) {
+        blobSize = entry.size;
+      } else if (entry.kind === REF_DELTA) {
         // A delta starts with its result's size: inflate just that far.
         const start = inflateSync(head.subarray(entry.length), {
           finishFlush: constants.Z_SYNC_FLUSH,
         });
-        size = deltaSizes(start).resultSize;
-      } else if (entry.kind !== BLOB) {
-        continue;
+        blobSize = deltaSizes(start).resultSize;
+      } else {
+        onlyBlobs = false;
       }
-      found.set(hex(index.subarray(oidsAt + at * 20, oidsAt + at * 20 + 20)), {
-        pack,
+      entries.push({
+        oid: index.slice(oidsAt + at * 20, oidsAt + at * 20 + 20),
+        crc: u32(index, crcsAt + at * 4),
         offset,
-        size,
+        size: blobSize,
       });
+    }
+    const second = Math.min(...entries.map((entry) => entry.offset).filter((at) => at > 12));
+    found.push({
+      pack,
+      size,
+      wholeEnd: Number.isFinite(second) ? second : size - 20,
+      onlyBlobs,
+      entries,
+    });
+  }
+  return found;
+}
+
+/** The blobs in the repository's large-object packs, by object ID. */
+export async function largeBlobsOnDisk(
+  files: PackFiles,
+  gitdir: string,
+  largeObjectSize: number,
+): Promise<Map<string, LargeBlob>> {
+  const found = new Map<string, LargeBlob>();
+  for (const { pack, entries } of await largeObjectPacks(files, gitdir, largeObjectSize)) {
+    for (const { oid, offset, size } of entries) {
+      if (size !== undefined) found.set(hex(oid), { pack, offset, size });
     }
   }
   return found;

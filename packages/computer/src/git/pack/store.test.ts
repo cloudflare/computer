@@ -14,7 +14,7 @@ import { join } from "node:path";
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-import { promiseFiles } from "./files";
+import { promiseFiles } from "../../../tests/utilities/promise-files";
 import { largeBlobsOnDisk, LocalObjects } from "./local";
 import { type LargeBlob, storePack } from "./store";
 
@@ -81,13 +81,11 @@ describe("storePack", () => {
     return { gitdir: dir, path };
   }
 
-  // Every object in the source, as `cat-file --batch-check` lists it.
   function objects(gitdir: string): string {
     const list = git(gitdir, ["cat-file", "--batch-all-objects", "--batch-check"]).toString();
     return list.split("\n").sort().join("\n");
   }
 
-  // A pack of the whole history whose deltas name their base by object ID.
   function refDeltaPack(): Buffer {
     const revs = git(source, ["rev-list", "--objects", "--all"]);
     return git(source, ["pack-objects", "--stdout", "--window=50", "--depth=50"], revs);
@@ -237,7 +235,6 @@ describe("storePack", () => {
     await expect(
       storePack({ files: failing, gitdir, path, largeObjectSize: 1024, packSize: 4096 }),
     ).rejects.toThrow("disk full");
-    // Only the received pack is left, for its caller to remove.
     expect(fs.readdirSync(join(gitdir, "objects/pack"))).toEqual(["tmp_pack_received"]);
   });
 
@@ -447,8 +444,20 @@ describe("storePack", () => {
     expect(await largeBlobsOnDisk(files, gitdir, 1024)).toEqual(large);
   });
 
-  it("starts another large-object pack once one holds packSize of deltas", async () => {
-    const { gitdir, path } = target("versions-split", versionsPack());
+  it("starts another large-object pack once its deltas take as much as its whole blob", async () => {
+    const diverging = join(root, "diverging");
+    fs.mkdirSync(diverging);
+    git(diverging, ["init", "-q", "-b", "main"]);
+    const binary = noise("diverging", 64 * 1024);
+    for (let edit = 0; edit < 8; edit++) {
+      noise(`diverging ${edit}`, 24 * 1024).copy(binary, (edit % 2) * 32 * 1024);
+      fs.writeFileSync(join(diverging, "data.bin"), binary);
+      git(diverging, ["add", "-A"]);
+      git(diverging, ["commit", "-q", "-m", `edit ${edit}`]);
+    }
+    const revs = git(diverging, ["rev-list", "--objects", "--all"]);
+    const pack = git(diverging, ["pack-objects", "--stdout", "--window=50", "--depth=50"], revs);
+    const { gitdir, path } = target("diverging-store", pack);
 
     const { packs, large } = await storePack({
       files,
@@ -461,6 +470,9 @@ describe("storePack", () => {
     const largePacks = new Set([...large.values()].map((blob) => blob.pack));
     expect(largePacks.size).toBeGreaterThan(1);
     expect(largePacks.size).toBeLessThan(8);
+    for (const file of largePacks) {
+      expect(fs.statSync(file).size).toBeLessThan(3 * 64 * 1024);
+    }
     for (const file of packs) {
       git(gitdir, ["verify-pack", file.replace(/\.pack$/, ".idx")]);
     }

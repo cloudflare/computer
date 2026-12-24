@@ -8,14 +8,11 @@
 // sees nothing surprising; the workspace wrapper centralizes
 // error mapping and the cache plumbing.
 //
-// Given `files`, ranged access to the same filesystem, fetch and pull
-// stream the fetched pack to disk and index it there, as clone does
-// (./pack/fetch.ts), and pull checks out large files a piece at a time.
-//
 // SSH transport is explicitly out of scope. isomorphic-git has
 // none, and the CLI dispatcher rejects ssh:// URLs at the
 // argument-parsing boundary.
 
+import { gitdirOf } from "./clone";
 import {
   GitError,
   isNotARepositoryCause,
@@ -59,13 +56,16 @@ export interface PushResult {
   refs: Record<string, RefUpdateStatus>;
 }
 
-/**
- * isomorphic-git subset used by the network family. `currentBranch`,
- * `checkout` and the TreeReader functions are needed only for a
- * streaming pull, given `files`.
- */
+/** isomorphic-git subset used by the network family. */
 export interface IsomorphicGitNetworkClient extends Partial<TreeReader> {
   currentBranch?(args: { fs: object; dir: string }): Promise<string | undefined>;
+  writeRef?(args: {
+    fs: object;
+    dir: string;
+    ref: string;
+    value: string;
+    force?: boolean;
+  }): Promise<void>;
   checkout?(args: {
     fs: object;
     dir: string;
@@ -201,11 +201,8 @@ export interface GitFetchOptions {
 
 /** What fetch and pull need to stream the pack. See `CloneWithDeps`. */
 export interface StreamingDeps {
-  /** Ranged access to the files `fs` reaches. */
   files?: PackFiles;
-  /** Blobs larger than this are stored in packs of their own. Default 8 MiB. */
   largeObjectSize?: number;
-  /** The most bytes of objects, inflated, a pack written here holds. Default 8 MiB. */
   packSize?: number;
 }
 
@@ -214,41 +211,6 @@ export interface FetchWithDeps extends GitFetchOptions, StreamingDeps {
   fs: object;
   http: object;
   cache?: object;
-}
-
-/** The repository's Git directory: `.git`, or where a `.git` file points. */
-async function gitdirOf(files: PackFiles, dir: string): Promise<string> {
-  const root = dir.replace(/\/+$/, "");
-  const dotgit = `${root}/.git`;
-  let text: string;
-  try {
-    text = new TextDecoder().decode(await files.read(dotgit, 0, 4096));
-  } catch {
-    return dotgit;
-  }
-  const match = /^gitdir: *(.+?)\s*$/m.exec(text);
-  if (!match) return dotgit;
-  const target = match[1];
-  return target.startsWith("/") ? target : `${root}/${target}`.replace(/\/\.\//g, "/");
-}
-
-function streaming(
-  opts: StreamingDeps & {
-    http: object;
-    onProgress?: ProgressCallback;
-    onMessage?: MessageCallback;
-  },
-  gitdir: string,
-) {
-  if (!opts.files) return undefined;
-  return interceptPack(opts.http as GitHttpClient, {
-    files: opts.files,
-    gitdir,
-    largeObjectSize: opts.largeObjectSize,
-    packSize: opts.packSize,
-    onProgress: opts.onProgress,
-    onMessage: opts.onMessage,
-  });
 }
 
 export interface FetchResult {
@@ -262,7 +224,11 @@ export async function fetchWith(opts: FetchWithDeps): Promise<FetchResult> {
     return await opts.git.fetch({
       fs: opts.fs,
       http: opts.files
-        ? (streaming(opts, await gitdirOf(opts.files, dir))?.http ?? opts.http)
+        ? interceptPack(opts.http as GitHttpClient, {
+            ...opts,
+            files: opts.files,
+            gitdir: gitdirOf(dir),
+          }).http
         : opts.http,
       dir,
       url: opts.url,
@@ -391,7 +357,7 @@ export async function pullWith(opts: PullWithDeps): Promise<void> {
       opts.defaultIdentity,
     ) ?? author;
   try {
-    if (opts.files && (await streamingPull(opts, dir, author, committer))) return;
+    if (opts.files && (await streamingPull(opts, opts.files, dir, author, committer))) return;
     await opts.git.pull({
       fs: opts.fs,
       http: opts.http,
@@ -427,28 +393,27 @@ export async function pullWith(opts: PullWithDeps): Promise<void> {
 }
 
 /**
- * What isomorphic-git's pull does (fetch, merge, check out), with the
- * fetch streamed and the large files it brought written by streaming
- * before the checkout. Returns false, having done nothing, when it
- * can't: isomorphic-git's pull then reports why.
+ * isomorphic-git's pull (fetch, merge, check out), with the large files
+ * written by streaming between the merge and the checkout. Returns
+ * false, having done nothing, when the client lacks what it needs.
  */
 async function streamingPull(
   opts: PullWithDeps,
+  files: PackFiles,
   dir: string,
   author: { name: string; email: string } | undefined,
   committer: { name: string; email: string } | undefined,
 ): Promise<boolean> {
   const { git, fs, cache } = opts;
-  const { currentBranch, checkout, resolveRef, readTree } = git;
-  if (!currentBranch || !checkout || !resolveRef || !readTree) return false;
+  const { currentBranch, checkout, resolveRef, readTree, writeRef } = git;
+  if (!currentBranch || !checkout || !resolveRef || !readTree || !writeRef) return false;
   const ref = opts.ref ?? (await currentBranch({ fs, dir })) ?? undefined;
   if (!ref) return false;
-  const before = await resolveRef({ fs, dir, ref: "HEAD" }).catch(() => undefined);
-  const gitdir = opts.files ? await gitdirOf(opts.files, dir) : `${dir}/.git`;
-  const intercepted = streaming(opts, gitdir);
+  const before = await resolveRef({ fs, dir, ref }).catch(() => undefined);
+  const gitdir = gitdirOf(dir);
   const { fetchHead, fetchHeadDescription } = await git.fetch({
     fs,
-    http: intercepted?.http ?? opts.http,
+    http: interceptPack(opts.http as GitHttpClient, { ...opts, files, gitdir }).http,
     dir,
     url: opts.url,
     remote: opts.remote,
@@ -473,43 +438,46 @@ async function streamingPull(
     committer,
     cache,
   });
-  // Large files this fetch brought, and any an earlier fetch did.
-  const large = new Map([
-    ...(opts.files
-      ? await largeBlobsOnDisk(
-          opts.files,
-          gitdir,
-          opts.largeObjectSize ?? DEFAULT_LARGE_OBJECT_SIZE,
-        )
-      : []),
-    ...(intercepted?.stored()?.large ?? []),
-  ]);
-  if (opts.files && large.size > 0 && before !== undefined) {
-    // Find any conflict first, so a refused checkout writes nothing.
-    await checkout({ fs, dir, ref, remote: opts.remote, dryRun: true, cache });
-    await checkoutLargeBlobs({
-      git: { resolveRef, readTree },
-      fs: fs as { promises: object },
-      files: opts.files,
+  try {
+    const large = await largeBlobsOnDisk(
+      files,
+      gitdir,
+      opts.largeObjectSize ?? DEFAULT_LARGE_OBJECT_SIZE,
+    );
+    if (large.size > 0 && before !== undefined) {
+      await checkout({ fs, dir, ref, remote: opts.remote, dryRun: true, cache });
+      await checkoutLargeBlobs({
+        git: { resolveRef, readTree },
+        fs: fs as { promises: object },
+        files,
+        dir,
+        gitdir,
+        ref,
+        large,
+        largeObjectSize: opts.largeObjectSize,
+        cache,
+        before,
+      });
+    }
+    await checkout({
+      fs,
       dir,
-      gitdir: gitdir,
       ref,
-      large,
-      largeObjectSize: opts.largeObjectSize,
+      remote: opts.remote,
+      onProgress: opts.onProgress,
+      nonBlocking: true,
+      batchSize: CHECKOUT_BATCH,
       cache,
-      before,
     });
+  } catch (error) {
+    // As Git does when a merge's checkout is refused, leave the branch
+    // where it was, so the next pull merges and checks out again.
+    if (before !== undefined) {
+      const branch = ref.startsWith("refs/") ? ref : `refs/heads/${ref}`;
+      await writeRef({ fs, dir, ref: branch, value: before, force: true });
+    }
+    throw error;
   }
-  await checkout({
-    fs,
-    dir,
-    ref,
-    remote: opts.remote,
-    onProgress: opts.onProgress,
-    nonBlocking: true,
-    batchSize: CHECKOUT_BATCH,
-    cache,
-  });
   return true;
 }
 

@@ -29,8 +29,6 @@ import type { PackFiles } from "./pack/files";
  * The subset of `isomorphic-git`'s API consumed here. Declared
  * structurally to avoid pulling the package's `.d.ts` into this
  * package's public types, and to let tests pass plain spies.
- * `resolveRef` and `readTree` are needed only to stream large files
- * out of a clone given `files`.
  */
 export interface IsomorphicGitClient extends Partial<TreeReader> {
   clone(args: {
@@ -123,8 +121,7 @@ export interface CloneWithDeps extends GitCloneOptions {
   /**
    * Ranged access to the files `fs` reaches. Given this, the clone
    * streams the pack to disk and indexes it from there, and checks out
-   * large files a piece at a time, so its memory doesn't grow with the
-   * repository. `createGitClient` passes the workspace's.
+   * large files a piece at a time.
    */
   files?: PackFiles;
   /**
@@ -156,16 +153,9 @@ export async function cloneWith(opts: CloneWithDeps): Promise<void> {
   const depth =
     depthRaw !== undefined && depthRaw > 0 && Number.isFinite(depthRaw) ? depthRaw : undefined;
 
-  const gitdir = dir === "/" ? "/.git" : `${dir.replace(/\/+$/, "")}/.git`;
+  const gitdir = gitdirOf(dir);
   const intercepted = opts.files
-    ? interceptPack(opts.http as GitHttpClient, {
-        files: opts.files,
-        gitdir,
-        largeObjectSize: opts.largeObjectSize,
-        packSize: opts.packSize,
-        onProgress: opts.onProgress,
-        onMessage: opts.onMessage,
-      })
+    ? interceptPack(opts.http as GitHttpClient, { ...opts, files: opts.files, gitdir })
     : undefined;
 
   await opts.git.clone({
@@ -195,9 +185,6 @@ export async function cloneWith(opts: CloneWithDeps): Promise<void> {
   // symbolic HEAD when the checkout ref expands to `refs/heads/*`.
   // `noUpdateHead` materializes the working tree without touching
   // HEAD, preserving the symbolic ref the clone left in place.
-  //
-  // Large blobs go first, streamed, with index entries that tell
-  // isomorphic-git's checkout they're already in place.
   const large = intercepted?.stored()?.large;
   if (opts.files && large && large.size > 0) {
     const { resolveRef, readTree } = opts.git;
@@ -226,8 +213,11 @@ export async function cloneWith(opts: CloneWithDeps): Promise<void> {
     filepaths: opts.paths,
     force: true,
     noUpdateHead: true,
-    // Streaming, check files out a few at a time, not all at once.
     ...(opts.files ? { nonBlocking: true, batchSize: CHECKOUT_BATCH } : {}),
     cache: opts.cache,
   });
+}
+
+export function gitdirOf(dir: string): string {
+  return dir === "/" ? "/.git" : `${dir.replace(/\/+$/, "")}/.git`;
 }

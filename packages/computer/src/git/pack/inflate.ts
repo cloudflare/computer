@@ -12,7 +12,6 @@
 
 import { createInflate, inflateSync } from "node:zlib";
 
-/** Reads ranges of the pack. `FileReader` is one. */
 export interface RangeReader {
   readonly size: number;
   read(position: number, length: number): Promise<Uint8Array>;
@@ -20,38 +19,25 @@ export interface RangeReader {
 
 type InflateInfo = { buffer: Uint8Array; engine: { bytesWritten: number } };
 
-/**
- * Inflate a zlib stream that starts at `start` and inflates to exactly
- * `size` bytes, holding it whole. For objects small enough to hold.
- */
+/** Inflate the zlib stream at `start`, which inflates to exactly `size` bytes, whole. */
 export async function inflateWhole(
   reader: RangeReader,
   start: number,
   size: number,
 ): Promise<{ bytes: Uint8Array; consumed: number }> {
-  // Deflate can make incompressible input slightly larger. Ask for
-  // enough to cover that, and more if it turns out not to be.
-  let want = size + (size >> 3) + 1024;
-  for (;;) {
-    const available = reader.size - start;
-    const input = await reader.read(start, Math.min(want, available));
-    try {
-      const out = inflateSync(input, {
-        info: true,
-        maxOutputLength: Math.max(size, 1),
-      }) as unknown as InflateInfo;
-      if (out.buffer.byteLength !== size) {
-        throw new Error(
-          `pack entry at ${start} inflates to ${out.buffer.byteLength} bytes, not ${size}`,
-        );
-      }
-      return { bytes: out.buffer, consumed: out.engine.bytesWritten };
-    } catch (error) {
-      const truncated = (error as { code?: string }).code === "Z_BUF_ERROR";
-      if (!truncated || input.byteLength >= available) throw error;
-      want *= 2;
-    }
+  // Deflate makes incompressible input at most about 0.03% plus a few
+  // bytes larger.
+  const input = await reader.read(start, Math.min(size + (size >> 3) + 1024, reader.size - start));
+  const out = inflateSync(input, {
+    info: true,
+    maxOutputLength: Math.max(size, 1),
+  }) as unknown as InflateInfo;
+  if (out.buffer.byteLength !== size) {
+    throw new Error(
+      `pack entry at ${start} inflates to ${out.buffer.byteLength} bytes, not ${size}`,
+    );
   }
+  return { bytes: out.buffer, consumed: out.engine.bytesWritten };
 }
 
 /** Input fed to the inflate stream per write; bounds its output per write too. */

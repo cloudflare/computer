@@ -37,7 +37,6 @@ interface GitHttpResponse {
 
 export interface InterceptPackOptions {
   files: PackFiles;
-  /** The repository's `.git` directory. */
   gitdir: string;
   largeObjectSize?: number;
   packSize?: number;
@@ -47,7 +46,6 @@ export interface InterceptPackOptions {
 
 export interface InterceptedPack {
   http: GitHttpClient;
-  /** The stored pack, once the fetch has run. */
   stored(): StoredPack | undefined;
 }
 
@@ -69,34 +67,8 @@ function encodePacket(payload: Uint8Array): Uint8Array {
   return out;
 }
 
-// The body as an async iterable, whatever shape the HTTP client gave it.
 async function* bodyChunks(body: unknown): AsyncGenerator<Uint8Array> {
-  if (body == null) return;
-  if (typeof (body as AsyncIterable<Uint8Array>)[Symbol.asyncIterator] === "function") {
-    yield* body as AsyncIterable<Uint8Array>;
-  } else if (typeof (body as Iterable<Uint8Array>)[Symbol.iterator] === "function") {
-    yield* body as Iterable<Uint8Array>;
-  } else if (typeof (body as ReadableStream<Uint8Array>).getReader === "function") {
-    const reader = (body as ReadableStream<Uint8Array>).getReader();
-    try {
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) return;
-        yield value;
-      }
-    } finally {
-      reader.releaseLock();
-    }
-  } else if (typeof (body as AsyncIterator<Uint8Array>).next === "function") {
-    const iterator = body as AsyncIterator<Uint8Array>;
-    for (;;) {
-      const { value, done } = await iterator.next();
-      if (done) return;
-      yield value;
-    }
-  } else {
-    throw new Error("unsupported HTTP response body");
-  }
+  if (body != null) yield* body as AsyncIterable<Uint8Array> | Iterable<Uint8Array>;
 }
 
 // pkt-lines from a byte stream: a payload, or null for a flush or
@@ -105,7 +77,6 @@ async function* bodyChunks(body: unknown): AsyncGenerator<Uint8Array> {
 async function* packets(
   chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>,
 ): AsyncGenerator<Uint8Array | null> {
-  // The start of a pkt-line that continues into the next chunk.
   let carry: Uint8Array = new Uint8Array(0);
   for await (let chunk of chunks) {
     if (carry.byteLength > 0) {
@@ -160,11 +131,9 @@ function concat(a: Uint8Array, b: Uint8Array): Uint8Array {
   return out;
 }
 
-/** Writes a pack as it arrives, checking its trailing SHA-1. */
 class PackReceiver {
   readonly #writer: FileWriter;
   readonly #hash = createHash("sha1");
-  // The last 20 bytes seen, which may be the checksum.
   #tail: Uint8Array = new Uint8Array(0);
 
   private constructor(writer: FileWriter) {
@@ -203,12 +172,11 @@ class PackReceiver {
 function isAdvertisement(request: GitHttpRequest): boolean {
   return (
     (request.method ?? "GET").toUpperCase() === "GET" &&
-    remotePaths(request.url).some((path) => path.endsWith("/info/refs")) &&
+    new URL(request.url).pathname.endsWith("/info/refs") &&
     request.url.includes("git-upload-pack")
   );
 }
 
-/** Whether a ref advertisement's capabilities include `thin-pack`. */
 async function offersThinPack(body: Uint8Array): Promise<boolean> {
   for await (const packet of packets([body])) {
     if (packet === null) continue;
@@ -246,28 +214,14 @@ async function collect(body: unknown): Promise<Uint8Array> {
   return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
 }
 
-/** The remote's path, also when a CORS proxy carries the remote URL in its query. */
-function remotePaths(url: string): string[] {
-  const parsed = new URL(url);
-  const paths = [parsed.pathname];
-  for (const value of parsed.searchParams.values()) {
-    try {
-      paths.push(new URL(value).pathname);
-    } catch {
-      // Not a URL.
-    }
-  }
-  return paths;
-}
-
 function isFetch(request: GitHttpRequest): boolean {
   return (
     (request.method ?? "GET").toUpperCase() === "POST" &&
-    remotePaths(request.url).some((path) => path.endsWith("/git-upload-pack"))
+    new URL(request.url).pathname.endsWith("/git-upload-pack")
   );
 }
 
-/** Report sideband progress the way isomorphic-git does. */
+// isomorphic-git's sideband progress parsing.
 function progressReporter(onProgress?: ProgressCallback, onMessage?: MessageCallback) {
   let partial = "";
   const decoder = new TextDecoder();
@@ -310,11 +264,9 @@ export function interceptPack(http: GitHttpClient, options: InterceptPackOptions
         const temporary = `${options.gitdir}/objects/pack/tmp_pack_${Buffer.from(
           crypto.getRandomValues(new Uint8Array(8)),
         ).toString("hex")}`;
-        // Where the workspace can't write the pack a piece at a time (a
-        // passthrough mount) or `.git` isn't a directory, leave the
-        // request and its response to isomorphic-git, as before. Decided
-        // before asking for a thin pack, which isomorphic-git would store
-        // as it came, with bases outside it that Git can't find.
+        // A passthrough mount can't be written a piece at a time, and
+        // `.git` may be a file: leave those fetches to isomorphic-git,
+        // without a thin pack, which it would store unresolved.
         try {
           await options.files.create(temporary);
         } catch (error) {

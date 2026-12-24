@@ -21,10 +21,9 @@
 // far more than its size can't fill memory.
 
 /** Bytes of loaded packs kept, beyond the one being read. */
-export const DEFAULT_PACK_CACHE_BYTES = 8 * 1024 * 1024;
+const DEFAULT_PACK_CACHE_BYTES = 8 * 1024 * 1024;
 
-/** Bytes of rebuilt objects each pack keeps. */
-export const DEFAULT_OBJECT_CACHE_BYTES = 8 * 1024 * 1024;
+const DEFAULT_OBJECT_CACHE_BYTES = 8 * 1024 * 1024;
 
 /** What isomorphic-git's GitPackIndex has that this touches. */
 interface PackIndex {
@@ -86,7 +85,6 @@ const PACKFILE_CACHE = "PackfileCache";
 
 class BoundedPackMap extends Map<string, unknown> {
   readonly #budget: number;
-  /** Loaded packs' sizes by file name, least recently read first. */
   readonly #loaded = new Map<string, number>();
 
   constructor(budget: number) {
@@ -110,11 +108,6 @@ class BoundedPackMap extends Map<string, unknown> {
   override delete(filename: string): boolean {
     this.#loaded.delete(filename);
     return super.delete(filename);
-  }
-
-  override clear(): void {
-    this.#loaded.clear();
-    super.clear();
   }
 
   #watch(filename: string, index: PackIndex): void {
@@ -173,29 +166,13 @@ export function packCache(budget = DEFAULT_PACK_CACHE_BYTES): Record<string, unk
   return new Proxy<Record<string | symbol, unknown>>(
     {},
     {
+      // isomorphic-git only ever puts a new, empty Map here.
       set(target, key, value) {
-        const replace =
-          typeof key === "symbol" &&
-          key.description === PACKFILE_CACHE &&
-          value instanceof Map &&
-          !(value instanceof BoundedPackMap);
-        if (replace) {
-          const bounded = new BoundedPackMap(budget);
-          for (const [filename, entry] of value as Map<string, unknown>)
-            bounded.set(filename, entry);
-          return Reflect.set(target, key, bounded);
+        if (typeof key === "symbol" && key.description === PACKFILE_CACHE) {
+          value = new BoundedPackMap(budget);
         }
         return Reflect.set(target, key, value);
       },
     },
   ) as Record<string, unknown>;
-}
-
-/** Whether isomorphic-git has put a pack map on `cache` and it is bounded. Tests use it. */
-export function isBounded(cache: object): boolean {
-  return Object.getOwnPropertySymbols(cache).some(
-    (key) =>
-      key.description === PACKFILE_CACHE &&
-      (cache as Record<symbol, unknown>)[key] instanceof BoundedPackMap,
-  );
 }

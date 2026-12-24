@@ -16,9 +16,10 @@ import git from "isomorphic-git";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { listFiles, noise, run, uploadPack } from "../../../tests/utilities/git-upload-pack";
+import { promiseFiles } from "../../../tests/utilities/promise-files";
 import { cloneWith, type IsomorphicGitClient } from "../clone";
 import { fetchWith, type IsomorphicGitNetworkClient, pullWith } from "../network";
-import { type PackFiles, promiseFiles } from "./files";
+import type { PackFiles } from "./files";
 
 const LARGE = 16 * 1024;
 const files = promiseFiles(fs.promises);
@@ -87,6 +88,19 @@ describe("fetch and pull, streaming a thin pack to disk", () => {
     ).toEqual([]);
   }
 
+  /** `files`, noting where each rename puts a file. */
+  function watching(): { watched: PackFiles; renamed: string[] } {
+    const renamed: string[] = [];
+    const watched = {
+      ...files,
+      async rename(from: string, to: string): Promise<void> {
+        renamed.push(to);
+        return files.rename(from, to);
+      },
+    };
+    return { watched, renamed };
+  }
+
   it("fetches a thin pack and stores it as complete packs", async () => {
     const { dir, upstream } = await cloneThenAdvance("fetch");
     const http = uploadPack(upstream);
@@ -103,7 +117,6 @@ describe("fetch and pull, streaming a thin pack to disk", () => {
       largeObjectSize: LARGE,
     });
 
-    // It asked for a thin pack, and offered the clone's commit as a base.
     expect(http.requests).toHaveLength(1);
     expect(http.requests[0]).toMatch(/^[0-9a-f]{4}want [0-9a-f]{40} .*\bthin-pack\b/);
     expect(http.requests[0]).toMatch(/have [0-9a-f]{40}/);
@@ -119,12 +132,13 @@ describe("fetch and pull, streaming a thin pack to disk", () => {
   it("pulls, streaming the large file it changed into the working tree", async () => {
     const { dir, upstream } = await cloneThenAdvance("pull");
     const http = uploadPack(upstream);
+    const { watched, renamed } = watching();
 
     await pullWith({
       git: git as unknown as IsomorphicGitNetworkClient,
       fs,
       http,
-      files,
+      files: watched,
       dir,
       remote: "origin",
       ref: "main",
@@ -134,6 +148,7 @@ describe("fetch and pull, streaming a thin pack to disk", () => {
     });
 
     expect(http.requests[0]).toMatch(/\bthin-pack\b/);
+    expect(renamed).toContain(join(dir, "data.bin"));
     expect(run(dir, "rev-parse", "HEAD").trim()).toBe(run(upstream, "rev-parse", "HEAD").trim());
     check(dir);
     expect(run(dir, "status", "--porcelain")).toBe("");
@@ -141,7 +156,6 @@ describe("fetch and pull, streaming a thin pack to disk", () => {
     for (const path of await listFiles(upstream)) {
       expect(await readFile(join(dir, path))).toEqual(await readFile(join(upstream, path)));
     }
-    // The changed large file went to a pack of large blobs.
     const blob = run(dir, "rev-parse", "HEAD:data.bin").trim();
     const holding = packs(dir)
       .map((pack) =>
@@ -178,19 +192,6 @@ describe("fetch and pull, streaming a thin pack to disk", () => {
     ).rejects.toThrow(/conflict|overwritten|Checkout/i);
     expect(await readFile(join(dir, "data.bin"), "utf8")).toBe("changed here\n");
   });
-
-  /** `files`, noting where each rename puts a file. */
-  function watching(): { watched: PackFiles; renamed: string[] } {
-    const renamed: string[] = [];
-    const watched = {
-      ...files,
-      async rename(from: string, to: string): Promise<void> {
-        renamed.push(to);
-        return files.rename(from, to);
-      },
-    };
-    return { watched, renamed };
-  }
 
   for (const moved of [false, true]) {
     it(`streams the large file when a pull is retried after a refused checkout${moved ? ", upstream having moved on" : ""}`, async () => {
@@ -269,10 +270,11 @@ describe("fetch and pull, streaming a thin pack to disk", () => {
 
   it("pulls large files an earlier fetch brought", async () => {
     const { dir, upstream } = await cloneThenAdvance("fetch-then-pull");
+    const { watched, renamed } = watching();
     const deps = {
       git: git as unknown as IsomorphicGitNetworkClient,
       fs,
-      files,
+      files: watched,
       dir,
       remote: "origin",
       ref: "main",
@@ -283,6 +285,7 @@ describe("fetch and pull, streaming a thin pack to disk", () => {
 
     await pullWith({ ...deps, http: uploadPack(upstream), author });
 
+    expect(renamed).toContain(join(dir, "data.bin"));
     check(dir);
     expect(run(dir, "status", "--porcelain")).toBe("");
     expect(await readFile(join(dir, "data.bin"))).toEqual(
@@ -336,30 +339,148 @@ describe("fetch and pull, streaming a thin pack to disk", () => {
     expect(await readFile(join(dir, "data.bin"))).toEqual(await readFile(join(linked, "data.bin")));
   });
 
-  it("fetches into a repository whose .git is a file pointing elsewhere", async () => {
-    const { dir, upstream } = await cloneThenAdvance("gitdir-file");
-    const elsewhere = join(root, "gitdir-file-store");
-    fs.renameSync(join(dir, ".git"), elsewhere);
-    fs.writeFileSync(join(dir, ".git"), `gitdir: ${elsewhere}\n`);
-
-    await fetchWith({
+  it("streams a large file that a refused pull added, when the pull is retried", async () => {
+    const { dir, upstream } = await cloneThenAdvance("pull-retry-added");
+    fs.writeFileSync(join(upstream, "added.bin"), noise("added", 64 * 1024));
+    run(upstream, "add", "-A");
+    run(upstream, "commit", "-q", "-m", "a new large file");
+    const { watched, renamed } = watching();
+    const deps = {
       git: git as unknown as IsomorphicGitNetworkClient,
       fs,
-      http: uploadPack(upstream),
-      files,
+      files: watched,
       dir,
       remote: "origin",
       ref: "main",
+      author,
+      largeObjectSize: LARGE,
+    };
+    const head = run(dir, "rev-parse", "HEAD").trim();
+    const notes = await readFile(join(dir, "notes.txt"), "utf8");
+    await writeFile(join(dir, "notes.txt"), "edited here\n");
+    await expect(pullWith({ ...deps, cache: {}, http: uploadPack(upstream) })).rejects.toThrow(
+      /conflict|overwritten|Checkout/i,
+    );
+    expect(run(dir, "rev-parse", "HEAD").trim()).toBe(head);
+    expect(fs.existsSync(join(dir, "added.bin"))).toBe(false);
+    await writeFile(join(dir, "notes.txt"), notes);
+
+    await pullWith({ ...deps, cache: {}, http: uploadPack(upstream) });
+
+    expect(renamed).toContain(join(dir, "added.bin"));
+    check(dir);
+    expect(run(dir, "status", "--porcelain")).toBe("");
+    expect(await readFile(join(dir, "added.bin"))).toEqual(
+      await readFile(join(upstream, "added.bin")),
+    );
+  });
+
+  // isomorphic-git's own checkout can't yet replace a file with a
+  // directory, even of small files, so the pull still fails there.
+  it("leaves a large file in a directory that was a file to isomorphic-git, and the branch as it was", async () => {
+    const changing = join(root, "changing");
+    fs.mkdirSync(changing);
+    run(changing, "init", "-q", "-b", "main");
+    fs.writeFileSync(join(changing, "a"), "a file\n");
+    run(changing, "add", "-A");
+    run(changing, "commit", "-q", "-m", "a file");
+    const dir = join(root, "changing-clone");
+    fs.mkdirSync(dir);
+    await cloneWith({
+      git: git as unknown as IsomorphicGitClient,
+      fs,
+      http: uploadPack(changing),
+      files,
+      url: "https://example.test/changing.git",
+      dir,
       cache: {},
       largeObjectSize: LARGE,
     });
+    fs.unlinkSync(join(changing, "a"));
+    fs.mkdirSync(join(changing, "a"));
+    fs.writeFileSync(join(changing, "a/big.bin"), noise("in a directory", 64 * 1024));
+    run(changing, "add", "-A");
+    run(changing, "commit", "-q", "-m", "a directory");
 
-    expect(run(dir, "fsck", "--full", "--strict", "--no-dangling")).toBe("");
-    expect(run(dir, "rev-parse", "refs/remotes/origin/main").trim()).toBe(
-      run(upstream, "rev-parse", "HEAD").trim(),
-    );
-    expect(
-      fs.readdirSync(join(elsewhere, "objects/pack")).some((name) => name.startsWith("tmp")),
-    ).toBe(false);
+    const head = run(dir, "rev-parse", "HEAD").trim();
+    const { watched, renamed } = watching();
+
+    const failure = await pullWith({
+      git: git as unknown as IsomorphicGitNetworkClient,
+      fs,
+      http: uploadPack(changing),
+      files: watched,
+      dir,
+      remote: "origin",
+      ref: "main",
+      author,
+      cache: {},
+      largeObjectSize: LARGE,
+    }).catch((error: Error) => error);
+
+    expect((failure as Error & { cause?: { caller?: string } }).cause?.caller).toBe("git.checkout");
+    expect(renamed.filter((path) => !path.includes("/.git/"))).toEqual([]);
+    expect(run(dir, "rev-parse", "HEAD").trim()).toBe(head);
+    check(dir);
+  });
+
+  it("adds each pull's new version of a large file to the pack that holds the old one", async () => {
+    const growing = join(root, "growing");
+    run(root, "clone", "-q", source, growing);
+    const dir = join(root, "growing-clone");
+    fs.mkdirSync(dir);
+    await cloneWith({
+      git: git as unknown as IsomorphicGitClient,
+      fs,
+      http: uploadPack(growing),
+      files,
+      url: "https://example.test/growing.git",
+      dir,
+      cache: {},
+      largeObjectSize: LARGE,
+    });
+    const largePacks = () =>
+      packs(dir).filter((pack) =>
+        run(dir, "verify-pack", "-v", pack.replace(/\.pack$/, ".idx"))
+          .split("\n")
+          .filter((line) => /^[0-9a-f]{40} /.test(line))
+          .every((line) => / blob /.test(line)),
+      );
+    const before = largePacks();
+    expect(before).toHaveLength(1);
+    const wholeSize = fs.statSync(before[0]).size;
+
+    for (const edit of [3, 4, 5, 6]) {
+      commit(growing, edit);
+      const { watched, renamed } = watching();
+      await pullWith({
+        git: git as unknown as IsomorphicGitNetworkClient,
+        fs,
+        http: uploadPack(growing),
+        files: watched,
+        dir,
+        remote: "origin",
+        ref: "main",
+        author,
+        cache: {},
+        largeObjectSize: LARGE,
+      });
+      expect(renamed).toContain(join(dir, "data.bin"));
+      check(dir);
+      expect(run(dir, "status", "--porcelain")).toBe("");
+      expect(await readFile(join(dir, "data.bin"))).toEqual(
+        await readFile(join(growing, "data.bin")),
+      );
+    }
+
+    const after = largePacks();
+    expect(after).toHaveLength(1);
+    expect(after[0]).not.toBe(before[0]);
+    // Stored whole, each version would add 64 KiB.
+    expect(fs.statSync(after[0]).size).toBeLessThan(wholeSize + 16 * 1024);
+    const versions = run(dir, "verify-pack", "-v", after[0].replace(/\.pack$/, ".idx"))
+      .split("\n")
+      .filter((line) => / blob /.test(line));
+    expect(versions).toHaveLength(7);
   });
 });

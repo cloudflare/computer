@@ -1,16 +1,13 @@
-// The parts of Git's pack format that more than one file here needs:
-// object types, entry headers, and object IDs.
-
 import { createHash } from "node:crypto";
 
 export const COMMIT = 1;
 export const TREE = 2;
 export const BLOB = 3;
 export const TAG = 4;
-export const OFS_DELTA = 6;
+const OFS_DELTA = 6;
 export const REF_DELTA = 7;
 
-export const TYPE_NAMES: Record<number, string> = {
+const TYPE_NAMES: Record<number, string> = {
   [COMMIT]: "commit",
   [TREE]: "tree",
   [BLOB]: "blob",
@@ -34,7 +31,6 @@ export function randomSuffix(): string {
   return hex(crypto.getRandomValues(new Uint8Array(8)));
 }
 
-/** The hash of an object of `type` and `size`, ready for its content. */
 export function objectHash(type: number, size: number) {
   return createHash("sha1").update(`${TYPE_NAMES[type]} ${size}\0`);
 }
@@ -61,7 +57,6 @@ export interface ParsedHeader {
   baseOid?: string;
 }
 
-/** Parse the header of the pack entry at `offset`, given its first bytes. */
 export function parseEntryHeader(bytes: Uint8Array, offset: number): ParsedHeader {
   let at = 0;
   const next = (): number => {

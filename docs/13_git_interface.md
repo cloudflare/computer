@@ -302,8 +302,8 @@ beside the one being read, and drops the rest. That is why
 about 8 MiB (see [`clone`](#clone)): reading an ordinary object
 then costs at most one such pack. A blob over 8 MiB is the
 exception: reading it loads its large-object pack, which holds
-one whole version of the file and up to 8 MiB of deltas, and
-rebuilds it in memory.
+one whole version of the file and deltas of up to as many bytes
+again (or 8 MiB, if more), and rebuilds it in memory.
 
 ## Command reference
 
@@ -639,17 +639,23 @@ up to 8 MiB of packs beside the one being read, and up to 8 MiB
 of objects read from each pack it keeps.
 Blobs over 8 MiB go to large-object packs, written to the
 working tree a piece at a time. Each holds one version of a large
-file whole and later or earlier versions as the deltas they
-arrived as, up to 8 MiB of deltas, so the history of a large file
-takes about what it took in the fetched pack. Everything else
-goes in packs of about 8 MiB, so later `isomorphic-git` calls
-read one small pack for a commit, a tree or an ordinary file.
-Reading a large file through `isomorphic-git` (`readBlob`,
-`diff`) loads its large-object pack and rebuilds the version
-from it in memory: its size several times over, plus the deltas. A complete (non-thin) pack with no large files, whose
-objects inflate to 8 MiB or less in all, is kept as it is. Every pack is a valid, complete Git
-pack, so Git in the container reads the repository as usual.
-`fetch` and `pull` store what they fetch the same way.
+file whole and other versions as the deltas they arrived as, up to
+as many bytes of deltas as the whole version takes (or 8 MiB, if
+more); a version past that starts a new pack, whole. A pull that
+brings a new version as a delta of one already stored rewrites
+that pack with the delta added. So a large file's history takes at
+most about twice what its versions and deltas took to fetch, and
+a pull of a small change to a large file stores about the change.
+Everything else goes in packs of about 8 MiB, so later
+`isomorphic-git` calls read one small pack for a commit, a tree or
+an ordinary file. Reading a large file through `isomorphic-git`
+(`readBlob`, `diff`) loads its large-object pack and rebuilds the
+version in memory: its size several times over, plus the deltas.
+A complete (non-thin) pack with no large files, whose objects
+inflate to 8 MiB or less in all, is kept as it is. Every pack is a
+valid, complete Git pack, so Git in the container reads the
+repository as usual. `fetch` and `pull` store what they fetch the
+same way.
 
 When `<dir>` is omitted, the CLI derives it from the last path
 segment of the URL, stripping a trailing `.git` — `git clone
@@ -898,9 +904,9 @@ files are written to the working tree a piece at a time, as
 `clone` writes them, into a temporary file that replaces the old
 one only once it is complete, unless the working tree has changed
 that file; the checkout then refuses to overwrite the change, as
-Git would. A pull retried after its checkout was refused or cut
-short also streams the large files whose index entries that
-checkout didn't reach.
+Git would. A pull whose checkout is refused or fails leaves the
+branch where it was, as Git does, so the next pull merges and
+checks out again.
 
 ### `merge`
 

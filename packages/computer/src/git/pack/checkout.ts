@@ -10,15 +10,13 @@
 // index entry matching the file and the commit, and leaves it alone.
 //
 // For a pull, the large files to write are those that differ between
-// `before` (HEAD as the pull found it) and the target, and those whose
-// index entry differs from the target: a checkout an earlier pull left
-// unfinished. Each is written only where the working file matches its
+// `before` and the target, each only where the working file matches its
 // index entry. The pull has already run isomorphic-git's checkout as a
 // dry run, which refuses to overwrite a change.
 
 import { createHash } from "node:crypto";
 
-import { FileReader, FileWriter, type PackFiles } from "./files";
+import { FileWriter, type PackFiles } from "./files";
 import { randomSuffix } from "./format";
 import { LocalObjects } from "./local";
 import { DEFAULT_LARGE_OBJECT_SIZE, type LargeBlob } from "./store";
@@ -31,7 +29,6 @@ import { DEFAULT_LARGE_OBJECT_SIZE, type LargeBlob } from "./store";
  */
 export const CHECKOUT_BATCH = 8;
 
-/** The isomorphic-git functions this needs. */
 export interface TreeReader {
   resolveRef(args: { fs: object; dir: string; ref: string }): Promise<string>;
   readTree(args: {
@@ -42,33 +39,22 @@ export interface TreeReader {
   }): Promise<{ oid: string; tree: { mode: string; path: string; oid: string; type: string }[] }>;
 }
 
-/** The stats `lstat` gives, as far as the index needs them. */
 interface Stats {
-  ctimeMs?: number;
-  mtimeMs?: number;
-  ctime?: Date;
-  mtime?: Date;
+  ctimeMs: number;
+  mtimeMs: number;
   dev: number;
   ino: number;
   mode: number;
   uid: number;
   gid: number;
   size: number;
-  isFile?(): boolean;
-  isDirectory?(): boolean;
-}
-
-function isFile(stats: Stats): boolean {
-  return stats.isFile ? stats.isFile() : (stats.mode & 0o170000) === 0o100000;
-}
-
-function isDirectory(stats: Stats): boolean {
-  return stats.isDirectory ? stats.isDirectory() : (stats.mode & 0o170000) === 0o040000;
+  isFile(): boolean;
+  isDirectory(): boolean;
 }
 
 export interface CheckoutLargeBlobsOptions {
   git: TreeReader;
-  /** isomorphic-git's FsClient, for `lstat` and reading the index. */
+  /** isomorphic-git's FsClient. */
   fs: { promises: object };
   files: PackFiles;
   dir: string;
@@ -79,7 +65,7 @@ export interface CheckoutLargeBlobsOptions {
   large: Map<string, LargeBlob>;
   largeObjectSize?: number;
   cache?: object;
-  /** HEAD before a pull's merge. */
+  /** For a pull, the commit before its merge. */
   before?: string;
 }
 
@@ -99,11 +85,9 @@ interface Found {
   mode: string;
 }
 
-/** Find the large blobs in the commit's tree that the checkout covers. */
 async function findLargeBlobs(
   options: CheckoutLargeBlobsOptions,
   commit: string,
-  index: Map<string, Uint8Array>,
 ): Promise<Found[]> {
   const { git, fs, dir, paths, large, cache, before } = options;
   const found: Found[] = [];
@@ -130,27 +114,6 @@ async function findLargeBlobs(
     }
   };
   await walk(commit, "", before);
-  if (before === undefined) return found;
-
-  const largeObjectSize = options.largeObjectSize ?? DEFAULT_LARGE_OBJECT_SIZE;
-  const seen = new Set(found.map((entry) => entry.path));
-  for (const [path, entry] of index) {
-    if (seen.has(path)) continue;
-    const indexed = Buffer.from(entry.subarray(40, 60)).toString("hex");
-    const size = new DataView(entry.buffer, entry.byteOffset, entry.byteLength).getUint32(36);
-    if (size <= largeObjectSize && !large.has(indexed)) continue;
-    if (!path.split("/").every(safeName)) continue;
-    if (paths && !paths.some((base) => worthWalking(path, base))) continue;
-    const target = await treeEntry(options, commit, path);
-    if (
-      target?.type === "blob" &&
-      target.mode !== "120000" &&
-      target.oid !== indexed &&
-      large.has(target.oid)
-    ) {
-      found.push({ path, oid: target.oid, mode: target.mode });
-    }
-  }
   return found;
 }
 
@@ -185,22 +148,21 @@ function fileMode(mode: number): number {
   return mode & 0o111 ? 0o100755 : 0o100644;
 }
 
-function seconds(ms: number | undefined, date: Date | undefined): [number, number] {
-  const value = ms ?? date?.valueOf() ?? 0;
-  const whole = Math.floor(value / 1000);
-  return [whole, Math.floor((value - whole * 1000) * 1_000_000)];
+function seconds(ms: number): [number, number] {
+  const whole = Math.floor(ms / 1000);
+  return [whole, Math.floor((ms - whole * 1000) * 1_000_000)];
 }
 
 const MAX_UINT32 = 2 ** 32;
 
-/** One index entry, as isomorphic-git writes it. */
+// One index entry, as isomorphic-git writes it.
 function indexEntry(path: string, oid: string, stats: Stats): Uint8Array {
   const name = new TextEncoder().encode(path);
   const length = Math.ceil((62 + name.byteLength + 1) / 8) * 8;
   const out = new Uint8Array(length);
   const view = new DataView(out.buffer);
-  const [ctime, ctimeNanos] = seconds(stats.ctimeMs, stats.ctime);
-  const [mtime, mtimeNanos] = seconds(stats.mtimeMs, stats.mtime);
+  const [ctime, ctimeNanos] = seconds(stats.ctimeMs);
+  const [mtime, mtimeNanos] = seconds(stats.mtimeMs);
   const fields = [
     ctime,
     ctimeNanos,
@@ -225,7 +187,6 @@ interface RawEntry {
   bytes: Uint8Array;
 }
 
-/** The entries of an existing version 2 index, kept as raw bytes. */
 function parseIndex(index: Uint8Array): RawEntry[] {
   const view = new DataView(index.buffer, index.byteOffset, index.byteLength);
   if (String.fromCharCode(...index.subarray(0, 4)) !== "DIRC" || view.getUint32(4) !== 2) {
@@ -243,29 +204,6 @@ function parseIndex(index: Uint8Array): RawEntry[] {
   return entries;
 }
 
-/** The entry at `path` in `commit`'s tree, if there is one. */
-async function treeEntry(
-  options: CheckoutLargeBlobsOptions,
-  commit: string,
-  path: string,
-): Promise<{ oid: string; mode: string; type: string } | undefined> {
-  let oid = commit;
-  const names = path.split("/");
-  for (const [at, name] of names.entries()) {
-    const { tree } = await options.git.readTree({
-      fs: options.fs,
-      dir: options.dir,
-      oid,
-      cache: options.cache,
-    });
-    const entry = tree.find((candidate) => candidate.path === name);
-    if (entry === undefined || (at < names.length - 1 && entry.type !== "tree")) return undefined;
-    if (at === names.length - 1) return entry;
-    oid = entry.oid;
-  }
-  return undefined;
-}
-
 async function lstatOrUndefined(
   fs: { lstat(path: string): Promise<Stats> },
   path: string,
@@ -273,7 +211,8 @@ async function lstatOrUndefined(
   try {
     return await fs.lstat(path);
   } catch (error) {
-    if ((error as { code?: string }).code === "ENOENT") return undefined;
+    const code = (error as { code?: string }).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return undefined;
     throw error;
   }
 }
@@ -288,7 +227,7 @@ async function plainPath(
   for (let at = 1; at <= names.length; at++) {
     const stats = await lstatOrUndefined(fs, join(dir, names.slice(0, at).join("/")));
     if (stats === undefined) return true;
-    if (at < names.length ? !isDirectory(stats) : !isFile(stats)) return false;
+    if (at < names.length ? !stats.isDirectory() : !stats.isFile()) return false;
   }
   return true;
 }
@@ -307,19 +246,14 @@ async function untouched(
   const entry = entries.get(path);
   const stats = await lstatOrUndefined(fs, join(dir, path));
   if (stats === undefined) return entry === undefined;
-  if (entry === undefined || !isFile(stats)) return false;
+  if (entry === undefined || !stats.isFile()) return false;
   if (Buffer.from(entry.subarray(40, 60)).toString("hex") === oid) return false;
   const view = new DataView(entry.buffer, entry.byteOffset, entry.byteLength);
-  const [mtime] = seconds(stats.mtimeMs, stats.mtime);
+  const [mtime] = seconds(stats.mtimeMs);
   return view.getUint32(36) === stats.size % MAX_UINT32 && view.getUint32(8) === mtime % MAX_UINT32;
 }
 
-/**
- * Stream a large blob to `target`, through a temporary file beside it
- * that is renamed over it once whole. False, with nothing changed,
- * where the working tree can't be written that way: a passthrough mount
- * takes only whole-file writes and may not rename.
- */
+/** Stream a large blob to a temporary file beside `target`, then rename it over `target`. */
 async function writeBlob(
   files: PackFiles,
   objects: LocalObjects,
@@ -327,20 +261,12 @@ async function writeBlob(
   oid: string,
   target: string,
   mode: string,
-): Promise<boolean> {
+): Promise<void> {
   const slash = target.lastIndexOf("/");
   const parent = target.slice(0, slash);
   const temporary = `${parent}/.${target.slice(slash + 1)}.${randomSuffix()}.tmp`;
-  const unsupported = (error: unknown) =>
-    ["ENOTSUP", "EXDEV"].includes((error as { code?: string }).code ?? "");
-  let writer: FileWriter;
-  try {
-    if (parent !== "") await files.mkdir(parent);
-    writer = await FileWriter.create(files, temporary, mode === "100755" ? 0o755 : 0o644);
-  } catch (error) {
-    if (unsupported(error)) return false;
-    throw error;
-  }
+  if (parent !== "") await files.mkdir(parent);
+  const writer = await FileWriter.create(files, temporary, mode === "100755" ? 0o755 : 0o644);
   try {
     const hash = createHash("sha1").update(`blob ${blob.size}\0`);
     await objects.stream(blob.pack, blob.offset, async (bytes) => {
@@ -350,36 +276,12 @@ async function writeBlob(
     await writer.close();
     if (hash.digest("hex") !== oid) throw new Error(`stored blob ${oid} is corrupt`);
     await files.rename(temporary, target);
-    return true;
   } catch (error) {
     await files.remove(temporary).catch(() => undefined);
-    if (unsupported(error)) return false;
     throw error;
   }
 }
 
-/** Whether the file at `path` holds the blob `oid`, read a piece at a time. */
-async function holdsBlob(
-  files: PackFiles,
-  path: string,
-  size: number,
-  oid: string,
-): Promise<boolean> {
-  try {
-    if ((await files.size(path)) !== size) return false;
-    const reader = new FileReader(files, path, size);
-    const hash = createHash("sha1").update(`blob ${size}\0`);
-    const step = 1024 * 1024;
-    for (let at = 0; at < size; at += step) {
-      hash.update(await reader.read(at, Math.min(step, size - at)));
-    }
-    return hash.digest("hex") === oid;
-  } catch {
-    return false;
-  }
-}
-
-/** Write the large blobs the checkout covers, and index them. Returns their paths. */
 export async function checkoutLargeBlobs(options: CheckoutLargeBlobsOptions): Promise<string[]> {
   const { git, files, dir, gitdir, large, before } = options;
   const fs = options.fs.promises as {
@@ -397,7 +299,7 @@ export async function checkoutLargeBlobs(options: CheckoutLargeBlobsOptions): Pr
   const byPath = new Map(
     entries.map((entry) => [new TextDecoder().decode(entry.path), entry.bytes] as const),
   );
-  const found = await findLargeBlobs(options, commit, byPath);
+  const found = await findLargeBlobs(options, commit);
   if (found.length === 0) return [];
 
   const objects = new LocalObjects({
@@ -410,30 +312,15 @@ export async function checkoutLargeBlobs(options: CheckoutLargeBlobsOptions): Pr
   let failure: Error | undefined;
   try {
     for (const { path, oid, mode } of found) {
-      const blob = large.get(oid);
-      if (blob === undefined) continue;
-      if (before !== undefined && !(await untouched(fs, dir, byPath, path, oid))) continue;
       // Never write through a link: leave the path to isomorphic-git's
       // checkout if it, or a directory on the way to it, isn't a plain
       // file or directory.
       if (!(await plainPath(fs, dir, path))) continue;
+      if (before !== undefined && !(await untouched(fs, dir, byPath, path, oid))) continue;
       const target = join(dir, path);
-      // A clone writes only where nothing is yet. A file already there
-      // with the blob's content is indexed as it is, or isomorphic-git's
-      // checkout would read it whole to compare.
-      if (before === undefined) {
-        const existing = await lstatOrUndefined(fs, target);
-        if (existing) {
-          if (isFile(existing) && (await holdsBlob(files, target, blob.size, oid))) {
-            added.push({
-              path: new TextEncoder().encode(path),
-              bytes: indexEntry(path, oid, existing),
-            });
-          }
-          continue;
-        }
-      }
-      if (!(await writeBlob(files, objects, blob, oid, target, mode))) continue;
+      // A clone writes only where nothing is yet.
+      if (before === undefined && (await lstatOrUndefined(fs, target))) continue;
+      await writeBlob(files, objects, large.get(oid) as LargeBlob, oid, target, mode);
       const stats = await fs.lstat(target);
       added.push({ path: new TextEncoder().encode(path), bytes: indexEntry(path, oid, stats) });
       writtenPaths.push(path);
@@ -454,7 +341,6 @@ async function writeIndex(
   added: RawEntry[],
 ): Promise<void> {
   let entries: RawEntry[];
-
   try {
     entries = parseIndex(await fs.readFile(indexPath));
   } catch (error) {

@@ -25,13 +25,17 @@
 // packs, reading a commit, a tree or an ordinary file costs at most one
 // bounded pack (and ./cache.ts bounds how many stay loaded).
 //
-// A large-object pack holds one large blob whole, first, and deltas
-// against it and against each other as they were received, up to
-// `packSize` bytes of deltas; a version that doesn't fit starts the next
-// pack, whole. So the versions of a large file take about what they took
-// in the received pack, and isomorphic-git, asked for one of them, loads
-// one whole version and at most `packSize` of deltas. The checkout
-// streams large blobs itself (./checkout.ts, ./local.ts) and never asks.
+// A large-object pack holds one large blob whole, first, then deltas
+// against it and against each other as they were received. Its deltas
+// may take as many bytes as the larger of `packSize` and its whole
+// blob; a version that doesn't fit starts a new pack, whole. A thin
+// fetch's delta against a blob already in such a pack is added to it:
+// the pack is rewritten with the delta at the end, under a new name.
+// So a large file's history takes at most about twice what its whole
+// versions and deltas took in the fetched packs, and isomorphic-git,
+// asked for one version, loads one whole version and at most as many
+// bytes again of deltas. The checkout streams large blobs itself
+// (./checkout.ts, ./local.ts) and never asks.
 //
 // Every pack written is a valid, self-contained Git pack, for the Git
 // that runs in the container. Deltas in the bounded packs are kept
@@ -60,11 +64,8 @@ import {
   u32,
 } from "./format";
 import { inflateStreaming, inflateWhole, type RangeReader } from "./inflate";
-import { LocalObjects } from "./local";
+import { type LargeObjectPack, largeObjectPacks, LocalObjects } from "./local";
 
-export { entryHeader } from "./format";
-
-/** Blobs larger than this go to large-object packs. */
 export const DEFAULT_LARGE_OBJECT_SIZE = 8 * 1024 * 1024;
 
 /**
@@ -72,15 +73,13 @@ export const DEFAULT_LARGE_OBJECT_SIZE = 8 * 1024 * 1024;
  * unless one object is bigger. isomorphic-git holds a pack, and in time
  * every object it has read from it, while it reads from that pack.
  */
-export const DEFAULT_PACK_SIZE = 8 * 1024 * 1024;
+const DEFAULT_PACK_SIZE = 8 * 1024 * 1024;
 
-/** How many bytes of rebuilt objects the delta resolution keeps. */
-export const DEFAULT_CACHE_BYTES = 16 * 1024 * 1024;
+const DEFAULT_CACHE_BYTES = 16 * 1024 * 1024;
 
 /** The smallest pack entry: a one-byte header and an empty zlib stream. */
 const MIN_ENTRY_BYTES = 9;
 
-/** Objects up to this size are inflated in one call while scanning. */
 const INFLATE_WHOLE_LIMIT = 1024 * 1024;
 
 const COPY_STEP = 512 * 1024;
@@ -93,13 +92,10 @@ const EXTERNAL = 0;
 
 export interface StorePackOptions {
   files: PackFiles;
-  /** The repository's `.git` directory. */
   gitdir: string;
   /** Where the received pack was written. Removed once stored. */
   path: string;
-  /** Blobs larger than this go to large-object packs. */
   largeObjectSize?: number;
-  /** The most bytes of objects, inflated, a pack written here holds. */
   packSize?: number;
   /** Bytes of rebuilt objects kept for resolving deltas. */
   cacheBytes?: number;
@@ -109,16 +105,20 @@ export interface StorePackOptions {
 /** A blob in a large-object pack: whole, or a delta against another blob in it. */
 export interface LargeBlob {
   pack: string;
-  /** Where its entry starts in the pack. */
   offset: number;
   size: number;
 }
 
 export interface StoredPack {
-  /** The packs written, by path. */
   packs: string[];
-  /** The large blobs, by object ID. */
   large: Map<string, LargeBlob>;
+}
+
+/** A large-object pack being filled: its delta bytes, its budget, and the pack it extends. */
+interface Slice {
+  bytes: number;
+  budget: number;
+  existing?: LargeObjectPack;
 }
 
 function grow<T extends Float64Array | Uint8Array | Int32Array>(
@@ -132,7 +132,6 @@ function grow<T extends Float64Array | Uint8Array | Int32Array>(
   return bigger;
 }
 
-/** A byte-bounded cache of rebuilt objects, least recently used out first. */
 class ObjectCache {
   readonly #limit: number;
   readonly #entries = new Map<number, Uint8Array>();
@@ -206,7 +205,6 @@ class Deflater {
   }
 }
 
-/** Writes a pack: header, entries, then the SHA-1 of it all. */
 class PackWriter {
   readonly #writer: FileWriter;
   readonly #hash = createHash("sha1");
@@ -228,16 +226,11 @@ class PackWriter {
     return this.#writer.position;
   }
 
-  get path(): string {
-    return this.#writer.path;
-  }
-
   async write(bytes: Uint8Array): Promise<void> {
     this.#hash.update(bytes);
     await this.#writer.write(bytes);
   }
 
-  /** Write the trailing checksum and return it. */
   async finish(): Promise<Uint8Array> {
     const checksum = this.#hash.digest();
     await this.#writer.write(checksum);
@@ -253,7 +246,7 @@ interface IndexEntry {
 }
 
 /** A version 2 pack index for `entries`, in any order. */
-export function buildPackIndex(entries: IndexEntry[], packChecksum: Uint8Array): Uint8Array {
+function buildPackIndex(entries: IndexEntry[], packChecksum: Uint8Array): Uint8Array {
   const sorted = [...entries].sort((a, b) => Buffer.compare(a.oid, b.oid));
   const large = sorted.filter((entry) => entry.offset >= 0x80000000);
   const n = sorted.length;
@@ -300,43 +293,6 @@ async function writeWhole(files: PackFiles, path: string, bytes: Uint8Array): Pr
   await writer.close();
 }
 
-/** Whether `path` holds exactly `bytes`. */
-async function sameBytes(files: PackFiles, path: string, bytes: Uint8Array): Promise<boolean> {
-  try {
-    if ((await files.size(path)) !== bytes.byteLength) return false;
-    const step = 1024 * 1024;
-    for (let at = 0; at < bytes.byteLength; at += step) {
-      const end = Math.min(at + step, bytes.byteLength);
-      if (!Buffer.from(await files.read(path, at, end - at)).equals(bytes.subarray(at, end))) {
-        return false;
-      }
-    }
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Whether `existing` is the pack `written` is: as long, ending in the
- * same checksum. Its name is that checksum, and a pack is only renamed
- * into place once it's whole.
- */
-async function samePack(files: PackFiles, written: string, existing: string): Promise<boolean> {
-  try {
-    const size = await files.size(written);
-    if ((await files.size(existing)) !== size || size < 32) return false;
-    const [a, b] = await Promise.all([
-      files.read(written, size - 20, 20),
-      files.read(existing, size - 20, 20),
-    ]);
-    return Buffer.from(a).equals(b);
-  } catch {
-    return false;
-  }
-}
-
-/** Copy `[start, end)` of `reader` to `sink`, a window at a time. */
 async function copyRange(
   reader: RangeReader,
   start: number,
@@ -350,15 +306,12 @@ async function copyRange(
   }
 }
 
-/** Index the pack at `path` and store it under `gitdir`. See the top of the file. */
 export async function storePack(options: StorePackOptions): Promise<StoredPack> {
   const { files, gitdir, onProgress } = options;
   const largeObjectSize = options.largeObjectSize ?? DEFAULT_LARGE_OBJECT_SIZE;
   const packSize = options.packSize ?? DEFAULT_PACK_SIZE;
   const packDir = `${gitdir}/objects/pack`;
   const packFileSize = await files.size(options.path);
-  // Sequential reads (the scan, large objects) read ahead a long way;
-  // reads of small objects all over the pack don't.
   const reader = new FileReader(files, options.path, packFileSize);
   const random = new FileReader(files, options.path, packFileSize, RANDOM_WINDOW);
   const readerFor = (length: number): FileReader => (length > RANDOM_WINDOW ? reader : random);
@@ -378,7 +331,6 @@ export async function storePack(options: StorePackOptions): Promise<StoredPack> 
   if (count > (packEnd - 12) / MIN_ENTRY_BYTES)
     throw new Error("the received pack claims more objects than it holds");
 
-  // What the scan learns about each entry, in pack order.
   const offsets = new Float64Array(count);
   const dataStarts = new Float64Array(count);
   const ends = new Float64Array(count);
@@ -409,7 +361,6 @@ export async function storePack(options: StorePackOptions): Promise<StoredPack> 
     throw new Error(`pack entry's base at ${offset} is not an entry`);
   };
 
-  // 1. Scan.
   let offset = 12;
   for (let index = 0; index < count; index++) {
     if (offset >= packEnd) throw new Error("the received pack ends early");
@@ -506,59 +457,42 @@ export async function storePack(options: StorePackOptions): Promise<StoredPack> 
   // use, so no read-ahead window outlives it.
   const scratch = new Map<number, string>();
   const written: string[] = [];
+  const superseded: string[] = [];
   const large = new Map<string, LargeBlob>();
-  // Files being written, removed if this fails.
   const temporaries = new Set<string>();
-  // Each large blob's large-object pack, by index, and the bytes of
-  // deltas each pack holds.
-  const sliceOf = new Int32Array(count).fill(-1);
-  const sliceBytes: number[] = [];
+  const sliceOf = new Int32Array(capacity).fill(-1);
+  const largeSlices: Slice[] = [];
+  const newSlice = (whole: number, slice: Omit<Slice, "budget"> = { bytes: 0 }) =>
+    largeSlices.push({ ...slice, budget: Math.max(packSize, whole) }) - 1;
   // Large blobs rebuilt from deltas that start a large-object pack:
   // their pack entries, deflated while they were hashed.
   const wholeEntries = new Map<number, { path: string; crc: number }>();
   for (let index = 0; index < count; index++) {
     if (isWhole(index) && kinds[index] === BLOB && isLarge(index)) {
-      sliceOf[index] = sliceBytes.push(0) - 1;
+      sliceOf[index] = newSlice(sizes[index]);
     }
   }
+  let appendable: Map<string, LargeObjectPack> | undefined;
 
-  // Put a finished pack and its index in place. A pack's name is its
-  // checksum, so a pack already there by that name holds the same
-  // objects: keep it, and never count it as this call's to remove.
-  // An index left by an interrupted fetch is rewritten, not trusted.
+  // A pack's name is its checksum, so one already there by that name
+  // holds the same objects: it's replaced, and not this call's to remove.
   const install = async (from: string, name: string, index: Uint8Array): Promise<void> => {
-    if (await samePack(files, from, `${name}.pack`)) {
-      await files.remove(from);
-      if (!(await sameBytes(files, `${name}.idx`, index))) {
-        await files.remove(`${name}.idx`).catch(() => undefined);
-        await writeWhole(files, `${name}.idx`, index);
-      }
-      return;
-    }
+    const existed = await files.size(`${name}.pack`).then(
+      () => true,
+      () => false,
+    );
     await files.rename(from, `${name}.pack`);
-    written.push(`${name}.pack`);
+    if (!existed) written.push(`${name}.pack`);
     await writeWhole(files, `${name}.idx`, index);
   };
   try {
-    // 2. Resolve deltas.
     const cache = new ObjectCache(options.cacheBytes ?? DEFAULT_CACHE_BYTES);
     const local = new LocalObjects({ files, gitdir, largeObjectSize });
 
-    // A rebuilt object of any size, streamed to `onData`.
     const stream = async (
       index: number,
       onData: (bytes: Uint8Array) => void | Promise<void>,
     ): Promise<void> => {
-      if (kinds[index] === EXTERNAL) {
-        const file = scratch.get(index);
-        if (file !== undefined) {
-          const reader = new FileReader(files, file, sizes[index]);
-          await copyRange(reader, 0, sizes[index], async (bytes) => onData(bytes));
-        } else {
-          await onData(await content(index));
-        }
-        return;
-      }
       if (isWhole(index)) {
         await inflateStreaming(reader, dataStarts[index], onData);
         return;
@@ -570,7 +504,6 @@ export async function storePack(options: StorePackOptions): Promise<StoredPack> 
       applier.finish();
     };
 
-    // A small object, whole.
     const content = async (index: number): Promise<Uint8Array> => {
       const cached = cache.get(index);
       if (cached !== undefined) return cached;
@@ -601,12 +534,10 @@ export async function storePack(options: StorePackOptions): Promise<StoredPack> 
       return bytes;
     };
 
-    // A large object, rebuilt into a scratch file once.
     const scratchReader = async (index: number): Promise<FileReader> => {
       const existing = scratch.get(index);
       if (existing !== undefined) return new FileReader(files, existing, sizes[index]);
       const path = `${packDir}/tmp_object_${randomSuffix()}`;
-      // Recorded first, so a write that fails part way is removed too.
       scratch.set(index, path);
       const writer = await FileWriter.create(files, path);
       await stream(index, (bytes) => writer.write(bytes));
@@ -625,7 +556,6 @@ export async function storePack(options: StorePackOptions): Promise<StoredPack> 
       return (position, length) => file.read(position, length);
     };
 
-    // A large blob that starts a large-object pack: its entry, deflated.
     const wholeEntry = async (index: number) => {
       const path = `${packDir}/tmp_entry_${randomSuffix()}`;
       temporaries.add(path);
@@ -672,12 +602,13 @@ export async function storePack(options: StorePackOptions): Promise<StoredPack> 
       }
       let entry: Awaited<ReturnType<typeof wholeEntry>> | undefined;
       if (type === BLOB) {
-        const slice = base < count ? sliceOf[base] : -1;
-        if (slice >= 0 && sliceBytes[slice] + entrySizes[index] <= packSize) {
-          sliceOf[index] = slice;
-          sliceBytes[slice] += entrySizes[index];
+        const slice = largeSlices[sliceOf[base]];
+        const bytes = ends[index] - offsets[index];
+        if (slice !== undefined && slice.bytes + bytes <= slice.budget) {
+          sliceOf[index] = sliceOf[base];
+          slice.bytes += bytes;
         } else {
-          sliceOf[index] = sliceBytes.push(0) - 1;
+          sliceOf[index] = newSlice(sizes[index]);
           entry = await wholeEntry(index);
         }
       }
@@ -693,7 +624,6 @@ export async function storePack(options: StorePackOptions): Promise<StoredPack> 
       if (copy === undefined && refBases.has(hex(oidOf(index)))) await scratchReader(index);
     };
 
-    // Children by base, for deltas that name their base by offset.
     const firstChild = new Int32Array(capacity).fill(-1);
     const nextSibling = new Int32Array(capacity).fill(-1);
     for (let index = count - 1; index >= 0; index--) {
@@ -743,24 +673,34 @@ export async function storePack(options: StorePackOptions): Promise<StoredPack> 
     }
     // What's left names bases the pack doesn't hold: a thin pack's, which
     // the repository should have.
-    // A name the repository lacks may be an object of the pack that a
-    // later base resolves, so go round again while that helps.
-    for (let progress = true; progress && refBases.size > 0;) {
-      progress = false;
-      for (const key of [...refBases.keys()]) {
-        if (!refBases.has(key)) continue;
-        const object = await local.read(key);
-        if (object === undefined) continue;
-        progress = true;
-        const index = externals++;
-        kinds[index] = EXTERNAL;
-        types[index] = object.type;
-        sizes[index] = object.size;
-        oids.set(Buffer.from(key, "hex"), index * 20);
-        if (object.file) scratch.set(index, object.file.path);
-        else if (object.bytes) cache.set(index, object.bytes);
-        await resolveFrom(index);
+    for (const key of [...refBases.keys()]) {
+      if (!refBases.has(key)) continue;
+      const object = await local.read(key);
+      if (object === undefined) continue;
+      const index = externals++;
+      kinds[index] = EXTERNAL;
+      types[index] = object.type;
+      sizes[index] = object.size;
+      oids.set(Buffer.from(key, "hex"), index * 20);
+      if (object.file) scratch.set(index, object.file.path);
+      else if (object.bytes) cache.set(index, object.bytes);
+      if (object.type === BLOB && isLarge(index)) {
+        appendable ??= new Map(
+          (await largeObjectPacks(files, gitdir, largeObjectSize))
+            .filter((pack) => pack.onlyBlobs)
+            .flatMap((pack) => pack.entries.map((entry) => [hex(entry.oid), pack] as const)),
+        );
+        const existing = appendable.get(key);
+        if (existing !== undefined) {
+          const slice = largeSlices.findIndex((candidate) => candidate.existing === existing);
+          const whole = existing.entries.find((entry) => entry.offset === 12)?.size ?? 0;
+          sliceOf[index] =
+            slice >= 0
+              ? slice
+              : newSlice(whole, { bytes: existing.size - 20 - existing.wholeEnd, existing });
+        }
       }
+      await resolveFrom(index);
     }
     for (const key of refBases.keys()) {
       throw new Error(
@@ -771,7 +711,6 @@ export async function storePack(options: StorePackOptions): Promise<StoredPack> 
       throw new Error("the received pack has deltas whose base it does not hold");
     }
 
-    // 3. Write the result.
     const isMoved = new Uint8Array(count);
     let moved = 0;
     let thin = false;
@@ -904,7 +843,6 @@ export async function storePack(options: StorePackOptions): Promise<StoredPack> 
         temporaries.delete(temporary);
       }
 
-      // Large-object packs: the whole blob first, then the deltas as received.
       const largePacks = new Map<number, number[]>();
       for (let index = 0; index < count; index++) {
         if (sliceOf[index] < 0) continue;
@@ -913,11 +851,23 @@ export async function storePack(options: StorePackOptions): Promise<StoredPack> 
         else members.push(index);
         largePacks.set(sliceOf[index], members);
       }
-      for (const members of largePacks.values()) {
+      for (const [slice, members] of largePacks) {
+        const { existing } = largeSlices[slice];
         const temporary = `${packDir}/tmp_pack_${randomSuffix()}`;
         temporaries.add(temporary);
-        const pack = await PackWriter.create(files, temporary, members.length);
+        const pack = await PackWriter.create(
+          files,
+          temporary,
+          (existing?.entries.length ?? 0) + members.length,
+        );
         const entries: IndexEntry[] = [];
+        if (existing !== undefined) {
+          // The same entries at the same offsets: only the count before
+          // them and the checksum after them change.
+          const old = new FileReader(files, existing.pack, existing.size);
+          await copyRange(old, 12, existing.size - 20, (bytes) => pack.write(bytes));
+          entries.push(...existing.entries);
+        }
         for (const index of members) {
           const position = pack.position;
           let crc = 0;
@@ -954,15 +904,21 @@ export async function storePack(options: StorePackOptions): Promise<StoredPack> 
         const name = `${packDir}/pack-${hex(checksum)}`;
         await install(temporary, name, buildPackIndex(entries, checksum));
         temporaries.delete(temporary);
+        if (existing !== undefined) superseded.push(existing.pack);
+        const first = existing?.entries.length ?? 0;
         for (const [at, index] of members.entries()) {
           large.set(hex(oidOf(index)), {
             pack: `${name}.pack`,
-            offset: entries[at].offset,
+            offset: entries[first + at].offset,
             size: sizes[index],
           });
         }
       }
       await files.remove(options.path);
+    }
+    for (const pack of superseded) {
+      await files.remove(pack.replace(/\.pack$/, ".idx")).catch(() => undefined);
+      await files.remove(pack).catch(() => undefined);
     }
   } catch (error) {
     // Leave nothing half done behind: sync would carry it to the container.

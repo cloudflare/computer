@@ -10,7 +10,6 @@
 // a time and reads the base through a callback, so neither the base,
 // the delta nor the result has to fit in memory.
 
-/** Read one size from the start of a delta. */
 function readSize(delta: Uint8Array, at: number): [size: number, next: number] {
   let size = 0;
   let shift = 1;
@@ -24,14 +23,12 @@ function readSize(delta: Uint8Array, at: number): [size: number, next: number] {
   return [size, at];
 }
 
-/** The base and result sizes a delta starts with. */
 export function deltaSizes(delta: Uint8Array): { baseSize: number; resultSize: number } {
   const [baseSize, next] = readSize(delta, 0);
   const [resultSize] = readSize(delta, next);
   return { baseSize, resultSize };
 }
 
-/** Rebuild an object from its base and a delta, all in memory. */
 export function applyDelta(base: Uint8Array, delta: Uint8Array): Uint8Array {
   const [baseSize, afterBase] = readSize(delta, 0);
   if (baseSize !== base.byteLength) {
@@ -71,7 +68,6 @@ export function applyDelta(base: Uint8Array, delta: Uint8Array): Uint8Array {
   return out;
 }
 
-/** Bytes copied from the base per read. */
 const COPY_STEP = 512 * 1024;
 
 /**
@@ -133,7 +129,6 @@ export class DeltaApplier {
     }
   }
 
-  /** Check the delta ended where it should. */
   finish(): void {
     if (!this.#headerDone || this.#inserting > 0 || this.#pending.length > 0) {
       throw new Error("delta ends inside an instruction");

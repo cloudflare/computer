@@ -4,12 +4,10 @@
 // whole packfile, or a whole object, in memory. The streaming clone
 // reads and writes ranges instead, so a file of any size passes through
 // a bounded window. `PackFiles` is the little it needs: the workspace's
-// SQLite provider has it natively (`providerFiles`), and so does
-// `node:fs/promises` (`promiseFiles`), which the Node tests use.
+// SQLite provider has it natively (`providerFiles`).
 
 import type { SQLiteWorkspaceProvider } from "@cloudflare/dofs";
 
-/** Ranged access to the files of the filesystem a clone writes to. */
 export interface PackFiles {
   /** Create `path`, or empty it if it exists. Its parent must exist. */
   create(path: string, mode?: number): Promise<void>;
@@ -20,17 +18,14 @@ export interface PackFiles {
   write(path: string, bytes: Uint8Array, position: number): Promise<void>;
   /** Up to `length` bytes from `position`; fewer only at the end of the file. */
   read(path: string, position: number, length: number): Promise<Uint8Array>;
-  /** The file's size in bytes. */
   size(path: string): Promise<number>;
   /** Create a directory and any missing parents. */
   mkdir(path: string): Promise<void>;
   rename(from: string, to: string): Promise<void>;
   remove(path: string): Promise<void>;
-  /** The names of the entries in a directory. */
   list(path: string): Promise<string[]>;
 }
 
-/** `PackFiles` over the workspace's SQLite provider. */
 export function providerFiles(provider: SQLiteWorkspaceProvider): PackFiles {
   return {
     async create(path, mode) {
@@ -60,87 +55,12 @@ export function providerFiles(provider: SQLiteWorkspaceProvider): PackFiles {
   };
 }
 
-/** The subset of `node:fs/promises` that `promiseFiles` uses. */
-export interface PromiseFs {
-  open(
-    path: string,
-    flags: string,
-    mode?: number,
-  ): Promise<{
-    read(
-      buffer: Uint8Array,
-      offset: number,
-      length: number,
-      position: number,
-    ): Promise<{ bytesRead: number }>;
-    write(buffer: Uint8Array, offset: number, length: number, position: number): Promise<unknown>;
-    close(): Promise<void>;
-  }>;
-  stat(path: string): Promise<{ size: number }>;
-  mkdir(path: string, options: { recursive: true }): Promise<unknown>;
-  rename(from: string, to: string): Promise<void>;
-  unlink(path: string): Promise<void>;
-  readdir(path: string): Promise<string[]>;
-}
-
-/** `PackFiles` over `node:fs/promises`, or anything shaped like it. */
-export function promiseFiles(fs: PromiseFs): PackFiles {
-  return {
-    async create(path, mode) {
-      await (await fs.open(path, "w", mode)).close();
-    },
-    async write(path, bytes, position) {
-      const handle = await fs.open(path, "r+");
-      try {
-        await handle.write(bytes, 0, bytes.byteLength, position);
-      } finally {
-        await handle.close();
-      }
-    },
-    async read(path, position, length) {
-      const handle = await fs.open(path, "r");
-      try {
-        const buffer = new Uint8Array(length);
-        let filled = 0;
-        while (filled < length) {
-          const { bytesRead } = await handle.read(
-            buffer,
-            filled,
-            length - filled,
-            position + filled,
-          );
-          if (bytesRead === 0) break;
-          filled += bytesRead;
-        }
-        return filled === length ? buffer : buffer.subarray(0, filled);
-      } finally {
-        await handle.close();
-      }
-    },
-    async size(path) {
-      return (await fs.stat(path)).size;
-    },
-    async mkdir(path) {
-      await fs.mkdir(path, { recursive: true });
-    },
-    async rename(from, to) {
-      await fs.rename(from, to);
-    },
-    async remove(path) {
-      await fs.unlink(path);
-    },
-    async list(path) {
-      return fs.readdir(path);
-    },
-  };
-}
-
 /**
  * The workspace stores files in 512 KiB chunks, so writes of exactly
  * that size, at offsets that are multiples of it, each replace one
  * chunk and never rewrite a neighbour.
  */
-export const WRITE_CHUNK = 512 * 1024;
+const WRITE_CHUNK = 512 * 1024;
 
 /** Appends to a file in `WRITE_CHUNK`-sized, aligned writes. */
 export class FileWriter {
@@ -155,7 +75,6 @@ export class FileWriter {
     this.#path = path;
   }
 
-  /** Create (or empty) `path` and return a writer that appends to it. */
   static async create(files: PackFiles, path: string, mode?: number): Promise<FileWriter> {
     await files.create(path, mode);
     return new FileWriter(files, path);
@@ -165,7 +84,6 @@ export class FileWriter {
     return this.#path;
   }
 
-  /** Bytes written so far, buffered or not. */
   get position(): number {
     return this.#flushed + this.#buffered;
   }

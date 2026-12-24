@@ -468,8 +468,6 @@ async function serveGit(req: IncomingMessage, res: ServerResponse, url: URL): Pr
   res.writeHead(404).end();
 }
 
-// -- workerd's memory -------------------------------------------------
-
 /** The workerd processes started by this Node process, newest last. */
 function workerdProcesses(): number[] {
   const parents = new Map<number, number>();

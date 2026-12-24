@@ -387,7 +387,6 @@ export function createGitClient({
       if (!fsPromise) fsPromise = adapter(workspaceProvider());
       return fsPromise;
     };
-    // Bounded: isomorphic-git would otherwise keep every pack it reads.
     const cache = packCache();
 
     // Memoised module loaders. Each holds the promise returned by
