@@ -512,7 +512,6 @@ describe("read-write passthrough mounts", () => {
       await ws.git.pull({ dir: "/repo", ref: "main" });
 
       expect(await ws.fs.readFile("/repo/b.md", "utf8")).toBe("two\n");
-      expect(mount.files.has(".git/COMPUTER_PULL_BASE")).toBe(false);
     } finally {
       await rm(source, { recursive: true, force: true });
     }

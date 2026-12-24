@@ -11,10 +11,15 @@
 // leaves it alone.
 //
 // A pull's working tree may hold changes of its own. Given `before`,
-// the commit the working tree was checked out from, a large file is
-// written only where the working tree and the index are as `before`
-// left them. Anything else is left for isomorphic-git's checkout, which
-// refuses to overwrite a change.
+// HEAD as the pull found it, a large file is written only where the
+// working tree matches the index, and the index entry is `before`'s
+// unless HEAD already was the target. Anything else is left for
+// isomorphic-git's checkout, which refuses to overwrite a change.
+//
+// When HEAD already is the target, as when a pull is retried after its
+// merge moved HEAD but its checkout was refused or cut short, every
+// large file in the tree is checked against the index, so those the
+// checkout didn't reach are still streamed.
 
 import { createHash } from "node:crypto";
 
@@ -132,7 +137,7 @@ async function findLargeBlobs(
       }
     }
   };
-  await walk(commit, "", before);
+  await walk(commit, "", before === commit ? undefined : before);
   return found;
 }
 
@@ -280,23 +285,29 @@ async function plainPath(
   return true;
 }
 
-/** Whether a pull may write `path`: it is as `before` left it, in the working tree and the index. */
+/**
+ * Whether a pull may write `path`: the working tree matches the index
+ * there, and the index entry is `before`'s. When HEAD already is the
+ * target (`retry`), `before` says nothing about the index: the entry
+ * only has to match the working tree.
+ */
 async function untouched(
   options: CheckoutLargeBlobsOptions & { before: string },
   fs: { lstat(path: string): Promise<Stats> },
   entries: Map<string, Uint8Array>,
   path: string,
+  retry: boolean,
 ): Promise<boolean> {
-  const previous = await pathOid(options, options.before, path);
+  const previous = retry ? undefined : await pathOid(options, options.before, path);
   const entry = entries.get(path);
   const stats = await lstatOrUndefined(fs, join(options.dir, path));
   if (stats === undefined) return previous === undefined && entry === undefined;
-  if (previous === undefined || previous === CHANGED || entry === undefined) return false;
-  if (!isFile(stats)) return false;
+  if (entry === undefined || !isFile(stats)) return false;
+  if (!retry && (previous === undefined || previous === CHANGED)) return false;
   const view = new DataView(entry.buffer, entry.byteOffset, entry.byteLength);
   const [mtime] = seconds(stats.mtimeMs, stats.mtime);
   return (
-    Buffer.from(entry.subarray(40, 60)).toString("hex") === previous &&
+    (retry || Buffer.from(entry.subarray(40, 60)).toString("hex") === previous) &&
     view.getUint32(36) === stats.size % MAX_UINT32 &&
     view.getUint32(8) === mtime % MAX_UINT32
   );
@@ -351,7 +362,9 @@ export async function checkoutLargeBlobs(options: CheckoutLargeBlobsOptions): Pr
     const blob = large.get(oid);
     if (blob === undefined) continue;
     if (before !== undefined) {
-      if (!(await untouched({ ...options, before }, fs, byPath, path))) continue;
+      if (!(await untouched({ ...options, before }, fs, byPath, path, before === commit))) {
+        continue;
+      }
       // Already checked out, as it is when the file didn't change.
       const entry = byPath.get(path);
       if (entry && Buffer.from(entry.subarray(40, 60)).toString("hex") === oid) continue;

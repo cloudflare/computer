@@ -443,22 +443,8 @@ async function streamingPull(
   if (!currentBranch || !checkout || !resolveRef || !readTree) return false;
   const ref = opts.ref ?? (await currentBranch({ fs, dir })) ?? undefined;
   if (!ref) return false;
-  const head = await resolveRef({ fs, dir, ref: "HEAD" }).catch(() => undefined);
+  const before = await resolveRef({ fs, dir, ref: "HEAD" }).catch(() => undefined);
   const gitdir = opts.files ? await gitdirOf(opts.files, dir) : `${dir}/.git`;
-  // The commit the working tree and index were checked out from. The
-  // merge moves HEAD before the checkout, so when a pull's checkout was
-  // refused or cut short, a retry finds HEAD already at the target: the
-  // commit kept here until the checkout finishes is the true baseline.
-  const baseFile = `${gitdir}/${PULL_BASE}`;
-  // Written whole, as isomorphic-git writes its own files, so a
-  // passthrough mount takes it. Only an optimisation for a retry: a
-  // pull carries on without it.
-  const marker = (fs as { promises: MarkerFs }).promises;
-  const pending = await readPullBase(marker, baseFile);
-  const before = pending ?? head;
-  if (opts.files && head !== undefined && pending === undefined) {
-    await marker.writeFile(baseFile, `${head}\n`).catch(() => undefined);
-  }
   const intercepted = streaming(opts, gitdir);
   const { fetchHead, fetchHeadDescription } = await git.fetch({
     fs,
@@ -523,26 +509,7 @@ async function streamingPull(
     batchSize: CHECKOUT_BATCH,
     cache,
   });
-  await marker.unlink(baseFile).catch(() => undefined);
   return true;
-}
-
-/** Under the Git directory while a pull's checkout is unfinished: the commit it started from. */
-const PULL_BASE = "COMPUTER_PULL_BASE";
-
-interface MarkerFs {
-  readFile(path: string, options: { encoding: "utf8" }): Promise<string>;
-  writeFile(path: string, data: string): Promise<void>;
-  unlink(path: string): Promise<void>;
-}
-
-async function readPullBase(fs: MarkerFs, path: string): Promise<string | undefined> {
-  try {
-    const text = (await fs.readFile(path, { encoding: "utf8" })).trim();
-    return /^[0-9a-f]{40}$/.test(text) ? text : undefined;
-  } catch {
-    return undefined;
-  }
 }
 
 // ---------------------------------------------------------------

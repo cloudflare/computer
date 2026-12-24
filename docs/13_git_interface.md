@@ -891,9 +891,9 @@ files it fetched are written to the working tree a piece at a
 time, as `clone` writes them, unless the working tree or the
 index has changed that file; the checkout then refuses to
 overwrite the change, as Git would.
-Until the checkout finishes, `.git/COMPUTER_PULL_BASE` holds the
-commit the pull started from, so a pull retried after a refused or
-interrupted checkout still streams the large files it changed.
+A pull retried after its checkout was refused or cut short finds
+HEAD already at the target, and streams the large files whose index
+entries the checkout didn't reach.
 
 ### `merge`
 

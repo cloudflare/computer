@@ -214,7 +214,6 @@ describe("fetch and pull, streaming a thin pack to disk", () => {
     expect(await readFile(join(dir, "data.bin"))).toEqual(
       await readFile(join(upstream, "data.bin")),
     );
-    expect(fs.existsSync(join(dir, ".git/COMPUTER_PULL_BASE"))).toBe(false);
   });
 
   it("pulls large files an earlier fetch brought", async () => {
