@@ -627,10 +627,11 @@ push succeeds and the remote's tip matches, while every earlier commit is
 missing. Ask for a shallow clone when the history genuinely is not needed.
 
 Clone streams the fetched pack to the workspace and indexes it
-from there, so its memory doesn't grow with the repository.
+from there, so its memory doesn't grow with the size of the pack
+or of the files in it.
 Blobs over 8 MiB are stored in packs of their own, one each,
 and written to the working tree a piece at a time. Everything
-else goes in packs of at most 8 MiB of objects, so later
+else goes in packs of about 8 MiB, so later
 `isomorphic-git` calls read one small pack for a commit, a tree
 or an ordinary file, and a large file's pack only when they need
 that file. A pack that arrives smaller than that, with no large

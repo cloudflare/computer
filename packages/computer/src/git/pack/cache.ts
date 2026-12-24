@@ -15,14 +15,71 @@
 // that watches each pack's `pack` property. Once the packs loaded add up
 // to more than `budget` bytes, the least recently read are dropped from
 // the map, index, pack, objects and all. A read already under way keeps
-// its own reference, and the next read of that pack loads it again.
+// its own reference, and the next read of that pack loads it again. The
+// objects each pack keeps are bounded too, to `DEFAULT_OBJECT_CACHE_BYTES`,
+// least recently read out first, so even a pack whose deltas rebuild to
+// far more than its size can't fill memory.
 
 /** Bytes of loaded packs kept, beyond the one being read. */
 export const DEFAULT_PACK_CACHE_BYTES = 8 * 1024 * 1024;
 
+/** Bytes of rebuilt objects each pack keeps. */
+export const DEFAULT_OBJECT_CACHE_BYTES = 8 * 1024 * 1024;
+
 /** What isomorphic-git's GitPackIndex has that this touches. */
 interface PackIndex {
   pack?: unknown;
+  offsetCache?: unknown;
+}
+
+/** The size of an object isomorphic-git keeps, as `{ type, object }`. */
+function sizeOf(value: unknown): number {
+  const object = (value as { object?: { byteLength?: number } } | undefined)?.object;
+  return object?.byteLength ?? 0;
+}
+
+/**
+ * A stand-in for a pack index's `offsetCache`, a plain object of
+ * objects by offset, that keeps at most `budget` bytes of them, least
+ * recently read out first.
+ */
+function boundedObjects(budget: number): Record<string, unknown> {
+  const entries = new Map<string, unknown>();
+  let bytes = 0;
+  return new Proxy<Record<string, unknown>>(
+    {},
+    {
+      get(_target, key) {
+        if (typeof key !== "string") return undefined;
+        const value = entries.get(key);
+        if (value !== undefined) {
+          entries.delete(key);
+          entries.set(key, value);
+        }
+        return value;
+      },
+      set(_target, key, value) {
+        if (typeof key !== "string") return true;
+        if (entries.has(key)) {
+          bytes -= sizeOf(entries.get(key));
+          entries.delete(key);
+        }
+        const size = sizeOf(value);
+        if (size > budget) return true;
+        entries.set(key, value);
+        bytes += size;
+        for (const [oldest, kept] of entries) {
+          if (bytes <= budget) break;
+          entries.delete(oldest);
+          bytes -= sizeOf(kept);
+        }
+        return true;
+      },
+      has(_target, key) {
+        return typeof key === "string" && entries.has(key);
+      },
+    },
+  );
 }
 
 const PACKFILE_CACHE = "PackfileCache";
@@ -61,6 +118,9 @@ class BoundedPackMap extends Map<string, unknown> {
   }
 
   #watch(filename: string, index: PackIndex): void {
+    if (index.offsetCache && typeof index.offsetCache === "object") {
+      index.offsetCache = boundedObjects(DEFAULT_OBJECT_CACHE_BYTES);
+    }
     let pack = index.pack;
     Object.defineProperty(index, "pack", {
       configurable: true,

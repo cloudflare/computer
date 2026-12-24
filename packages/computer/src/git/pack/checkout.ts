@@ -53,6 +53,16 @@ interface Stats {
   uid: number;
   gid: number;
   size: number;
+  isFile?(): boolean;
+  isDirectory?(): boolean;
+}
+
+function isFile(stats: Stats): boolean {
+  return stats.isFile ? stats.isFile() : (stats.mode & 0o170000) === 0o100000;
+}
+
+function isDirectory(stats: Stats): boolean {
+  return stats.isDirectory ? stats.isDirectory() : (stats.mode & 0o170000) === 0o040000;
 }
 
 export interface CheckoutLargeBlobsOptions {
@@ -100,6 +110,8 @@ async function findLargeBlobs(
   const walk = async (oid: string, prefix: string): Promise<void> => {
     const { tree } = await git.readTree({ fs, dir, oid, cache });
     for (const entry of tree) {
+      // A name isomorphic-git's checkout would refuse is left for it to refuse.
+      if (!safeName(entry.path)) continue;
       const path = prefix === "" ? entry.path : `${prefix}/${entry.path}`;
       if (paths && !paths.some((base) => worthWalking(path, base))) continue;
       if (entry.type === "tree") await walk(entry.oid, path);
@@ -110,6 +122,23 @@ async function findLargeBlobs(
   };
   await walk(commit, "");
   return found;
+}
+
+/**
+ * Whether a tree entry's name is one this may write: not empty, `.` or
+ * `..`, no separator, and not `.git` in any case. A hostile repository
+ * could otherwise aim a large file into `.git` or out of the checkout.
+ */
+function safeName(name: string): boolean {
+  return (
+    name !== "" &&
+    name !== "." &&
+    name !== ".." &&
+    !name.includes("/") &&
+    !name.includes("\\") &&
+    !name.includes("\0") &&
+    name.toLowerCase() !== ".git"
+  );
 }
 
 // isomorphic-git's normalizeMode, for files.
@@ -182,7 +211,8 @@ async function pathOid(
   path: string,
 ): Promise<string | undefined> {
   let oid = commit;
-  for (const name of path.split("/")) {
+  const names = path.split("/");
+  for (const [at, name] of names.entries()) {
     const { tree } = await options.git.readTree({
       fs: options.fs,
       dir: options.dir,
@@ -191,10 +221,16 @@ async function pathOid(
     });
     const entry = tree.find((candidate) => candidate.path === name);
     if (entry === undefined) return undefined;
+    // A file where a directory is now, or a link or submodule where the
+    // file is now: not something this writes over.
+    if (at < names.length - 1 ? entry.type !== "tree" : entry.type !== "blob") return CHANGED;
     oid = entry.oid;
   }
   return oid;
 }
+
+/** What `pathOid` answers when the path held something else than a file. */
+const CHANGED = "changed";
 
 async function lstatOrUndefined(
   fs: { lstat(path: string): Promise<Stats> },
@@ -208,6 +244,21 @@ async function lstatOrUndefined(
   }
 }
 
+/** Whether every directory on the way to `path` is a directory, and `path` a file or nothing. */
+async function plainPath(
+  fs: { lstat(path: string): Promise<Stats> },
+  dir: string,
+  path: string,
+): Promise<boolean> {
+  const names = path.split("/");
+  for (let at = 1; at <= names.length; at++) {
+    const stats = await lstatOrUndefined(fs, join(dir, names.slice(0, at).join("/")));
+    if (stats === undefined) return true;
+    if (at < names.length ? !isDirectory(stats) : !isFile(stats)) return false;
+  }
+  return true;
+}
+
 /** Whether a pull may write `path`: it is as `before` left it, in the working tree and the index. */
 async function untouched(
   options: CheckoutLargeBlobsOptions & { before: string },
@@ -219,7 +270,8 @@ async function untouched(
   const entry = entries.get(path);
   const stats = await lstatOrUndefined(fs, join(options.dir, path));
   if (stats === undefined) return previous === undefined && entry === undefined;
-  if (previous === undefined || entry === undefined) return false;
+  if (previous === undefined || previous === CHANGED || entry === undefined) return false;
+  if (!isFile(stats)) return false;
   const view = new DataView(entry.buffer, entry.byteOffset, entry.byteLength);
   const [mtime] = seconds(stats.mtimeMs, stats.mtime);
   return (
@@ -256,9 +308,16 @@ export async function checkoutLargeBlobs(options: CheckoutLargeBlobsOptions): Pr
   for (const { path, oid, mode } of found) {
     const blob = large.get(oid);
     if (blob === undefined) continue;
-    if (before !== undefined && !(await untouched({ ...options, before }, fs, byPath, path))) {
-      continue;
+    if (before !== undefined) {
+      if (!(await untouched({ ...options, before }, fs, byPath, path))) continue;
+      // Already checked out, as it is when the file didn't change.
+      const entry = byPath.get(path);
+      if (entry && Buffer.from(entry.subarray(40, 60)).toString("hex") === oid) continue;
     }
+    // Never write through a link: leave the path to isomorphic-git's
+    // checkout if it, or a directory on the way to it, isn't a plain
+    // file or directory.
+    if (!(await plainPath(fs, dir, path))) continue;
     const target = join(dir, path);
     const parent = target.slice(0, target.lastIndexOf("/"));
     if (parent !== "") await files.mkdir(parent);
@@ -281,6 +340,13 @@ export async function checkoutLargeBlobs(options: CheckoutLargeBlobsOptions): Pr
   }
   if (added.length === 0) return [];
 
+  // Read the index again: it may have changed while the files streamed.
+  try {
+    entries = parseIndex(await fs.readFile(indexPath));
+  } catch (error) {
+    if ((error as { code?: string }).code !== "ENOENT") throw error;
+    entries = [];
+  }
   const replaced = new Set(added.map((entry) => Buffer.from(entry.path).toString("latin1")));
   entries = entries.filter((entry) => !replaced.has(Buffer.from(entry.path).toString("latin1")));
   entries.push(...added);

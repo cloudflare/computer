@@ -12,8 +12,9 @@
 
 import { applyDelta, DeltaApplier, deltaSizes } from "./delta";
 import { FileReader, FileWriter, type PackFiles } from "./files";
-import { parseEntryHeader, randomSuffix, TAG, TYPE_CODES, u32 } from "./format";
+import { BLOB, hex, parseEntryHeader, randomSuffix, TAG, TYPE_CODES, u32 } from "./format";
 import { inflateStreaming, inflateWhole } from "./inflate";
+import type { LargeBlob } from "./store";
 
 /** An object read from the repository. */
 export interface LocalObject {
@@ -303,4 +304,37 @@ export function readerOf(
   if (bytes) return async (position, length) => bytes.subarray(position, position + length);
   if (file) return (position, length) => file.read(position, length);
   throw new Error("object has no content");
+}
+
+/**
+ * The large blobs already stored in packs of their own, as clone, fetch
+ * and pull store blobs over `largeObjectSize`, by object ID. A pull
+ * after a separate fetch finds what to stream here.
+ */
+export async function largeBlobsOnDisk(
+  files: PackFiles,
+  gitdir: string,
+  largeObjectSize: number,
+): Promise<Map<string, LargeBlob>> {
+  const dir = `${gitdir}/objects/pack`;
+  const found = new Map<string, LargeBlob>();
+  let names: string[];
+  try {
+    names = await files.list(dir);
+  } catch {
+    return found;
+  }
+  for (const name of names) {
+    if (!/^pack-[0-9a-f]+\.idx$/.test(name)) continue;
+    const head = await files.read(`${dir}/${name}`, 0, 8 + 1024 + 20);
+    if (head.byteLength < 8 + 1024 + 20 || u32(head, 0) !== 0xff744f63 || u32(head, 4) !== 2) {
+      continue;
+    }
+    if (u32(head, 8 + 255 * 4) !== 1) continue;
+    const pack = `${dir}/${name.replace(/\.idx$/, ".pack")}`;
+    const entry = parseEntryHeader(await files.read(pack, 12, 16), 12);
+    if (entry.kind !== BLOB || entry.size <= largeObjectSize) continue;
+    found.set(hex(head.subarray(8 + 1024, 8 + 1024 + 20)), { pack, size: entry.size });
+  }
+  return found;
 }

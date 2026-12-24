@@ -26,6 +26,8 @@ import type { GitHttpClient } from "./http";
 import { CHECKOUT_BATCH, checkoutLargeBlobs, type TreeReader } from "./pack/checkout";
 import { interceptPack } from "./pack/fetch";
 import type { PackFiles } from "./pack/files";
+import { largeBlobsOnDisk } from "./pack/local";
+import { DEFAULT_LARGE_OBJECT_SIZE } from "./pack/store";
 
 /** Shape isomorphic-git accepts for HTTP basic / bearer auth. */
 export interface GitAuth {
@@ -70,6 +72,7 @@ export interface IsomorphicGitNetworkClient extends Partial<TreeReader> {
     ref: string;
     remote?: string;
     onProgress?: ProgressCallback;
+    dryRun?: boolean;
     nonBlocking?: boolean;
     batchSize?: number;
     cache?: object;
@@ -455,8 +458,20 @@ async function streamingPull(
     committer,
     cache,
   });
-  const large = intercepted?.stored()?.large;
-  if (opts.files && large && large.size > 0 && before !== undefined) {
+  // Large files this fetch brought, and any an earlier fetch did.
+  const large = new Map([
+    ...(opts.files
+      ? await largeBlobsOnDisk(
+          opts.files,
+          gitdirOf(dir),
+          opts.largeObjectSize ?? DEFAULT_LARGE_OBJECT_SIZE,
+        )
+      : []),
+    ...(intercepted?.stored()?.large ?? []),
+  ]);
+  if (opts.files && large.size > 0 && before !== undefined) {
+    // Find any conflict first, so a refused checkout writes nothing.
+    await checkout({ fs, dir, ref, remote: opts.remote, dryRun: true, cache });
     await checkoutLargeBlobs({
       git: { resolveRef, readTree },
       fs: fs as { promises: object },

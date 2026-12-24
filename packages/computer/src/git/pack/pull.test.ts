@@ -176,4 +176,71 @@ describe("fetch and pull, streaming a thin pack to disk", () => {
     ).rejects.toThrow(/conflict|overwritten|Checkout/i);
     expect(await readFile(join(dir, "data.bin"), "utf8")).toBe("changed here\n");
   });
+
+  it("pulls large files an earlier fetch brought", async () => {
+    const { dir, upstream } = await cloneThenAdvance("fetch-then-pull");
+    const deps = {
+      git: git as unknown as IsomorphicGitNetworkClient,
+      fs,
+      files,
+      dir,
+      remote: "origin",
+      ref: "main",
+      cache: {},
+      largeObjectSize: LARGE,
+    };
+    await fetchWith({ ...deps, http: uploadPack(upstream) });
+
+    await pullWith({ ...deps, http: uploadPack(upstream), author });
+
+    check(dir);
+    expect(run(dir, "status", "--porcelain")).toBe("");
+    expect(await readFile(join(dir, "data.bin"))).toEqual(
+      await readFile(join(upstream, "data.bin")),
+    );
+  });
+
+  it("never writes a large file through a link the pull replaces", async () => {
+    const outside = join(root, "outside.txt");
+    await writeFile(outside, "keep me\n");
+    const linked = join(root, "linked");
+    fs.mkdirSync(linked);
+    run(linked, "init", "-q", "-b", "main");
+    fs.symlinkSync(outside, join(linked, "data.bin"));
+    run(linked, "add", "-A");
+    run(linked, "commit", "-q", "-m", "a link");
+    const dir = join(root, "linked-clone");
+    fs.mkdirSync(dir);
+    await cloneWith({
+      git: git as unknown as IsomorphicGitClient,
+      fs,
+      http: uploadPack(linked),
+      files,
+      url: "https://example.test/linked.git",
+      dir,
+      cache: {},
+      largeObjectSize: LARGE,
+    });
+    expect(fs.lstatSync(join(dir, "data.bin")).isSymbolicLink()).toBe(true);
+    // Upstream, the link becomes a large file.
+    fs.unlinkSync(join(linked, "data.bin"));
+    fs.writeFileSync(join(linked, "data.bin"), noise("replaces the link", 64 * 1024));
+    run(linked, "add", "-A");
+    run(linked, "commit", "-q", "-m", "a large file");
+
+    await pullWith({
+      git: git as unknown as IsomorphicGitNetworkClient,
+      fs,
+      http: uploadPack(linked),
+      files,
+      dir,
+      remote: "origin",
+      ref: "main",
+      author,
+      cache: {},
+      largeObjectSize: LARGE,
+    }).catch(() => undefined);
+
+    expect(await readFile(outside, "utf8")).toBe("keep me\n");
+  });
 });

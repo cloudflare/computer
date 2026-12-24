@@ -212,6 +212,33 @@ describe("storePack", () => {
     );
   });
 
+  it("refuses a pack that claims more objects than it can hold, before sizing anything by it", async () => {
+    const header = Buffer.from("5041434b00000002ffffffff", "hex");
+    const body = Buffer.concat([header, Buffer.alloc(40)]);
+    const { gitdir, path } = target("huge-count", body);
+
+    await expect(storePack({ files, gitdir, path })).rejects.toThrow(/claims more objects/);
+  });
+
+  it("removes what it wrote when writing fails part way", async () => {
+    const { gitdir, path } = target("fails", refDeltaPack());
+    let writes = 0;
+    const failing = {
+      ...files,
+      async write(file: string, bytes: Uint8Array, position: number): Promise<void> {
+        // Fail once a few packs are under way.
+        if (file.includes("/tmp_pack_") && ++writes > 3) throw new Error("disk full");
+        return files.write(file, bytes, position);
+      },
+    };
+
+    await expect(
+      storePack({ files: failing, gitdir, path, largeObjectSize: 1024, packSize: 4096 }),
+    ).rejects.toThrow("disk full");
+    // Only the received pack is left, for its caller to remove.
+    expect(fs.readdirSync(join(gitdir, "objects/pack"))).toEqual(["tmp_pack_received"]);
+  });
+
   it("refuses data that isn't a pack", async () => {
     const { gitdir, path } = target("not-a-pack", Buffer.from("PACX".padEnd(64, "\0")));
 

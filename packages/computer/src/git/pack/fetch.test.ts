@@ -164,4 +164,23 @@ describe("interceptPack", () => {
     await expect(intercepted.http.request(FETCH)).rejects.toThrow("upload-pack: out of memory");
     expect(fs.readdirSync(join(gitdir, "objects/pack"))).toEqual([]);
   });
+
+  it("leaves the response to isomorphic-git where the pack can't be written in pieces", async () => {
+    const response = Buffer.concat([pkt("NAK\n"), ...sideband(1, pack), Buffer.from("0000")]);
+    const unsupported = {
+      ...files,
+      async create(): Promise<void> {
+        throw Object.assign(new Error("not supported in a passthrough mount"), { code: "ENOTSUP" });
+      },
+    };
+    const intercepted = interceptPack(answering(response), {
+      files: unsupported,
+      gitdir: freshGitdir(),
+    });
+
+    const result = (await intercepted.http.request(FETCH)) as { body: unknown };
+
+    expect(await readAll(result.body)).toEqual(response);
+    expect(intercepted.stored()).toBeUndefined();
+  });
 });

@@ -303,6 +303,16 @@ export function interceptPack(http: GitHttpClient, options: InterceptPackOptions
         const temporary = `${options.gitdir}/objects/pack/tmp_pack_${Buffer.from(
           crypto.getRandomValues(new Uint8Array(8)),
         ).toString("hex")}`;
+        // Where the workspace can't write the pack a piece at a time (a
+        // passthrough mount) or `.git` isn't a directory, leave the
+        // response to isomorphic-git, as before.
+        try {
+          await options.files.create(temporary);
+        } catch (error) {
+          const code = (error as { code?: string }).code;
+          if (code === "ENOTSUP" || code === "ENOTDIR" || code === "ENOENT") return response;
+          throw error;
+        }
         let receiver: PackReceiver | undefined;
         try {
           for await (const packet of packets(bodyChunks(response.body))) {
@@ -319,7 +329,9 @@ export function interceptPack(http: GitHttpClient, options: InterceptPackOptions
               preamble.push(encodePacket(packet.slice()));
             }
           }
-          if (receiver !== undefined) {
+          if (receiver === undefined) {
+            await options.files.remove(temporary);
+          } else {
             await receiver.finish();
             stored = await storePack({
               files: options.files,
@@ -331,7 +343,7 @@ export function interceptPack(http: GitHttpClient, options: InterceptPackOptions
             });
           }
         } catch (error) {
-          if (receiver !== undefined) await options.files.remove(temporary).catch(() => undefined);
+          await options.files.remove(temporary).catch(() => undefined);
           throw error;
         }
         const replay =

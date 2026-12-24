@@ -148,7 +148,7 @@ class ObjectCache {
     if (bytes.byteLength > this.#limit / 2 || this.#entries.has(index)) return;
     // zlib hands back small results as views of a bigger buffer, which
     // would keep the whole buffer alive. Keep only the object.
-    if (bytes.byteLength !== bytes.buffer.byteLength) bytes = bytes.slice();
+    if (bytes.byteLength !== bytes.buffer.byteLength) bytes = new Uint8Array(bytes);
     this.#entries.set(index, bytes);
     this.#bytes += bytes.byteLength;
     for (const [key, value] of this.#entries) {
@@ -329,6 +329,10 @@ export async function storePack(options: StorePackOptions): Promise<StoredPack> 
   const count = u32(header, 8);
   const packChecksum = (await reader.read(reader.size - 20, 20)).slice();
   const packEnd = reader.size - 20;
+  // Every entry takes at least two bytes. Check before sizing tables by
+  // a count the server chose.
+  if (count > (packEnd - 12) / 2)
+    throw new Error("the received pack claims more objects than it holds");
 
   // What the scan learns about each entry, in pack order.
   const offsets = new Float64Array(count);
@@ -454,376 +458,404 @@ export async function storePack(options: StorePackOptions): Promise<StoredPack> 
   }
   let externals = count;
 
-  // 2. Resolve deltas.
-  const cache = new ObjectCache(options.cacheBytes ?? DEFAULT_CACHE_BYTES);
-  const scratch = new Map<number, { path: string; reader: FileReader }>();
+  // Large objects rebuilt to files, by index. A reader is made for each
+  // use, so no read-ahead window outlives it.
+  const scratch = new Map<number, string>();
   const written: string[] = [];
   const large = new Map<string, LargeBlob>();
-  const local = new LocalObjects({ files, gitdir, largeObjectSize });
+  // Packs being written, removed if this fails before they're renamed.
+  const temporaries = new Set<string>();
+  try {
+    // 2. Resolve deltas.
+    const cache = new ObjectCache(options.cacheBytes ?? DEFAULT_CACHE_BYTES);
+    const local = new LocalObjects({ files, gitdir, largeObjectSize });
 
-  // A rebuilt object of any size, streamed to `onData`.
-  const stream = async (
-    index: number,
-    onData: (bytes: Uint8Array) => void | Promise<void>,
-  ): Promise<void> => {
-    if (kinds[index] === EXTERNAL) {
-      const file = scratch.get(index);
-      if (file !== undefined) {
-        await copyRange(file.reader, 0, sizes[index], async (bytes) => onData(bytes));
+    // A rebuilt object of any size, streamed to `onData`.
+    const stream = async (
+      index: number,
+      onData: (bytes: Uint8Array) => void | Promise<void>,
+    ): Promise<void> => {
+      if (kinds[index] === EXTERNAL) {
+        const file = scratch.get(index);
+        if (file !== undefined) {
+          const reader = new FileReader(files, file, sizes[index]);
+          await copyRange(reader, 0, sizes[index], async (bytes) => onData(bytes));
+        } else {
+          await onData(await content(index));
+        }
+        return;
+      }
+      if (isWhole(index)) {
+        await inflateStreaming(reader, dataStarts[index], onData);
+        return;
+      }
+      const base = bases[index];
+      const readBase = await baseReader(base);
+      const applier = new DeltaApplier(sizes[base], readBase, onData);
+      await inflateStreaming(reader, dataStarts[index], (bytes) => applier.push(bytes));
+      applier.finish();
+    };
+
+    // A small object, whole.
+    const content = async (index: number): Promise<Uint8Array> => {
+      const cached = cache.get(index);
+      if (cached !== undefined) return cached;
+      let bytes: Uint8Array;
+      if (kinds[index] === EXTERNAL) {
+        const object = await local.read(hex(oidOf(index)));
+        if (object?.bytes === undefined) throw new Error(`object ${hex(oidOf(index))} is missing`);
+        bytes = object.bytes;
+      } else if (isWhole(index)) {
+        bytes = (
+          await inflateWhole(readerFor(entrySizes[index]), dataStarts[index], entrySizes[index])
+        ).bytes;
+      } else if (!isLarge(bases[index]) && entrySizes[index] <= largeObjectSize * 2) {
+        const base = await content(bases[index]);
+        const delta = (
+          await inflateWhole(readerFor(entrySizes[index]), dataStarts[index], entrySizes[index])
+        ).bytes;
+        bytes = applyDelta(base, delta);
       } else {
-        await onData(await content(index));
+        bytes = new Uint8Array(sizes[index]);
+        let at = 0;
+        await stream(index, (piece) => {
+          bytes.set(piece, at);
+          at += piece.byteLength;
+        });
       }
-      return;
-    }
-    if (isWhole(index)) {
-      await inflateStreaming(reader, dataStarts[index], onData);
-      return;
-    }
-    const base = bases[index];
-    const readBase = await baseReader(base);
-    const applier = new DeltaApplier(sizes[base], readBase, onData);
-    await inflateStreaming(reader, dataStarts[index], (bytes) => applier.push(bytes));
-    applier.finish();
-  };
+      cache.set(index, bytes);
+      return bytes;
+    };
 
-  // A small object, whole.
-  const content = async (index: number): Promise<Uint8Array> => {
-    const cached = cache.get(index);
-    if (cached !== undefined) return cached;
-    let bytes: Uint8Array;
-    if (kinds[index] === EXTERNAL) {
-      const object = await local.read(hex(oidOf(index)));
-      if (object?.bytes === undefined) throw new Error(`object ${hex(oidOf(index))} is missing`);
-      bytes = object.bytes;
-    } else if (isWhole(index)) {
-      bytes = (
-        await inflateWhole(readerFor(entrySizes[index]), dataStarts[index], entrySizes[index])
-      ).bytes;
-    } else if (!isLarge(bases[index]) && entrySizes[index] <= largeObjectSize * 2) {
-      const base = await content(bases[index]);
-      const delta = (
-        await inflateWhole(readerFor(entrySizes[index]), dataStarts[index], entrySizes[index])
-      ).bytes;
-      bytes = applyDelta(base, delta);
-    } else {
-      bytes = new Uint8Array(sizes[index]);
-      let at = 0;
-      await stream(index, (piece) => {
-        bytes.set(piece, at);
-        at += piece.byteLength;
+    // A large object, rebuilt into a scratch file once.
+    const scratchReader = async (index: number): Promise<FileReader> => {
+      const existing = scratch.get(index);
+      if (existing !== undefined) return new FileReader(files, existing, sizes[index]);
+      const path = `${packDir}/tmp_object_${randomSuffix()}`;
+      const writer = await FileWriter.create(files, path);
+      await stream(index, (bytes) => writer.write(bytes));
+      await writer.close();
+      scratch.set(index, path);
+      return new FileReader(files, path, sizes[index]);
+    };
+
+    const baseReader = async (
+      base: number,
+    ): Promise<(position: number, length: number) => Promise<Uint8Array>> => {
+      if (!isLarge(base)) {
+        const bytes = await content(base);
+        return async (position, length) => bytes.subarray(position, position + length);
+      }
+      const file = await scratchReader(base);
+      return (position, length) => file.read(position, length);
+    };
+
+    // Write a pack holding one object, and its index.
+    const writeObjectPack = async (
+      oid: Uint8Array,
+      fill: (pack: PackWriter) => Promise<number>,
+    ): Promise<string> => {
+      const temporary = `${packDir}/tmp_pack_${randomSuffix()}`;
+      temporaries.add(temporary);
+      const pack = await PackWriter.create(files, temporary, 1);
+      const crc = await fill(pack);
+      const checksum = await pack.finish();
+      const name = `${packDir}/pack-${hex(checksum)}`;
+      await files.rename(temporary, `${name}.pack`);
+      temporaries.delete(temporary);
+      await writeWhole(files, `${name}.idx`, buildPackIndex([{ oid, crc, offset: 12 }], checksum));
+      written.push(`${name}.pack`);
+      return `${name}.pack`;
+    };
+
+    // A large blob rebuilt from a delta goes straight to a pack of its own.
+    const storeRebuiltBlob = async (index: number): Promise<void> => {
+      // Not writeObjectPack: the object ID is only known once the stream ends.
+      const hash = objectHash(BLOB, sizes[index]);
+      let crc = 0;
+      const temporary = `${packDir}/tmp_pack_${randomSuffix()}`;
+      temporaries.add(temporary);
+      const writer = await PackWriter.create(files, temporary, 1);
+      const entry = entryHeader(BLOB, sizes[index]);
+      crc = CRC32.buf(entry, crc);
+      await writer.write(entry);
+      const deflater = new Deflater(async (bytes) => {
+        crc = CRC32.buf(bytes, crc);
+        await writer.write(bytes);
       });
-    }
-    cache.set(index, bytes);
-    return bytes;
-  };
-
-  // A large object, rebuilt into a scratch file once.
-  const scratchReader = async (index: number): Promise<FileReader> => {
-    const existing = scratch.get(index);
-    if (existing !== undefined) return existing.reader;
-    const path = `${packDir}/tmp_object_${randomSuffix()}`;
-    const writer = await FileWriter.create(files, path);
-    await stream(index, (bytes) => writer.write(bytes));
-    await writer.close();
-    const file = { path, reader: new FileReader(files, path, sizes[index]) };
-    scratch.set(index, file);
-    return file.reader;
-  };
-
-  const baseReader = async (
-    base: number,
-  ): Promise<(position: number, length: number) => Promise<Uint8Array>> => {
-    if (!isLarge(base)) {
-      const bytes = await content(base);
-      return async (position, length) => bytes.subarray(position, position + length);
-    }
-    const file = await scratchReader(base);
-    return (position, length) => file.read(position, length);
-  };
-
-  // Write a pack holding one object, and its index.
-  const writeObjectPack = async (
-    oid: Uint8Array,
-    fill: (pack: PackWriter) => Promise<number>,
-  ): Promise<string> => {
-    const temporary = `${packDir}/tmp_pack_${randomSuffix()}`;
-    const pack = await PackWriter.create(files, temporary, 1);
-    const crc = await fill(pack);
-    const checksum = await pack.finish();
-    const name = `${packDir}/pack-${hex(checksum)}`;
-    await files.rename(temporary, `${name}.pack`);
-    await writeWhole(files, `${name}.idx`, buildPackIndex([{ oid, crc, offset: 12 }], checksum));
-    written.push(`${name}.pack`);
-    return `${name}.pack`;
-  };
-
-  // A large blob rebuilt from a delta goes straight to a pack of its own.
-  const storeRebuiltBlob = async (index: number): Promise<void> => {
-    // Not writeObjectPack: the object ID is only known once the stream ends.
-    const hash = objectHash(BLOB, sizes[index]);
-    let crc = 0;
-    const temporary = `${packDir}/tmp_pack_${randomSuffix()}`;
-    const writer = await PackWriter.create(files, temporary, 1);
-    const entry = entryHeader(BLOB, sizes[index]);
-    crc = CRC32.buf(entry, crc);
-    await writer.write(entry);
-    const deflater = new Deflater(async (bytes) => {
-      crc = CRC32.buf(bytes, crc);
-      await writer.write(bytes);
-    });
-    await stream(index, async (bytes) => {
-      hash.update(bytes);
-      await deflater.push(bytes);
-    });
-    await deflater.end();
-    const oid = hash.digest();
-    const checksum = await writer.finish();
-    const name = `${packDir}/pack-${hex(checksum)}`;
-    await files.rename(temporary, `${name}.pack`);
-    await writeWhole(files, `${name}.idx`, buildPackIndex([{ oid, crc, offset: 12 }], checksum));
-    written.push(`${name}.pack`);
-    oids.set(oid, index * 20);
-    large.set(hex(oid), { pack: `${name}.pack`, size: sizes[index] });
-  };
-
-  // Resolve one delta whose base is resolved.
-  const resolve = async (index: number): Promise<void> => {
-    const base = bases[index];
-    const type = types[base];
-    types[index] = type;
-    if (type === BLOB && isLarge(index)) {
-      await storeRebuiltBlob(index);
-    } else if (!isLarge(index)) {
-      oids.set(
-        objectHash(type, sizes[index])
-          .update(await content(index))
-          .digest(),
-        index * 20,
-      );
-    } else {
-      const hash = objectHash(type, sizes[index]);
-      await stream(index, (bytes) => {
+      await stream(index, async (bytes) => {
         hash.update(bytes);
+        await deflater.push(bytes);
       });
-      oids.set(hash.digest(), index * 20);
-    }
-  };
+      await deflater.end();
+      const oid = hash.digest();
+      const checksum = await writer.finish();
+      const name = `${packDir}/pack-${hex(checksum)}`;
+      await files.rename(temporary, `${name}.pack`);
+      temporaries.delete(temporary);
+      await writeWhole(files, `${name}.idx`, buildPackIndex([{ oid, crc, offset: 12 }], checksum));
+      written.push(`${name}.pack`);
+      oids.set(oid, index * 20);
+      large.set(hex(oid), { pack: `${name}.pack`, size: sizes[index] });
+    };
 
-  // Children by base, for deltas that name their base by offset.
-  const firstChild = new Int32Array(capacity).fill(-1);
-  const nextSibling = new Int32Array(capacity).fill(-1);
-  for (let index = count - 1; index >= 0; index--) {
-    if (bases[index] >= 0) {
-      nextSibling[index] = firstChild[bases[index]];
-      firstChild[bases[index]] = index;
-    }
-  }
-  let deltas = 0;
-  for (let index = 0; index < count; index++) if (kinds[index] > TAG) deltas++;
-  let resolvedDeltas = 0;
-  // Depth first from a resolved object, so a delta's base is usually
-  // still in the cache.
-  const resolveFrom = async (root: number): Promise<void> => {
-    const stack = [root];
-    for (let index = stack.pop(); index !== undefined; index = stack.pop()) {
-      const children: number[] = [];
-      for (let child = firstChild[index]; child >= 0; child = nextSibling[child]) {
-        children.push(child);
+    // Resolve one delta whose base is resolved.
+    const resolve = async (index: number): Promise<void> => {
+      const base = bases[index];
+      const type = types[base];
+      types[index] = type;
+      if (type === BLOB && isLarge(index)) {
+        await storeRebuiltBlob(index);
+      } else if (!isLarge(index)) {
+        oids.set(
+          objectHash(type, sizes[index])
+            .update(await content(index))
+            .digest(),
+          index * 20,
+        );
+      } else {
+        const hash = objectHash(type, sizes[index]);
+        await stream(index, (bytes) => {
+          hash.update(bytes);
+        });
+        oids.set(hash.digest(), index * 20);
       }
-      const key = hex(oidOf(index));
-      const byName = refBases.get(key);
-      if (byName !== undefined) {
-        refBases.delete(key);
-        for (const child of byName) {
-          bases[child] = index;
+    };
+
+    // Children by base, for deltas that name their base by offset.
+    const firstChild = new Int32Array(capacity).fill(-1);
+    const nextSibling = new Int32Array(capacity).fill(-1);
+    for (let index = count - 1; index >= 0; index--) {
+      if (bases[index] >= 0) {
+        nextSibling[index] = firstChild[bases[index]];
+        firstChild[bases[index]] = index;
+      }
+    }
+    let deltas = 0;
+    for (let index = 0; index < count; index++) if (kinds[index] > TAG) deltas++;
+    let resolvedDeltas = 0;
+    // Depth first from a resolved object, so a delta's base is usually
+    // still in the cache.
+    const resolveFrom = async (root: number): Promise<void> => {
+      const stack = [root];
+      for (let index = stack.pop(); index !== undefined; index = stack.pop()) {
+        const children: number[] = [];
+        for (let child = firstChild[index]; child >= 0; child = nextSibling[child]) {
           children.push(child);
         }
+        const key = hex(oidOf(index));
+        const byName = refBases.get(key);
+        if (byName !== undefined) {
+          refBases.delete(key);
+          for (const child of byName) {
+            bases[child] = index;
+            children.push(child);
+          }
+        }
+        for (const child of children) {
+          await resolve(child);
+          resolvedDeltas++;
+          onProgress?.({ phase: "Resolving deltas", loaded: resolvedDeltas, total: deltas });
+          stack.push(child);
+        }
       }
-      for (const child of children) {
-        await resolve(child);
-        resolvedDeltas++;
-        onProgress?.({ phase: "Resolving deltas", loaded: resolvedDeltas, total: deltas });
-        stack.push(child);
+    };
+    for (let root = 0; root < count; root++) {
+      if (isWhole(root)) await resolveFrom(root);
+    }
+    // What's left names bases the pack doesn't hold: a thin pack's, which
+    // the repository should have.
+    // A name the repository lacks may be an object of the pack that a
+    // later base resolves, so go round again while that helps.
+    for (let progress = true; progress && refBases.size > 0;) {
+      progress = false;
+      for (const key of [...refBases.keys()]) {
+        if (!refBases.has(key)) continue;
+        const object = await local.read(key);
+        if (object === undefined) continue;
+        progress = true;
+        const index = externals++;
+        kinds[index] = EXTERNAL;
+        types[index] = object.type;
+        sizes[index] = object.size;
+        oids.set(Buffer.from(key, "hex"), index * 20);
+        if (object.file) scratch.set(index, object.file.path);
+        else if (object.bytes) cache.set(index, object.bytes);
+        await resolveFrom(index);
       }
     }
-  };
-  for (let root = 0; root < count; root++) {
-    if (isWhole(root)) await resolveFrom(root);
-  }
-  // What's left names bases the pack doesn't hold: a thin pack's, which
-  // the repository should have.
-  for (const key of [...refBases.keys()]) {
-    if (!refBases.has(key)) continue;
-    const object = await local.read(key);
-    if (object === undefined) {
+    for (const key of refBases.keys()) {
       throw new Error(
         `the received pack has deltas against ${key}, which neither it nor the repository holds`,
       );
     }
-    const index = externals++;
-    kinds[index] = EXTERNAL;
-    types[index] = object.type;
-    sizes[index] = object.size;
-    oids.set(Buffer.from(key, "hex"), index * 20);
-    if (object.file) scratch.set(index, { path: object.file.path, reader: object.file });
-    else if (object.bytes) cache.set(index, object.bytes);
-    await resolveFrom(index);
-  }
-  if (resolvedDeltas !== deltas) {
-    throw new Error("the received pack has deltas whose base it does not hold");
-  }
-
-  // 3. Write the result.
-  const isMoved = new Uint8Array(count);
-  let moved = 0;
-  let thin = false;
-  let total = 0;
-  for (let index = 0; index < count; index++) {
-    if (types[index] === BLOB && isLarge(index)) {
-      isMoved[index] = 1;
-      moved++;
+    if (resolvedDeltas !== deltas) {
+      throw new Error("the received pack has deltas whose base it does not hold");
     }
-    if (bases[index] >= count) thin = true;
-    total += sizes[index];
-  }
 
-  if (moved === 0 && !thin && total <= packSize) {
-    const name = `${packDir}/pack-${hex(packChecksum)}`;
-    await files.rename(options.path, `${name}.pack`);
-    const entries: IndexEntry[] = [];
+    // 3. Write the result.
+    const isMoved = new Uint8Array(count);
+    let moved = 0;
+    let thin = false;
+    let total = 0;
     for (let index = 0; index < count; index++) {
-      entries.push({ oid: oidOf(index), crc: crcs[index], offset: offsets[index] });
-    }
-    await writeWhole(files, `${name}.idx`, buildPackIndex(entries, packChecksum));
-    written.push(`${name}.pack`);
-  } else {
-    // Base before delta, depth first through each chain, leaving out
-    // the large blobs and the bases the repository already has.
-    const order: number[] = [];
-    const childrenOf = new Map<number, number[]>();
-    for (let index = 0; index < count; index++) {
-      if (bases[index] < 0) continue;
-      const siblings = childrenOf.get(bases[index]) ?? [];
-      siblings.push(index);
-      childrenOf.set(bases[index], siblings);
-    }
-    for (let root = 0; root < externals; root++) {
-      if (root < count && !isWhole(root)) continue;
-      const stack = [root];
-      for (let index = stack.pop(); index !== undefined; index = stack.pop()) {
-        if (index < count && !isMoved[index]) order.push(index);
-        const children = childrenOf.get(index);
-        if (children !== undefined)
-          for (let at = children.length - 1; at >= 0; at--) stack.push(children[at]);
+      if (types[index] === BLOB && isLarge(index)) {
+        isMoved[index] = 1;
+        moved++;
       }
+      if (bases[index] >= count) thin = true;
+      total += sizes[index];
     }
-    if (order.length !== count - moved) throw new Error("the received pack has a delta cycle");
 
-    // Fill packs in that order, up to `packSize` bytes of objects each,
-    // so each chain of deltas stays in one pack unless it won't fit.
-    const packOf = new Int32Array(count).fill(-1);
-    const slices: [number, number][] = [];
-    let sliceStart = 0;
-    let filled = 0;
-    // A delta kept as one counts as the delta, the rest as the object.
-    const weight = (index: number) => {
-      const base = bases[index];
-      return base >= 0 && base < count && packOf[base] === slices.length
-        ? entrySizes[index]
-        : sizes[index];
-    };
-    for (let at = 0; at < order.length; at++) {
-      const index = order[at];
-      if (at > sliceStart && filled + weight(index) > packSize) {
-        slices.push([sliceStart, at]);
-        sliceStart = at;
-        filled = 0;
-      }
-      filled += weight(index);
-      packOf[index] = slices.length;
-    }
-    if (order.length > sliceStart) slices.push([sliceStart, order.length]);
-
-    let done = 0;
-    for (const [start, end] of slices) {
-      const temporary = `${packDir}/tmp_pack_${randomSuffix()}`;
-      const pack = await PackWriter.create(files, temporary, end - start);
+    if (moved === 0 && !thin && total <= packSize) {
+      const name = `${packDir}/pack-${hex(packChecksum)}`;
+      await files.rename(options.path, `${name}.pack`);
       const entries: IndexEntry[] = [];
-      // In the received pack's order, so its file is read front to
-      // back, not all over: Git finds a delta's base by ID wherever it is.
-      const members = order.slice(start, end).sort((a, b) => a - b);
-      for (const index of members) {
-        const position = pack.position;
-        const base = bases[index];
-        let crc = crcs[index];
-        if (isWhole(index)) {
-          await copyRange(
-            readerFor(ends[index] - offsets[index]),
-            offsets[index],
-            ends[index],
-            (bytes) => pack.write(bytes),
-          );
-        } else if (base < count && packOf[base] === packOf[index]) {
-          // Keep the delta, naming its base by object ID: offsets change here.
-          const head = new Uint8Array([
-            ...entryHeader(REF_DELTA, entrySizes[index]),
-            ...oidOf(base),
-          ]);
-          crc = CRC32.buf(head);
-          await pack.write(head);
-          await copyRange(
-            readerFor(ends[index] - dataStarts[index]),
-            dataStarts[index],
-            ends[index],
-            async (bytes) => {
-              crc = CRC32.buf(bytes, crc);
-              await pack.write(bytes);
-            },
-          );
-        } else {
-          // Its base is in another pack, or in none: store this one whole.
-          const head = entryHeader(types[index], sizes[index]);
-          crc = CRC32.buf(head);
-          await pack.write(head);
-          if (!isLarge(index)) {
-            const body = deflateSync(await content(index));
-            crc = CRC32.buf(body, crc);
-            await pack.write(body);
-          } else {
-            const deflater = new Deflater(async (bytes) => {
-              crc = CRC32.buf(bytes, crc);
-              await pack.write(bytes);
-            });
-            await stream(index, (bytes) => deflater.push(bytes));
-            await deflater.end();
-          }
-        }
-        entries.push({ oid: oidOf(index), crc, offset: position });
-        onProgress?.({ phase: "Writing objects", loaded: ++done, total: order.length });
+      for (let index = 0; index < count; index++) {
+        entries.push({ oid: oidOf(index), crc: crcs[index], offset: offsets[index] });
       }
-      const checksum = await pack.finish();
-      const name = `${packDir}/pack-${hex(checksum)}`;
-      await files.rename(temporary, `${name}.pack`);
-      await writeWhole(files, `${name}.idx`, buildPackIndex(entries, checksum));
+      await writeWhole(files, `${name}.idx`, buildPackIndex(entries, packChecksum));
       written.push(`${name}.pack`);
-    }
+    } else {
+      // Base before delta, depth first through each chain, leaving out
+      // the large blobs and the bases the repository already has.
+      const order: number[] = [];
+      const childrenOf = new Map<number, number[]>();
+      for (let index = 0; index < count; index++) {
+        if (bases[index] < 0) continue;
+        const siblings = childrenOf.get(bases[index]) ?? [];
+        siblings.push(index);
+        childrenOf.set(bases[index], siblings);
+      }
+      for (let root = 0; root < externals; root++) {
+        if (root < count && !isWhole(root)) continue;
+        const stack = [root];
+        for (let index = stack.pop(); index !== undefined; index = stack.pop()) {
+          if (index < count && !isMoved[index]) order.push(index);
+          const children = childrenOf.get(index);
+          if (children !== undefined)
+            for (let at = children.length - 1; at >= 0; at--) stack.push(children[at]);
+        }
+      }
+      if (order.length !== count - moved) throw new Error("the received pack has a delta cycle");
 
-    // Each large blob stored whole in the received pack is copied as it is.
-    for (let index = 0; index < count; index++) {
-      if (!isMoved[index] || !isWhole(index)) continue;
-      const oid = oidOf(index).slice();
-      const path = await writeObjectPack(oid, async (pack) => {
-        let crc = 0;
-        await copyRange(reader, offsets[index], ends[index], async (bytes) => {
-          crc = CRC32.buf(bytes, crc);
-          await pack.write(bytes);
+      // Fill packs in that order, up to `packSize` bytes of objects each,
+      // so each chain of deltas stays in one pack unless it won't fit.
+      const packOf = new Int32Array(count).fill(-1);
+      const slices: [number, number][] = [];
+      let sliceStart = 0;
+      let filled = 0;
+      // A delta kept as one counts as the delta, the rest as the object.
+      const weight = (index: number) => {
+        const base = bases[index];
+        return base >= 0 && base < count && packOf[base] === slices.length
+          ? entrySizes[index]
+          : sizes[index];
+      };
+      for (let at = 0; at < order.length; at++) {
+        const index = order[at];
+        if (at > sliceStart && filled + weight(index) > packSize) {
+          slices.push([sliceStart, at]);
+          sliceStart = at;
+          filled = 0;
+        }
+        filled += weight(index);
+        packOf[index] = slices.length;
+      }
+      if (order.length > sliceStart) slices.push([sliceStart, order.length]);
+
+      let done = 0;
+      for (const [start, end] of slices) {
+        const temporary = `${packDir}/tmp_pack_${randomSuffix()}`;
+        temporaries.add(temporary);
+        const pack = await PackWriter.create(files, temporary, end - start);
+        const entries: IndexEntry[] = [];
+        // In the received pack's order, so its file is read front to
+        // back, not all over: Git finds a delta's base by ID wherever it is.
+        const members = order.slice(start, end).sort((a, b) => a - b);
+        for (const index of members) {
+          const position = pack.position;
+          const base = bases[index];
+          let crc = crcs[index];
+          if (isWhole(index)) {
+            await copyRange(
+              readerFor(ends[index] - offsets[index]),
+              offsets[index],
+              ends[index],
+              (bytes) => pack.write(bytes),
+            );
+          } else if (base < count && packOf[base] === packOf[index]) {
+            // Keep the delta, naming its base by object ID: offsets change here.
+            const head = new Uint8Array([
+              ...entryHeader(REF_DELTA, entrySizes[index]),
+              ...oidOf(base),
+            ]);
+            crc = CRC32.buf(head);
+            await pack.write(head);
+            await copyRange(
+              readerFor(ends[index] - dataStarts[index]),
+              dataStarts[index],
+              ends[index],
+              async (bytes) => {
+                crc = CRC32.buf(bytes, crc);
+                await pack.write(bytes);
+              },
+            );
+          } else {
+            // Its base is in another pack, or in none: store this one whole.
+            const head = entryHeader(types[index], sizes[index]);
+            crc = CRC32.buf(head);
+            await pack.write(head);
+            if (!isLarge(index)) {
+              const body = deflateSync(await content(index));
+              crc = CRC32.buf(body, crc);
+              await pack.write(body);
+            } else {
+              const deflater = new Deflater(async (bytes) => {
+                crc = CRC32.buf(bytes, crc);
+                await pack.write(bytes);
+              });
+              await stream(index, (bytes) => deflater.push(bytes));
+              await deflater.end();
+            }
+          }
+          entries.push({ oid: oidOf(index), crc, offset: position });
+          onProgress?.({ phase: "Writing objects", loaded: ++done, total: order.length });
+        }
+        const checksum = await pack.finish();
+        const name = `${packDir}/pack-${hex(checksum)}`;
+        await files.rename(temporary, `${name}.pack`);
+        temporaries.delete(temporary);
+        await writeWhole(files, `${name}.idx`, buildPackIndex(entries, checksum));
+        written.push(`${name}.pack`);
+      }
+
+      // Each large blob stored whole in the received pack is copied as it is.
+      for (let index = 0; index < count; index++) {
+        if (!isMoved[index] || !isWhole(index)) continue;
+        const oid = oidOf(index).slice();
+        const path = await writeObjectPack(oid, async (pack) => {
+          let crc = 0;
+          await copyRange(reader, offsets[index], ends[index], async (bytes) => {
+            crc = CRC32.buf(bytes, crc);
+            await pack.write(bytes);
+          });
+          return crc;
         });
-        return crc;
-      });
-      large.set(hex(oid), { pack: path, size: sizes[index] });
+        large.set(hex(oid), { pack: path, size: sizes[index] });
+      }
+      await files.remove(options.path);
     }
-    await files.remove(options.path);
+  } catch (error) {
+    // Leave nothing half done behind: sync would carry it to the container.
+    for (const path of temporaries) await files.remove(path).catch(() => undefined);
+    for (const pack of written) {
+      await files.remove(pack).catch(() => undefined);
+      await files.remove(pack.replace(/\.pack$/, ".idx")).catch(() => undefined);
+    }
+    throw error;
+  } finally {
+    for (const path of scratch.values()) await files.remove(path).catch(() => undefined);
   }
-  for (const { path } of scratch.values()) await files.remove(path);
   return { packs: written, large };
 }
