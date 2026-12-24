@@ -10,9 +10,20 @@
 // pack or against any object by ID, and are rebuilt the same way, base
 // first.
 
+import { constants, inflateSync } from "node:zlib";
+
 import { applyDelta, DeltaApplier, deltaSizes } from "./delta";
 import { FileReader, FileWriter, type PackFiles } from "./files";
-import { BLOB, hex, parseEntryHeader, randomSuffix, TAG, TYPE_CODES, u32 } from "./format";
+import {
+  BLOB,
+  hex,
+  parseEntryHeader,
+  randomSuffix,
+  REF_DELTA,
+  TAG,
+  TYPE_CODES,
+  u32,
+} from "./format";
 import { inflateStreaming, inflateWhole } from "./inflate";
 import type { LargeBlob } from "./store";
 
@@ -45,8 +56,41 @@ interface PackIndexFile {
   reader?: FileReader;
 }
 
+interface Sink {
+  start(type: number, size: number): Promise<void>;
+  write(bytes: Uint8Array): Promise<void>;
+  finish(): Promise<LocalObject>;
+  discard(): Promise<void>;
+}
+
+/** Hands an object's bytes on as they come. */
+class StreamSink implements Sink {
+  readonly #onData: (bytes: Uint8Array) => void | Promise<void>;
+  type = 0;
+  size = -1;
+
+  constructor(onData: (bytes: Uint8Array) => void | Promise<void>) {
+    this.#onData = onData;
+  }
+
+  async start(type: number, size: number): Promise<void> {
+    this.type = type;
+    this.size = size;
+  }
+
+  async write(bytes: Uint8Array): Promise<void> {
+    await this.#onData(bytes);
+  }
+
+  async finish(): Promise<LocalObject> {
+    return { type: this.type, size: this.size };
+  }
+
+  async discard(): Promise<void> {}
+}
+
 /** Collects an object's bytes, in memory or in a scratch file by size. */
-class ObjectSink {
+class ObjectSink implements Sink {
   readonly #limit: number;
   readonly #files: PackFiles;
   readonly #scratch: string;
@@ -115,6 +159,17 @@ export class LocalObjects {
       if (offset !== undefined) return this.#readPacked(pack, offset);
     }
     return undefined;
+  }
+
+  /** Stream the object whose entry is at `offset` in `pack`, a piece at a time. */
+  async stream(
+    pack: string,
+    offset: number,
+    onData: (bytes: Uint8Array) => void | Promise<void>,
+  ): Promise<void> {
+    const found = (await this.#listPacks()).find((candidate) => candidate.pack === pack);
+    if (found === undefined) throw new Error(`${pack} has no index`);
+    await this.#readPacked(found, offset, new StreamSink(onData));
   }
 
   /** Remove an object's scratch file, if it has one. */
@@ -226,7 +281,11 @@ export class LocalObjects {
     return undefined;
   }
 
-  async #readPacked(pack: PackIndexFile, offset: number): Promise<LocalObject> {
+  async #readPacked(
+    pack: PackIndexFile,
+    offset: number,
+    sink: Sink = this.#sink(),
+  ): Promise<LocalObject> {
     pack.reader ??= new FileReader(this.#files, pack.pack, await this.#files.size(pack.pack));
     const reader = pack.reader;
     const head = parseEntryHeader(
@@ -234,7 +293,6 @@ export class LocalObjects {
       offset,
     );
     const start = offset + head.length;
-    const sink = this.#sink();
     try {
       if (head.kind <= TAG) {
         await sink.start(head.kind, head.size);
@@ -307,9 +365,10 @@ export function readerOf(
 }
 
 /**
- * The large blobs already stored in packs of their own, as clone, fetch
- * and pull store blobs over `largeObjectSize`, by object ID. A pull
- * after a separate fetch finds what to stream here.
+ * The large blobs in the repository's large-object packs (see
+ * ./store.ts), by object ID: the packs whose first entry is a whole
+ * blob over `largeObjectSize`. A pull after a separate fetch finds what
+ * to stream here.
  */
 export async function largeBlobsOnDisk(
   files: PackFiles,
@@ -326,15 +385,41 @@ export async function largeBlobsOnDisk(
   }
   for (const name of names) {
     if (!/^pack-[0-9a-f]+\.idx$/.test(name)) continue;
-    const head = await files.read(`${dir}/${name}`, 0, 8 + 1024 + 20);
-    if (head.byteLength < 8 + 1024 + 20 || u32(head, 0) !== 0xff744f63 || u32(head, 4) !== 2) {
+    const pack = `${dir}/${name.replace(/\.idx$/, ".pack")}`;
+    let first;
+    try {
+      first = parseEntryHeader(await files.read(pack, 12, 16), 12);
+    } catch {
       continue;
     }
-    if (u32(head, 8 + 255 * 4) !== 1) continue;
-    const pack = `${dir}/${name.replace(/\.idx$/, ".pack")}`;
-    const entry = parseEntryHeader(await files.read(pack, 12, 16), 12);
-    if (entry.kind !== BLOB || entry.size <= largeObjectSize) continue;
-    found.set(hex(head.subarray(8 + 1024, 8 + 1024 + 20)), { pack, size: entry.size });
+    if (first.kind !== BLOB || first.size <= largeObjectSize) continue;
+    const path = `${dir}/${name}`;
+    const index = await files.read(path, 0, await files.size(path));
+    if (u32(index, 0) !== 0xff744f63 || u32(index, 4) !== 2) continue;
+    const count = u32(index, 8 + 255 * 4);
+    const oidsAt = 8 + 1024;
+    const offsetsAt = oidsAt + count * 24;
+    for (let at = 0; at < count; at++) {
+      const offset = u32(index, offsetsAt + at * 4);
+      if (offset & 0x80000000) continue;
+      const head = await files.read(pack, offset, 1024);
+      const entry = parseEntryHeader(head, offset);
+      let size = entry.size;
+      if (entry.kind === REF_DELTA) {
+        // A delta starts with its result's size: inflate just that far.
+        const start = inflateSync(head.subarray(entry.length), {
+          finishFlush: constants.Z_SYNC_FLUSH,
+        });
+        size = deltaSizes(start).resultSize;
+      } else if (entry.kind !== BLOB) {
+        continue;
+      }
+      found.set(hex(index.subarray(oidsAt + at * 20, oidsAt + at * 20 + 20)), {
+        pack,
+        offset,
+        size,
+      });
+    }
   }
   return found;
 }

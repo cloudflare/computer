@@ -133,12 +133,11 @@ describe("cloneWith, streaming the pack to disk", () => {
     expect(run(dir, "status", "--porcelain")).toBe("");
   });
 
-  it("moves large blobs to packs of their own and streams them out", async () => {
+  it("moves large blobs to large-object packs and streams them out", async () => {
     const { dir } = await clone("large", { largeObjectSize: 16 * 1024 });
 
-    // One main pack plus one per version of each large file.
     const all = packs(dir);
-    expect(all.length).toBeGreaterThan(5);
+    expect(all.length).toBeGreaterThan(1);
     for (const pack of all) run(dir, "verify-pack", pack.replace(/\.pack$/, ".idx"));
     expect(run(dir, "fsck", "--full", "--no-dangling")).toBe("");
     expect(run(dir, "status", "--porcelain")).toBe("");

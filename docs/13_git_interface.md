@@ -299,8 +299,11 @@ object in it, and keeps the objects it reads from that pack. The
 cache keeps the packs read most recently, up to 8 MiB of them
 beside the one being read, and drops the rest. That is why
 `clone`, `fetch` and `pull` store what they fetch in packs of
-about 8 MiB (see [`clone`](#clone)): reading any one object
-then costs at most one such pack.
+about 8 MiB (see [`clone`](#clone)): reading an ordinary object
+then costs at most one such pack. A blob over 8 MiB is the
+exception: reading it loads its large-object pack, which holds
+one whole version of the file and up to 8 MiB of deltas, and
+rebuilds it in memory.
 
 ## Command reference
 
@@ -634,12 +637,16 @@ ordinary object and up to 16 MiB of objects it rebuilt from
 deltas. Reading the repository afterwards, the cache above holds
 up to 8 MiB of packs beside the one being read, and up to 8 MiB
 of objects read from each pack it keeps.
-Blobs over 8 MiB are stored in packs of their own, one each,
-and written to the working tree a piece at a time. Everything
-else goes in packs of about 8 MiB, so later
-`isomorphic-git` calls read one small pack for a commit, a tree
-or an ordinary file, and a large file's pack only when they need
-that file. A complete (non-thin) pack with no large files, whose
+Blobs over 8 MiB go to large-object packs, written to the
+working tree a piece at a time. Each holds one version of a large
+file whole and later or earlier versions as the deltas they
+arrived as, up to 8 MiB of deltas, so the history of a large file
+takes about what it took in the fetched pack. Everything else
+goes in packs of about 8 MiB, so later `isomorphic-git` calls
+read one small pack for a commit, a tree or an ordinary file.
+Reading a large file through `isomorphic-git` (`readBlob`,
+`diff`) loads its large-object pack and rebuilds the version
+from it in memory: its size several times over, plus the deltas. A complete (non-thin) pack with no large files, whose
 objects inflate to 8 MiB or less in all, is kept as it is. Every pack is a valid, complete Git
 pack, so Git in the container reads the repository as usual.
 `fetch` and `pull` store what they fetch the same way.
@@ -887,13 +894,13 @@ commit is needed and no identity resolves,
 `MissingIdentityError` fires.
 
 Pull fetches as `fetch` does, then merges and checks out. Large
-files it fetched are written to the working tree a piece at a
-time, as `clone` writes them, unless the working tree or the
-index has changed that file; the checkout then refuses to
-overwrite the change, as Git would.
-A pull retried after its checkout was refused or cut short finds
-HEAD already at the target, and streams the large files whose index
-entries the checkout didn't reach.
+files are written to the working tree a piece at a time, as
+`clone` writes them, into a temporary file that replaces the old
+one only once it is complete, unless the working tree has changed
+that file; the checkout then refuses to overwrite the change, as
+Git would. A pull retried after its checkout was refused or cut
+short also streams the large files whose index entries that
+checkout didn't reach.
 
 ### `merge`
 

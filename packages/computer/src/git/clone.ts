@@ -215,6 +215,7 @@ export async function cloneWith(opts: CloneWithDeps): Promise<void> {
       ref: ref ?? "HEAD",
       paths: opts.paths,
       large,
+      largeObjectSize: opts.largeObjectSize,
       cache: opts.cache,
     });
   }

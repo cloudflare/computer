@@ -18,7 +18,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { listFiles, noise, run, uploadPack } from "../../../tests/utilities/git-upload-pack";
 import { cloneWith, type IsomorphicGitClient } from "../clone";
 import { fetchWith, type IsomorphicGitNetworkClient, pullWith } from "../network";
-import { promiseFiles } from "./files";
+import { type PackFiles, promiseFiles } from "./files";
 
 const LARGE = 16 * 1024;
 const files = promiseFiles(fs.promises);
@@ -141,15 +141,17 @@ describe("fetch and pull, streaming a thin pack to disk", () => {
     for (const path of await listFiles(upstream)) {
       expect(await readFile(join(dir, path))).toEqual(await readFile(join(upstream, path)));
     }
-    // The changed large file went to a pack of its own.
+    // The changed large file went to a pack of large blobs.
     const blob = run(dir, "rev-parse", "HEAD:data.bin").trim();
-    const own = packs(dir).filter((pack) => {
-      const objects = run(dir, "verify-pack", "-v", pack.replace(/\.pack$/, ".idx"))
-        .split("\n")
-        .filter((line) => /^[0-9a-f]{40} /.test(line));
-      return objects.length === 1 && objects[0].startsWith(blob);
-    });
-    expect(own).toHaveLength(1);
+    const holding = packs(dir)
+      .map((pack) =>
+        run(dir, "verify-pack", "-v", pack.replace(/\.pack$/, ".idx"))
+          .split("\n")
+          .filter((line) => /^[0-9a-f]{40} /.test(line)),
+      )
+      .filter((objects) => objects.some((line) => line.startsWith(blob)));
+    expect(holding).toHaveLength(1);
+    expect(holding[0].every((line) => / blob /.test(line))).toBe(true);
     const matrix = await git.statusMatrix({ fs, dir, cache: {} });
     expect(
       matrix.filter(([, head, workdir, stage]) => head !== 1 || workdir !== 1 || stage !== 1),
@@ -177,38 +179,87 @@ describe("fetch and pull, streaming a thin pack to disk", () => {
     expect(await readFile(join(dir, "data.bin"), "utf8")).toBe("changed here\n");
   });
 
-  it("streams the large file when a pull is retried after a refused checkout", async () => {
-    const { dir, upstream } = await cloneThenAdvance("pull-retry");
-    const created: string[] = [];
+  /** `files`, noting where each rename puts a file. */
+  function watching(): { watched: PackFiles; renamed: string[] } {
+    const renamed: string[] = [];
     const watched = {
       ...files,
-      async create(path: string, mode?: number): Promise<void> {
-        created.push(path);
-        return files.create(path, mode);
+      async rename(from: string, to: string): Promise<void> {
+        renamed.push(to);
+        return files.rename(from, to);
+      },
+    };
+    return { watched, renamed };
+  }
+
+  for (const moved of [false, true]) {
+    it(`streams the large file when a pull is retried after a refused checkout${moved ? ", upstream having moved on" : ""}`, async () => {
+      const { dir, upstream } = await cloneThenAdvance(`pull-retry-${moved}`);
+      const { watched, renamed } = watching();
+      const deps = {
+        git: git as unknown as IsomorphicGitNetworkClient,
+        fs,
+        files: watched,
+        dir,
+        remote: "origin",
+        ref: "main",
+        author,
+        cache: {},
+        largeObjectSize: LARGE,
+      };
+      const notes = await readFile(join(dir, "notes.txt"), "utf8");
+      await writeFile(join(dir, "notes.txt"), "edited here\n");
+      await expect(pullWith({ ...deps, http: uploadPack(upstream) })).rejects.toThrow(
+        /conflict|overwritten|Checkout/i,
+      );
+      expect(renamed).not.toContain(join(dir, "data.bin"));
+      await writeFile(join(dir, "notes.txt"), notes);
+      if (moved) {
+        fs.writeFileSync(join(upstream, "other.txt"), "another change\n");
+        run(upstream, "add", "-A");
+        run(upstream, "commit", "-q", "-m", "elsewhere");
+      }
+
+      await pullWith({ ...deps, cache: {}, http: uploadPack(upstream) });
+
+      expect(renamed).toContain(join(dir, "data.bin"));
+      check(dir);
+      expect(run(dir, "status", "--porcelain")).toBe("");
+      expect(await listFiles(dir)).toEqual(await listFiles(upstream));
+      expect(await readFile(join(dir, "data.bin"))).toEqual(
+        await readFile(join(upstream, "data.bin")),
+      );
+    });
+  }
+
+  it("keeps the old file when streaming the new one fails, and a retry finishes it", async () => {
+    const { dir, upstream } = await cloneThenAdvance("pull-interrupted");
+    const old = await readFile(join(dir, "data.bin"));
+    const failing = {
+      ...files,
+      async write(path: string, bytes: Uint8Array, position: number): Promise<void> {
+        if (path.includes("/.data.bin.")) throw new Error("disk full");
+        return files.write(path, bytes, position);
       },
     };
     const deps = {
       git: git as unknown as IsomorphicGitNetworkClient,
       fs,
-      files: watched,
       dir,
       remote: "origin",
       ref: "main",
       author,
-      cache: {},
       largeObjectSize: LARGE,
     };
-    const notes = await readFile(join(dir, "notes.txt"), "utf8");
-    await writeFile(join(dir, "notes.txt"), "edited here\n");
-    await expect(pullWith({ ...deps, http: uploadPack(upstream) })).rejects.toThrow(
-      /conflict|overwritten|Checkout/i,
-    );
-    expect(created).not.toContain(join(dir, "data.bin"));
-    await writeFile(join(dir, "notes.txt"), notes);
 
-    await pullWith({ ...deps, cache: {}, http: uploadPack(upstream) });
+    await expect(
+      pullWith({ ...deps, files: failing, cache: {}, http: uploadPack(upstream) }),
+    ).rejects.toThrow("disk full");
+    expect(await readFile(join(dir, "data.bin"))).toEqual(old);
+    expect(fs.readdirSync(dir).filter((name) => name.includes(".tmp"))).toEqual([]);
 
-    expect(created).toContain(join(dir, "data.bin"));
+    await pullWith({ ...deps, files, cache: {}, http: uploadPack(upstream) });
+
     check(dir);
     expect(run(dir, "status", "--porcelain")).toBe("");
     expect(await readFile(join(dir, "data.bin"))).toEqual(
@@ -278,9 +329,11 @@ describe("fetch and pull, streaming a thin pack to disk", () => {
       author,
       cache: {},
       largeObjectSize: LARGE,
-    }).catch(() => undefined);
+    });
 
     expect(await readFile(outside, "utf8")).toBe("keep me\n");
+    expect(fs.lstatSync(join(dir, "data.bin")).isFile()).toBe(true);
+    expect(await readFile(join(dir, "data.bin"))).toEqual(await readFile(join(linked, "data.bin")));
   });
 
   it("fetches into a repository whose .git is a file pointing elsewhere", async () => {

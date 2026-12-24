@@ -92,6 +92,14 @@ async function withinBudget(label: string, work: () => Promise<unknown>): Promis
   if (failure !== undefined) throw failure instanceof Error ? failure : new Error(String(failure));
 }
 
+/** Log how much the repository's packs take, for script/git-clone-bench.sh. */
+async function logStored(label: string, ws: DurableObjectStub<CloneHost>): Promise<void> {
+  const bytes = (await ws.packs()).reduce((sum, pack) => sum + pack.size, 0);
+  console.log(
+    `git-bench-stored ${JSON.stringify({ label, storedMiB: Number((bytes / MiB).toFixed(1)) })}`,
+  );
+}
+
 async function checkTree(ws: DurableObjectStub<CloneHost>, want: Expected, dirs: string[]) {
   expect(await ws.list("/")).toEqual([".git", "README.md", ...dirs].sort());
   expect(await ws.read("/README.md")).toBe(want.readme);
@@ -115,6 +123,7 @@ describe("git in a Durable Object, with large files", () => {
     expect(await ws.list("/")).toEqual([]);
 
     await withinBudget("clone 256 MiB file", () => ws.clone("http://git.test/large.git"));
+    await logStored("clone 256 MiB file", ws);
 
     await checkTree(ws, want, ["large.bin"]);
   });
@@ -129,6 +138,7 @@ describe("git in a Durable Object, with large files", () => {
       expect(want.commit).not.toBe(before);
 
       await withinBudget("pull change to 256 MiB file", () => ws.pull());
+      await logStored("pull change to 256 MiB file", ws);
 
       await checkTree(ws, want, ["large.bin"]);
     } finally {
@@ -159,6 +169,7 @@ describe("git in a Durable Object, with large files", () => {
     expect(await ws.list("/")).toEqual([]);
 
     await withinBudget("clone 120 MiB of small files", () => ws.clone("http://git.test/many.git"));
+    await logStored("clone 120 MiB of small files", ws);
 
     await checkTree(ws, want, ["data"]);
     const packs = await ws.packs();

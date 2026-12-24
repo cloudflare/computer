@@ -495,6 +495,7 @@ async function streamingPull(
       gitdir: gitdir,
       ref,
       large,
+      largeObjectSize: opts.largeObjectSize,
       cache,
       before,
     });

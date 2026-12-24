@@ -15,7 +15,8 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { promiseFiles } from "./files";
-import { storePack } from "./store";
+import { largeBlobsOnDisk, LocalObjects } from "./local";
+import { type LargeBlob, storePack } from "./store";
 
 const ENV = {
   ...process.env,
@@ -112,7 +113,8 @@ describe("storePack", () => {
 
     // The 48 KiB and 49 KiB versions are large; the 8 KiB one isn't.
     expect([...large.values()].map((blob) => blob.size).sort()).toEqual([48 * 1024, 49 * 1024]);
-    expect(packs).toHaveLength(3);
+    // One bounded pack, and one large-object pack holding both versions.
+    expect(packs).toHaveLength(2);
     for (const pack of packs) git(gitdir, ["verify-pack", pack.replace(/\.pack$/, ".idx")]);
     expect(git(gitdir, ["fsck", "--full", "--no-dangling"]).toString()).toBe("");
     expect(objects(gitdir)).toBe(objects(join(source, ".git")));
@@ -226,8 +228,8 @@ describe("storePack", () => {
     const failing = {
       ...files,
       async write(file: string, bytes: Uint8Array, position: number): Promise<void> {
-        // Fail once a few packs are under way.
-        if (file.includes("/tmp_pack_") && ++writes > 3) throw new Error("disk full");
+        // Fail once a pack is in place.
+        if (file.endsWith(".idx") && ++writes > 1) throw new Error("disk full");
         return files.write(file, bytes, position);
       },
     };
@@ -243,7 +245,7 @@ describe("storePack", () => {
     const { gitdir, path } = target("kept", refDeltaPack());
     const options = { files, gitdir, path, largeObjectSize: 1024, packSize: 4096 };
     const { packs } = await storePack(options);
-    expect(packs.length).toBeGreaterThan(2);
+    expect(packs.length).toBeGreaterThan(1);
     // Count the writes a second store makes, to fail on its last one.
     fs.writeFileSync(path, refDeltaPack());
     let total = 0;
@@ -394,6 +396,77 @@ describe("storePack", () => {
       git(gitdir, ["verify-pack", "-v", packs[0].replace(/\.pack$/, ".idx")]).toString(),
     ).toMatch(/chain length = 1: 1 object/);
     expect(git(gitdir, ["fsck", "--full", "--strict", "--no-dangling"]).toString()).toBe("");
+  });
+
+  /** Eight versions of a 64 KiB file, each a small edit of the one before. */
+  function versionsPack(): Buffer {
+    const versions = join(root, "versions");
+    if (!fs.existsSync(versions)) {
+      fs.mkdirSync(versions);
+      git(versions, ["init", "-q", "-b", "main"]);
+      const binary = noise("versions", 64 * 1024);
+      for (let edit = 0; edit < 8; edit++) {
+        noise(`version ${edit}`, 256).copy(binary, edit * 4096);
+        fs.writeFileSync(join(versions, "data.bin"), binary);
+        git(versions, ["add", "-A"]);
+        git(versions, ["commit", "-q", "-m", `version ${edit}`]);
+      }
+    }
+    const revs = git(versions, ["rev-list", "--objects", "--all"]);
+    return git(versions, ["pack-objects", "--stdout", "--window=50", "--depth=50"], revs);
+  }
+
+  async function checkLarge(gitdir: string, large: Map<string, LargeBlob>): Promise<void> {
+    const objects = new LocalObjects({ files, gitdir, largeObjectSize: 1024 });
+    for (const [oid, blob] of large) {
+      const hash = createHash("sha1").update(`blob ${blob.size}\0`);
+      await objects.stream(blob.pack, blob.offset, (bytes) => {
+        hash.update(bytes);
+      });
+      expect(hash.digest("hex")).toBe(oid);
+    }
+  }
+
+  it("stores the versions of a large file in about the bytes they arrived in", async () => {
+    const pack = versionsPack();
+    const { gitdir, path } = target("versions-store", pack);
+
+    const { packs, large } = await storePack({ files, gitdir, path, largeObjectSize: 1024 });
+
+    expect(large.size).toBe(8);
+    const stored = packs.reduce((sum, file) => sum + fs.statSync(file).size, 0);
+    // Stored whole, the versions would take 8 * 64 KiB.
+    expect(stored).toBeLessThan(pack.byteLength * 1.1);
+    const largePacks = new Set([...large.values()].map((blob) => blob.pack));
+    expect(largePacks.size).toBe(1);
+    for (const file of packs) {
+      git(gitdir, ["verify-pack", file.replace(/\.pack$/, ".idx")]);
+    }
+    expect(git(gitdir, ["fsck", "--full", "--strict", "--no-dangling"]).toString()).toBe("");
+    await checkLarge(gitdir, large);
+    expect(await largeBlobsOnDisk(files, gitdir, 1024)).toEqual(large);
+  });
+
+  it("starts another large-object pack once one holds packSize of deltas", async () => {
+    const { gitdir, path } = target("versions-split", versionsPack());
+
+    const { packs, large } = await storePack({
+      files,
+      gitdir,
+      path,
+      largeObjectSize: 1024,
+      packSize: 1024,
+    });
+
+    const largePacks = new Set([...large.values()].map((blob) => blob.pack));
+    expect(largePacks.size).toBeGreaterThan(1);
+    expect(largePacks.size).toBeLessThan(8);
+    for (const file of packs) {
+      git(gitdir, ["verify-pack", file.replace(/\.pack$/, ".idx")]);
+    }
+    expect(git(gitdir, ["fsck", "--full", "--strict", "--no-dangling"]).toString()).toBe("");
+    await checkLarge(gitdir, large);
+    expect(await largeBlobsOnDisk(files, gitdir, 1024)).toEqual(large);
   });
 
   it("refuses data that isn't a pack", async () => {
