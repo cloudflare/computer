@@ -239,6 +239,109 @@ describe("storePack", () => {
     expect(fs.readdirSync(join(gitdir, "objects/pack"))).toEqual(["tmp_pack_received"]);
   });
 
+  it("keeps the packs it already had when storing the same objects again fails", async () => {
+    const { gitdir, path } = target("kept", refDeltaPack());
+    const options = { files, gitdir, path, largeObjectSize: 1024, packSize: 4096 };
+    const { packs } = await storePack(options);
+    expect(packs.length).toBeGreaterThan(2);
+    // Count the writes a second store makes, to fail on its last one.
+    fs.writeFileSync(path, refDeltaPack());
+    let total = 0;
+    await storePack({
+      ...options,
+      files: {
+        ...files,
+        async write(file: string, bytes: Uint8Array, position: number): Promise<void> {
+          if (file.includes("/tmp_pack_") && !file.endsWith("received")) total++;
+          return files.write(file, bytes, position);
+        },
+      },
+    });
+    fs.writeFileSync(path, refDeltaPack());
+    let writes = 0;
+    const failing = {
+      ...files,
+      async write(file: string, bytes: Uint8Array, position: number): Promise<void> {
+        if (file.includes("/tmp_pack_") && !file.endsWith("received") && ++writes >= total) {
+          throw new Error("disk full");
+        }
+        return files.write(file, bytes, position);
+      },
+    };
+
+    await expect(storePack({ ...options, files: failing })).rejects.toThrow("disk full");
+    for (const pack of packs) {
+      expect(fs.existsSync(pack)).toBe(true);
+      expect(fs.statSync(pack.replace(/\.pack$/, ".idx")).size).toBeGreaterThan(0);
+    }
+    expect(git(gitdir, ["cat-file", "--batch-all-objects", "--batch-check"]).toString()).toBe(
+      git(join(source, ".git"), ["cat-file", "--batch-all-objects", "--batch-check"]).toString(),
+    );
+  });
+
+  for (const [what, matches] of [
+    ["an index", (file: string) => file.endsWith(".idx")],
+    ["a scratch copy", (file: string) => file.includes("/tmp_object_")],
+  ] as const) {
+    it(`leaves no pack or scratch file behind when writing ${what} fails`, async () => {
+      const { gitdir, path } = target(`fails-${what.split(" ").pop()}`, refDeltaPack());
+      const failing = {
+        ...files,
+        async write(file: string, bytes: Uint8Array, position: number): Promise<void> {
+          if (matches(file)) throw new Error("disk full");
+          return files.write(file, bytes, position);
+        },
+      };
+
+      await expect(
+        storePack({ files: failing, gitdir, path, largeObjectSize: 1024, packSize: 4096 }),
+      ).rejects.toThrow("disk full");
+      expect(fs.readdirSync(join(gitdir, "objects/pack"))).toEqual(["tmp_pack_received"]);
+    });
+  }
+
+  it("keeps few scratch copies along a long chain of large deltas", async () => {
+    const chain = join(root, "chain");
+    fs.mkdirSync(chain);
+    git(chain, ["init", "-q", "-b", "main"]);
+    const binary = noise("chain", 64 * 1024);
+    for (let edit = 0; edit < 8; edit++) {
+      noise(`chain ${edit}`, 256).copy(binary, edit * 4096);
+      fs.writeFileSync(join(chain, "data.bin"), binary);
+      git(chain, ["add", "-A"]);
+      git(chain, ["commit", "-q", "-m", `edit ${edit}`]);
+    }
+    const revs = git(chain, ["rev-list", "--objects", "--all"]);
+    const pack = git(chain, ["pack-objects", "--stdout", "--window=50", "--depth=50"], revs);
+    const { gitdir, path } = target("chain-store", pack);
+    const live = new Set<string>();
+    let peak = 0;
+    let made = 0;
+    const counting = {
+      ...files,
+      async create(file: string, mode?: number): Promise<void> {
+        await files.create(file, mode);
+        if (file.includes("/tmp_object_")) {
+          live.add(file);
+          made++;
+          peak = Math.max(peak, live.size);
+        }
+      },
+      async remove(file: string): Promise<void> {
+        live.delete(file);
+        return files.remove(file);
+      },
+    };
+
+    const { large } = await storePack({ files: counting, gitdir, path, largeObjectSize: 1024 });
+
+    expect(large.size).toBe(8);
+    // Each large base is copied out once, and only while its deltas are rebuilt.
+    expect(made).toBeLessThanOrEqual(7);
+    expect(peak).toBeLessThanOrEqual(2);
+    expect(git(gitdir, ["fsck", "--full", "--no-dangling"]).toString()).toBe("");
+  });
+
   it("refuses data that isn't a pack", async () => {
     const { gitdir, path } = target("not-a-pack", Buffer.from("PACX".padEnd(64, "\0")));
 

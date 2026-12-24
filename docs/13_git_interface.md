@@ -630,7 +630,10 @@ Clone streams the fetched pack to the workspace and indexes it
 from there, so its memory doesn't grow with the size of the pack
 or of the files in it. It still grows with the number of objects,
 by a few dozen bytes each for the index, and holds the largest
-ordinary object and up to about 8 MiB of cached objects at once.
+ordinary object and up to 16 MiB of objects it rebuilt from
+deltas. Reading the repository afterwards, the cache above holds
+up to 8 MiB of packs beside the one being read, and up to 8 MiB
+of objects read from each pack it keeps.
 Blobs over 8 MiB are stored in packs of their own, one each,
 and written to the working tree a piece at a time. Everything
 else goes in packs of about 8 MiB, so later

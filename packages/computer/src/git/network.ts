@@ -205,7 +205,7 @@ export interface StreamingDeps {
   files?: PackFiles;
   /** Blobs larger than this are stored in packs of their own. Default 8 MiB. */
   largeObjectSize?: number;
-  /** The most bytes of objects, inflated, a pack written here holds. Default 16 MiB. */
+  /** The most bytes of objects, inflated, a pack written here holds. Default 8 MiB. */
   packSize?: number;
 }
 

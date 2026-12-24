@@ -239,6 +239,70 @@ describe("cloneWith, streaming the pack to disk", () => {
     expect(fs.readFileSync(join(dir, "assets/data.bin"), "utf8")).toBe("mine\n");
   });
 
+  it("indexes a matching large file already there without reading it whole", async () => {
+    const dir = join(root, "matching");
+    fs.mkdirSync(join(dir, "assets"), { recursive: true });
+    fs.copyFileSync(join(source, "assets/data.bin"), join(dir, "assets/data.bin"));
+    const guarded = {
+      ...fs,
+      promises: {
+        ...fs.promises,
+        readFile: (async (path: string, options?: unknown) => {
+          if (String(path).endsWith("assets/data.bin")) throw new Error("read whole");
+          return fs.promises.readFile(path, options as undefined);
+        }) as typeof fs.promises.readFile,
+      },
+    };
+
+    await cloneWith({
+      git: git as unknown as IsomorphicGitClient,
+      fs: guarded,
+      http: uploadPack(source),
+      files: promiseFiles(fs.promises),
+      url: "https://example.test/source.git",
+      dir,
+      cache: {},
+      largeObjectSize: 16 * 1024,
+    });
+
+    expect(run(dir, "status", "--porcelain")).toBe("");
+  });
+
+  it("leaves a large file it can't write in pieces to isomorphic-git", async () => {
+    const dir = join(root, "passthrough");
+    const passthrough = (path: string) => path.includes("/passthrough/assets");
+    const unsupported = () =>
+      Object.assign(new Error("not supported in a passthrough mount"), { code: "ENOTSUP" });
+    const plain = promiseFiles(fs.promises);
+    const files = {
+      ...plain,
+      async create(path: string, mode?: number): Promise<void> {
+        if (passthrough(path)) throw unsupported();
+        return plain.create(path, mode);
+      },
+      async mkdir(path: string): Promise<void> {
+        if (passthrough(path)) throw unsupported();
+        return plain.mkdir(path);
+      },
+    };
+
+    await cloneWith({
+      git: git as unknown as IsomorphicGitClient,
+      fs,
+      http: uploadPack(source),
+      files,
+      url: "https://example.test/source.git",
+      dir,
+      cache: {},
+      largeObjectSize: 16 * 1024,
+    });
+
+    expect(await readFile(join(dir, "assets/data.bin"))).toEqual(
+      await readFile(join(source, "assets/data.bin")),
+    );
+    expect(run(dir, "status", "--porcelain")).toBe("");
+  });
+
   it("streams only the large blobs the checkout's paths cover", async () => {
     const { dir } = await clone("subset", {
       largeObjectSize: 16 * 1024,

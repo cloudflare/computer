@@ -290,6 +290,27 @@ async function untouched(
   );
 }
 
+/** Whether the file at `path` holds the blob `oid`, read a piece at a time. */
+async function holdsBlob(
+  files: PackFiles,
+  path: string,
+  size: number,
+  oid: string,
+): Promise<boolean> {
+  try {
+    if ((await files.size(path)) !== size) return false;
+    const reader = new FileReader(files, path, size);
+    const hash = createHash("sha1").update(`blob ${size}\0`);
+    const step = 1024 * 1024;
+    for (let at = 0; at < size; at += step) {
+      hash.update(await reader.read(at, Math.min(step, size - at)));
+    }
+    return hash.digest("hex") === oid;
+  } catch {
+    return false;
+  }
+}
+
 /** Write the large blobs the checkout covers, and index them. Returns their paths. */
 export async function checkoutLargeBlobs(options: CheckoutLargeBlobsOptions): Promise<string[]> {
   const { git, files, dir, gitdir, large, before } = options;
@@ -327,13 +348,34 @@ export async function checkoutLargeBlobs(options: CheckoutLargeBlobsOptions): Pr
     // checkout if it, or a directory on the way to it, isn't a plain
     // file or directory.
     if (!(await plainPath(fs, dir, path))) continue;
-    // A clone writes only where nothing is yet, so a checkout that fails
-    // later has overwritten nothing.
-    if (before === undefined && (await lstatOrUndefined(fs, join(dir, path)))) continue;
     const target = join(dir, path);
+    // A clone writes only where nothing is yet, so a checkout that fails
+    // later has overwritten nothing. A file already there with the blob's
+    // content is indexed as it is, or isomorphic-git's checkout would
+    // read it whole to compare.
+    if (before === undefined) {
+      const existing = await lstatOrUndefined(fs, target);
+      if (existing) {
+        if (isFile(existing) && (await holdsBlob(files, target, blob.size, oid))) {
+          added.push({
+            path: new TextEncoder().encode(path),
+            bytes: indexEntry(path, oid, existing),
+          });
+        }
+        continue;
+      }
+    }
     const parent = target.slice(0, target.lastIndexOf("/"));
-    if (parent !== "") await files.mkdir(parent);
-    const writer = await FileWriter.create(files, target, mode === "100755" ? 0o755 : 0o644);
+    let writer: FileWriter;
+    try {
+      if (parent !== "") await files.mkdir(parent);
+      writer = await FileWriter.create(files, target, mode === "100755" ? 0o755 : 0o644);
+    } catch (error) {
+      // A passthrough mount in the working tree can't be written a piece
+      // at a time: leave the file to isomorphic-git's checkout, as before.
+      if ((error as { code?: string }).code === "ENOTSUP") continue;
+      throw error;
+    }
     const pack = new FileReader(files, blob.pack, await files.size(blob.pack));
     // The blob's entry header starts at 12; its compressed data after it.
     const header = await pack.read(12, 16);

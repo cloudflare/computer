@@ -195,4 +195,45 @@ describe("interceptPack", () => {
 
     expect(intercepted.stored()?.packs).toHaveLength(1);
   });
+
+  it("asks for no thin pack when it leaves the fetch to isomorphic-git", async () => {
+    const response = Buffer.concat([pkt("NAK\n"), ...sideband(1, pack), Buffer.from("0000")]);
+    const oid = "1".repeat(40);
+    const advertisement = Buffer.concat([
+      pkt("# service=git-upload-pack\n"),
+      Buffer.from("0000"),
+      pkt(`${oid} HEAD\0side-band-64k thin-pack ofs-delta\n`),
+      Buffer.from("0000"),
+    ]);
+    const want = Buffer.concat([
+      pkt(`want ${oid} side-band-64k ofs-delta\n`),
+      Buffer.from("0000"),
+      pkt("done\n"),
+    ]);
+    const sent: Buffer[] = [];
+    const server: GitHttpClient = {
+      async request(request) {
+        if (request.method === "POST") {
+          sent.push(Buffer.from(await readAll(request.body)));
+          return answering(response).request(request);
+        }
+        return answering(advertisement).request(request);
+      },
+    };
+    const unsupported = {
+      ...files,
+      async create(): Promise<void> {
+        throw Object.assign(new Error("not supported in a passthrough mount"), { code: "ENOTSUP" });
+      },
+    };
+    const intercepted = interceptPack(server, { files: unsupported, gitdir: freshGitdir() });
+
+    await intercepted.http.request({
+      url: "https://example.test/repo.git/info/refs?service=git-upload-pack",
+      method: "GET",
+    });
+    await intercepted.http.request({ ...FETCH, body: [want] });
+
+    expect(sent).toEqual([want]);
+  });
 });

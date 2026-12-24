@@ -465,6 +465,26 @@ export async function storePack(options: StorePackOptions): Promise<StoredPack> 
   const large = new Map<string, LargeBlob>();
   // Packs being written, removed if this fails before they're renamed.
   const temporaries = new Set<string>();
+  // Large blobs rebuilt from deltas, by index: the pack each was stored in.
+  const storedAt = new Map<number, string>();
+
+  const exists = (path: string): Promise<boolean> =>
+    files.size(path).then(
+      () => true,
+      () => false,
+    );
+  // Put a finished pack and its index in place. A pack's name is its
+  // checksum, so a pack already there by that name holds the same
+  // objects: keep it, and never count it as this call's to remove.
+  const install = async (from: string, name: string, index: Uint8Array): Promise<void> => {
+    if ((await exists(`${name}.pack`)) && (await exists(`${name}.idx`))) {
+      await files.remove(from);
+      return;
+    }
+    await files.rename(from, `${name}.pack`);
+    written.push(`${name}.pack`);
+    await writeWhole(files, `${name}.idx`, index);
+  };
   try {
     // 2. Resolve deltas.
     const cache = new ObjectCache(options.cacheBytes ?? DEFAULT_CACHE_BYTES);
@@ -487,6 +507,15 @@ export async function storePack(options: StorePackOptions): Promise<StoredPack> 
       }
       if (isWhole(index)) {
         await inflateStreaming(reader, dataStarts[index], onData);
+        return;
+      }
+      // A large blob already stored whole is read back from its pack, not
+      // rebuilt from its base, which would bring back the base's scratch
+      // copy, and its base's, all along a chain of large deltas.
+      const stored = storedAt.get(index);
+      if (stored !== undefined) {
+        const packReader = new FileReader(files, stored, await files.size(stored));
+        await inflateStreaming(packReader, 12 + entryHeader(BLOB, sizes[index]).byteLength, onData);
         return;
       }
       const base = bases[index];
@@ -532,10 +561,11 @@ export async function storePack(options: StorePackOptions): Promise<StoredPack> 
       const existing = scratch.get(index);
       if (existing !== undefined) return new FileReader(files, existing, sizes[index]);
       const path = `${packDir}/tmp_object_${randomSuffix()}`;
+      // Recorded first, so a write that fails part way is removed too.
+      scratch.set(index, path);
       const writer = await FileWriter.create(files, path);
       await stream(index, (bytes) => writer.write(bytes));
       await writer.close();
-      scratch.set(index, path);
       return new FileReader(files, path, sizes[index]);
     };
 
@@ -561,10 +591,8 @@ export async function storePack(options: StorePackOptions): Promise<StoredPack> 
       const crc = await fill(pack);
       const checksum = await pack.finish();
       const name = `${packDir}/pack-${hex(checksum)}`;
-      await files.rename(temporary, `${name}.pack`);
+      await install(temporary, name, buildPackIndex([{ oid, crc, offset: 12 }], checksum));
       temporaries.delete(temporary);
-      await writeWhole(files, `${name}.idx`, buildPackIndex([{ oid, crc, offset: 12 }], checksum));
-      written.push(`${name}.pack`);
       return `${name}.pack`;
     };
 
@@ -591,10 +619,9 @@ export async function storePack(options: StorePackOptions): Promise<StoredPack> 
       const oid = hash.digest();
       const checksum = await writer.finish();
       const name = `${packDir}/pack-${hex(checksum)}`;
-      await files.rename(temporary, `${name}.pack`);
+      await install(temporary, name, buildPackIndex([{ oid, crc, offset: 12 }], checksum));
       temporaries.delete(temporary);
-      await writeWhole(files, `${name}.idx`, buildPackIndex([{ oid, crc, offset: 12 }], checksum));
-      written.push(`${name}.pack`);
+      storedAt.set(index, `${name}.pack`);
       oids.set(oid, index * 20);
       large.set(hex(oid), { pack: `${name}.pack`, size: sizes[index] });
     };
@@ -716,13 +743,11 @@ export async function storePack(options: StorePackOptions): Promise<StoredPack> 
 
     if (moved === 0 && !thin && total <= packSize) {
       const name = `${packDir}/pack-${hex(packChecksum)}`;
-      await files.rename(options.path, `${name}.pack`);
       const entries: IndexEntry[] = [];
       for (let index = 0; index < count; index++) {
         entries.push({ oid: oidOf(index), crc: crcs[index], offset: offsets[index] });
       }
-      await writeWhole(files, `${name}.idx`, buildPackIndex(entries, packChecksum));
-      written.push(`${name}.pack`);
+      await install(options.path, name, buildPackIndex(entries, packChecksum));
     } else {
       // Base before delta, depth first through each chain, leaving out
       // the large blobs and the bases the repository already has.
@@ -831,10 +856,8 @@ export async function storePack(options: StorePackOptions): Promise<StoredPack> 
         }
         const checksum = await pack.finish();
         const name = `${packDir}/pack-${hex(checksum)}`;
-        await files.rename(temporary, `${name}.pack`);
+        await install(temporary, name, buildPackIndex(entries, checksum));
         temporaries.delete(temporary);
-        await writeWhole(files, `${name}.idx`, buildPackIndex(entries, checksum));
-        written.push(`${name}.pack`);
       }
 
       // Each large blob stored whole in the received pack is copied as it is.

@@ -135,7 +135,7 @@ export interface CloneWithDeps extends GitCloneOptions {
   /**
    * The most bytes of objects, inflated, each pack the clone writes
    * holds, unless one object is bigger. Only used with `files`.
-   * Default 16 MiB.
+   * Default 8 MiB.
    */
   packSize?: number;
 }

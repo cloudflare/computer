@@ -307,25 +307,38 @@ export function interceptPack(http: GitHttpClient, options: InterceptPackOptions
           return { ...response, body: [body] };
         }
         if (!isFetch(request)) return http.request(request);
-        if (thinPack && request.body !== undefined) {
-          request = { ...request, body: [askForThinPack(await collect(request.body))] };
-        }
-        const response = (await http.request(request)) as GitHttpResponse;
-        if (response.statusCode !== 200) return response;
-        const preamble: Uint8Array[] = [];
         const temporary = `${options.gitdir}/objects/pack/tmp_pack_${Buffer.from(
           crypto.getRandomValues(new Uint8Array(8)),
         ).toString("hex")}`;
         // Where the workspace can't write the pack a piece at a time (a
         // passthrough mount) or `.git` isn't a directory, leave the
-        // response to isomorphic-git, as before.
+        // request and its response to isomorphic-git, as before. Decided
+        // before asking for a thin pack, which isomorphic-git would store
+        // as it came, with bases outside it that Git can't find.
         try {
           await options.files.create(temporary);
         } catch (error) {
           const code = (error as { code?: string }).code;
-          if (code === "ENOTSUP" || code === "ENOTDIR" || code === "ENOENT") return response;
+          if (code === "ENOTSUP" || code === "ENOTDIR" || code === "ENOENT") {
+            return http.request(request);
+          }
           throw error;
         }
+        let response: GitHttpResponse;
+        try {
+          if (thinPack && request.body !== undefined) {
+            request = { ...request, body: [askForThinPack(await collect(request.body))] };
+          }
+          response = (await http.request(request)) as GitHttpResponse;
+        } catch (error) {
+          await options.files.remove(temporary).catch(() => undefined);
+          throw error;
+        }
+        if (response.statusCode !== 200) {
+          await options.files.remove(temporary).catch(() => undefined);
+          return response;
+        }
+        const preamble: Uint8Array[] = [];
         let receiver: PackReceiver | undefined;
         try {
           for await (const packet of packets(bodyChunks(response.body))) {
