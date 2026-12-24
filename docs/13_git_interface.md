@@ -294,11 +294,13 @@ this every `readBlob` / `statusMatrix` / `walk` re-parses the
 packfile, which is the difference between a sub-second `diff`
 and one that hangs for minutes on a real repository.
 
-The cache is not bounded. A workspace that clones a 1 GB
-repository will hold the parsed pack in DO memory. Workable
-for the agent-scale workspaces this package targets, but worth
-calling out — bounded or per-call-opt-out caching is a
-follow-up if it becomes a problem in practice.
+`isomorphic-git` reads a whole pack into the cache to read any
+object in it, and keeps the objects it reads from that pack. The
+cache keeps the packs read most recently, up to 8 MiB of them
+beside the one being read, and drops the rest. That is why
+`clone`, `fetch` and `pull` store what they fetch in packs of
+about 8 MiB (see [`clone`](#clone)): reading any one object
+then costs at most one such pack.
 
 ## Command reference
 
@@ -624,6 +626,18 @@ clone is faster, but it can only push the commits it actually fetched: the
 push succeeds and the remote's tip matches, while every earlier commit is
 missing. Ask for a shallow clone when the history genuinely is not needed.
 
+Clone streams the fetched pack to the workspace and indexes it
+from there, so its memory doesn't grow with the repository.
+Blobs over 8 MiB are stored in packs of their own, one each,
+and written to the working tree a piece at a time. Everything
+else goes in packs of at most 8 MiB of objects, so later
+`isomorphic-git` calls read one small pack for a commit, a tree
+or an ordinary file, and a large file's pack only when they need
+that file. A pack that arrives smaller than that, with no large
+files, is kept as it is. Every pack is a valid, complete Git
+pack, so Git in the container reads the repository as usual.
+`fetch` and `pull` store what they fetch the same way.
+
 When `<dir>` is omitted, the CLI derives it from the last path
 segment of the URL, stripping a trailing `.git` — `git clone
 https://github.com/owner/repo.git` lands in `./repo`, matching
@@ -800,7 +814,14 @@ ws.git.fetch({
 ```
 
 The CLI routes a positional that starts with a URL scheme to
-`url`; anything else is a remote name. *Not mapped:*
+`url`; anything else is a remote name.
+
+Fetch streams the pack to the workspace as clone does (see
+[`clone`](#clone)). When the server offers it, fetch asks for a
+thin pack, whose changed files can arrive as deltas of the
+versions the repository already has, and fills it in from the
+repository's own objects, so a small change to a large file
+costs a small download. *Not mapped:*
 `--unshallow`, `--all`, `--shallow-since`, `--prune-tags`.
 
 ### `push`
@@ -858,6 +879,12 @@ ws.git.pull({
 Identity follows the same precedence as `commit`; if a merge
 commit is needed and no identity resolves,
 `MissingIdentityError` fires.
+
+Pull fetches as `fetch` does, then merges and checks out. Large
+files it fetched are written to the working tree a piece at a
+time, as `clone` writes them, unless the working tree or the
+index has changed that file; the checkout then refuses to
+overwrite the change, as Git would.
 
 ### `merge`
 

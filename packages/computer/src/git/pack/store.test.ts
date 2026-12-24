@@ -1,0 +1,220 @@
+// `storePack` against packs Git made, checked with Git.
+//
+// The clone tests (./clone.test.ts) cover the packs `upload-pack`
+// sends a clone: deltas that name their base by offset. These cover
+// what they don't: deltas that name their base by object ID, a small
+// object rebuilt from a large one, and packs that can't be stored.
+
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import * as fs from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+
+import { promiseFiles } from "./files";
+import { storePack } from "./store";
+
+const ENV = {
+  ...process.env,
+  GIT_AUTHOR_NAME: "Test",
+  GIT_AUTHOR_EMAIL: "test@example.test",
+  GIT_COMMITTER_NAME: "Test",
+  GIT_COMMITTER_EMAIL: "test@example.test",
+  GIT_CONFIG_NOSYSTEM: "1",
+  HOME: tmpdir(),
+};
+
+function git(cwd: string, args: string[], input?: string | Buffer): Buffer {
+  return execFileSync("git", args, { cwd, env: ENV, input, maxBuffer: 1 << 26 });
+}
+
+function noise(seed: string, size: number): Buffer {
+  const out = Buffer.alloc(size);
+  let block = createHash("sha256").update(seed).digest();
+  for (let at = 0; at < size; at += block.length) {
+    block.copy(out, at);
+    block = createHash("sha256").update(block).digest();
+  }
+  return out;
+}
+
+describe("storePack", () => {
+  let root: string;
+  let source: string;
+  const files = promiseFiles(fs.promises);
+
+  beforeAll(async () => {
+    root = await mkdtemp(join(tmpdir(), "computer-store-pack-"));
+    source = join(root, "source");
+    fs.mkdirSync(source);
+    git(source, ["init", "-q", "-b", "main"]);
+    // A 48 KiB file, then the same file cut to its first 8 KiB, so the
+    // small version is likely a delta of the large one, then a version
+    // that grows again.
+    const full = noise("big", 48 * 1024);
+    for (const [message, bytes] of [
+      ["full", full],
+      ["cut", full.subarray(0, 8 * 1024)],
+      ["grown", Buffer.concat([full, noise("more", 1024)])],
+    ] as const) {
+      fs.writeFileSync(join(source, "file.bin"), bytes);
+      fs.writeFileSync(join(source, "notes.txt"), `${message}\n`.repeat(100));
+      git(source, ["add", "-A"]);
+      git(source, ["commit", "-q", "-m", message]);
+    }
+  });
+
+  afterAll(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  /** A fresh repository to store `pack` in, with the pack at a temporary path. */
+  function target(name: string, pack: Buffer): { gitdir: string; path: string } {
+    const dir = join(root, name);
+    git(root, ["init", "-q", "--bare", dir]);
+    const path = join(dir, "objects/pack/tmp_pack_received");
+    fs.writeFileSync(path, pack);
+    return { gitdir: dir, path };
+  }
+
+  // Every object in the source, as `cat-file --batch-check` lists it.
+  function objects(gitdir: string): string {
+    const list = git(gitdir, ["cat-file", "--batch-all-objects", "--batch-check"]).toString();
+    return list.split("\n").sort().join("\n");
+  }
+
+  // A pack of the whole history whose deltas name their base by object ID.
+  function refDeltaPack(): Buffer {
+    const revs = git(source, ["rev-list", "--objects", "--all"]);
+    return git(source, ["pack-objects", "--stdout", "--window=50", "--depth=50"], revs);
+  }
+
+  it("indexes deltas that name their base by object ID, as Git does", async () => {
+    const { gitdir, path } = target("by-name", refDeltaPack());
+
+    const { packs, large } = await storePack({ files, gitdir, path });
+
+    expect(large.size).toBe(0);
+    expect(packs).toHaveLength(1);
+    const theirs = join(root, "by-name.idx");
+    git(root, ["index-pack", "-o", theirs, packs[0]]);
+    expect(fs.readFileSync(packs[0].replace(/\.pack$/, ".idx"))).toEqual(fs.readFileSync(theirs));
+    expect(objects(gitdir)).toBe(objects(join(source, ".git")));
+  });
+
+  it("splits out large blobs, whatever the deltas between them", async () => {
+    const { gitdir, path } = target("split", refDeltaPack());
+
+    const { packs, large } = await storePack({ files, gitdir, path, largeObjectSize: 16 * 1024 });
+
+    // The 48 KiB and 49 KiB versions are large; the 8 KiB one isn't.
+    expect([...large.values()].map((blob) => blob.size).sort()).toEqual([48 * 1024, 49 * 1024]);
+    expect(packs).toHaveLength(3);
+    for (const pack of packs) git(gitdir, ["verify-pack", pack.replace(/\.pack$/, ".idx")]);
+    expect(git(gitdir, ["fsck", "--full", "--no-dangling"]).toString()).toBe("");
+    expect(objects(gitdir)).toBe(objects(join(source, ".git")));
+    expect(
+      fs.readdirSync(join(gitdir, "objects/pack")).filter((name) => name.startsWith("tmp")),
+    ).toEqual([]);
+  });
+
+  it("rebuilds large objects in pieces while keeping only a little in memory", async () => {
+    const { gitdir, path } = target("tiny-cache", refDeltaPack());
+
+    await storePack({ files, gitdir, path, largeObjectSize: 1024, cacheBytes: 2048 });
+
+    expect(git(gitdir, ["fsck", "--full", "--no-dangling"]).toString()).toBe("");
+    expect(objects(gitdir)).toBe(objects(join(source, ".git")));
+  });
+
+  /**
+   * A repository whose history edits a text file and a binary file four
+   * times, and a thin pack of its last commit: its blobs are deltas of
+   * the versions before, which the pack leaves out.
+   */
+  function thinFixture(): { edits: string; thin: Buffer; head: string } {
+    const edits = join(root, "edits");
+    if (!fs.existsSync(edits)) {
+      fs.mkdirSync(edits);
+      git(edits, ["init", "-q", "-b", "main"]);
+      const lines = Array.from({ length: 400 }, (_, line) => `line ${line}`);
+      const binary = noise("thin", 64 * 1024);
+      for (const edit of [0, 1, 2, 3]) {
+        lines[100 * edit] = `edit ${edit}`;
+        fs.writeFileSync(join(edits, "lines.txt"), lines.join("\n"));
+        noise(`edit ${edit}`, 256).copy(binary, edit * 8192);
+        fs.writeFileSync(join(edits, "data.bin"), binary);
+        git(edits, ["add", "-A"]);
+        git(edits, ["commit", "-q", "-m", `edit ${edit}`]);
+      }
+      git(edits, ["branch", "base", "HEAD~1"]);
+      // Deltas against deltas, for a base that is itself a delta.
+      git(edits, ["repack", "-a", "-d", "-q", "--depth=50", "--window=50"]);
+    }
+    const thin = git(edits, ["pack-objects", "--stdout", "--thin", "--revs"], "HEAD\n^HEAD~1\n");
+    const head = git(edits, ["rev-parse", "HEAD"]).toString().trim();
+    return { edits, thin, head };
+  }
+
+  /** A repository holding the fixture's history up to HEAD~1, loose or packed. */
+  function haves(name: string, edits: string, packed: boolean): string {
+    const dir = join(root, name);
+    git(root, ["init", "-q", "--bare", dir]);
+    git(dir, [
+      "-c",
+      `fetch.unpackLimit=${packed ? 1 : 1000}`,
+      "fetch",
+      "-q",
+      edits,
+      "base:refs/heads/main",
+    ]);
+    return dir;
+  }
+
+  for (const packed of [false, true]) {
+    for (const largeObjectSize of [undefined, 1024]) {
+      const where = packed ? "a pack" : "loose objects";
+      const how = largeObjectSize ? "streaming the large ones" : "in memory";
+      it(`fills in a thin pack from ${where}, ${how}, as index-pack --fix-thin does`, async () => {
+        const { edits, thin, head } = thinFixture();
+        const gitdir = haves(`thin-${packed}-${largeObjectSize}`, edits, packed);
+        // The thin pack really is thin: Git won't index it as it is.
+        expect(thin.length).toBeGreaterThan(0);
+        const path = join(gitdir, "objects/pack/tmp_pack_received");
+        fs.writeFileSync(path, thin);
+        expect(() => git(root, ["index-pack", "-o", join(root, "thin.idx"), path])).toThrow(
+          /Command failed/,
+        );
+
+        const { packs } = await storePack({ files, gitdir, path, largeObjectSize });
+
+        // Every pack is complete on its own: Git verifies each alone.
+        for (const pack of packs) git(gitdir, ["verify-pack", pack.replace(/\.pack$/, ".idx")]);
+        git(gitdir, ["update-ref", "refs/heads/main", head]);
+        expect(git(gitdir, ["fsck", "--full", "--strict", "--no-dangling"]).toString()).toBe("");
+        expect(objects(gitdir)).toBe(objects(join(edits, ".git")));
+        expect(
+          fs.readdirSync(join(gitdir, "objects/pack")).filter((name) => name.startsWith("tmp")),
+        ).toEqual([]);
+      });
+    }
+  }
+
+  it("refuses a thin pack whose bases the repository doesn't hold", async () => {
+    const { thin } = thinFixture();
+    const { gitdir, path } = target("thin-empty", thin);
+
+    await expect(storePack({ files, gitdir, path })).rejects.toThrow(
+      /neither it nor the repository holds/,
+    );
+  });
+
+  it("refuses data that isn't a pack", async () => {
+    const { gitdir, path } = target("not-a-pack", Buffer.from("PACX".padEnd(64, "\0")));
+
+    await expect(storePack({ files, gitdir, path })).rejects.toThrow(/not a Git pack/);
+  });
+});

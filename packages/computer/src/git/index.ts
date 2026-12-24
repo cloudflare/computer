@@ -64,6 +64,8 @@ import {
   remoteListWith,
   remoteRemoveWith,
 } from "./network";
+import { packCache } from "./pack/cache";
+import { providerFiles } from "./pack/files";
 import {
   type CatFileResult,
   catFileWith,
@@ -361,7 +363,9 @@ export type GitClientFactory = (options: WorkspaceGitClientOptions) => GitClient
  * `readBlob` / `statusMatrix` / `walk` re-parses the packfile
  * from the SQLite-backed VFS — fine for tiny repos, catastrophic
  * for anything with a real history (the difference between a
- * sub-second `diff` and one that hangs for minutes).
+ * sub-second `diff` and one that hangs for minutes). It keeps only
+ * the packs read most recently, up to a budget (./pack/cache.ts), so
+ * a long-lived client doesn't end up holding the whole repository.
  *
  * The dynamic imports for `isomorphic-git`, its HTTP transport,
  * and the `diff` package are memoised on the client too. The
@@ -376,12 +380,15 @@ export function createGitClient({
     ws,
     defaultIdentity,
   }: WorkspaceGitClientOptions): GitClient {
+    let provider: SQLiteWorkspaceProvider | undefined;
+    const workspaceProvider = () => (provider ??= ws.provider());
     let fsPromise: Promise<IsomorphicGitFSClient> | undefined;
     const fs = () => {
-      if (!fsPromise) fsPromise = adapter(ws.provider());
+      if (!fsPromise) fsPromise = adapter(workspaceProvider());
       return fsPromise;
     };
-    const cache: Record<string, unknown> = {};
+    // Bounded: isomorphic-git would otherwise keep every pack it reads.
+    const cache = packCache();
 
     // Memoised module loaders. Each holds the promise returned by
     // the dynamic import so concurrent first-use callers share one
@@ -409,6 +416,7 @@ export function createGitClient({
         await cloneWith({
           ...options,
           fs: await fs(),
+          files: providerFiles(workspaceProvider()),
           git: await loadGit<IsomorphicGitClient>(),
           http: await loadHttp(),
           cache,
@@ -580,6 +588,7 @@ export function createGitClient({
         return fetchWith({
           ...options,
           fs: await fs(),
+          files: providerFiles(workspaceProvider()),
           git: await loadGit<IsomorphicGitNetworkClient>(),
           http: await loadHttp(),
           cache,
@@ -598,6 +607,7 @@ export function createGitClient({
         return pullWith({
           ...options,
           fs: await fs(),
+          files: providerFiles(workspaceProvider()),
           git: await loadGit<IsomorphicGitNetworkClient>(),
           http: await loadHttp(),
           cache,
