@@ -342,6 +342,21 @@ describe("storePack", () => {
     expect(git(gitdir, ["fsck", "--full", "--no-dangling"]).toString()).toBe("");
   });
 
+  it("rewrites an index an interrupted store left incomplete", async () => {
+    const { gitdir, path } = target("interrupted", refDeltaPack());
+    const options = { files, gitdir, path, largeObjectSize: 1024, packSize: 4096 };
+    const { packs } = await storePack(options);
+    const idx = packs[0].replace(/\.pack$/, ".idx");
+    const whole = fs.readFileSync(idx);
+    fs.writeFileSync(idx, whole.subarray(0, 100));
+    fs.writeFileSync(path, refDeltaPack());
+
+    await storePack(options);
+
+    expect(fs.readFileSync(idx)).toEqual(whole);
+    expect(git(gitdir, ["fsck", "--full", "--no-dangling"]).toString()).toBe("");
+  });
+
   it("refuses data that isn't a pack", async () => {
     const { gitdir, path } = target("not-a-pack", Buffer.from("PACX".padEnd(64, "\0")));
 

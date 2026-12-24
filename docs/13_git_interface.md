@@ -639,8 +639,8 @@ and written to the working tree a piece at a time. Everything
 else goes in packs of about 8 MiB, so later
 `isomorphic-git` calls read one small pack for a commit, a tree
 or an ordinary file, and a large file's pack only when they need
-that file. A pack that arrives smaller than that, with no large
-files, is kept as it is. Every pack is a valid, complete Git
+that file. A complete (non-thin) pack that arrives smaller than
+that, with no large files, is kept as it is. Every pack is a valid, complete Git
 pack, so Git in the container reads the repository as usual.
 `fetch` and `pull` store what they fetch the same way.
 

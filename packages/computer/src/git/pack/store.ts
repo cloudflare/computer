@@ -74,6 +74,9 @@ export const DEFAULT_PACK_SIZE = 8 * 1024 * 1024;
 /** How many bytes of rebuilt objects the delta resolution keeps. */
 export const DEFAULT_CACHE_BYTES = 16 * 1024 * 1024;
 
+/** The smallest pack entry: a one-byte header and an empty zlib stream. */
+const MIN_ENTRY_BYTES = 9;
+
 /** Objects up to this size are inflated in one call while scanning. */
 const INFLATE_WHOLE_LIMIT = 1024 * 1024;
 
@@ -293,6 +296,42 @@ async function writeWhole(files: PackFiles, path: string, bytes: Uint8Array): Pr
   await writer.close();
 }
 
+/** Whether `path` holds exactly `bytes`. */
+async function sameBytes(files: PackFiles, path: string, bytes: Uint8Array): Promise<boolean> {
+  try {
+    if ((await files.size(path)) !== bytes.byteLength) return false;
+    const step = 1024 * 1024;
+    for (let at = 0; at < bytes.byteLength; at += step) {
+      const end = Math.min(at + step, bytes.byteLength);
+      if (!Buffer.from(await files.read(path, at, end - at)).equals(bytes.subarray(at, end))) {
+        return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether `existing` is the pack `written` is: as long, ending in the
+ * same checksum. Its name is that checksum, and a pack is only renamed
+ * into place once it's whole.
+ */
+async function samePack(files: PackFiles, written: string, existing: string): Promise<boolean> {
+  try {
+    const size = await files.size(written);
+    if ((await files.size(existing)) !== size || size < 32) return false;
+    const [a, b] = await Promise.all([
+      files.read(written, size - 20, 20),
+      files.read(existing, size - 20, 20),
+    ]);
+    return Buffer.from(a).equals(b);
+  } catch {
+    return false;
+  }
+}
+
 /** Copy `[start, end)` of `reader` to `sink`, a window at a time. */
 async function copyRange(
   reader: RangeReader,
@@ -329,9 +368,10 @@ export async function storePack(options: StorePackOptions): Promise<StoredPack> 
   const count = u32(header, 8);
   const packChecksum = (await reader.read(reader.size - 20, 20)).slice();
   const packEnd = reader.size - 20;
-  // Every entry takes at least two bytes. Check before sizing tables by
-  // a count the server chose.
-  if (count > (packEnd - 12) / 2)
+  // Every entry takes at least nine bytes: a header byte and the
+  // smallest zlib stream. Check before sizing tables by a count the
+  // server chose.
+  if (count > (packEnd - 12) / MIN_ENTRY_BYTES)
     throw new Error("the received pack claims more objects than it holds");
 
   // What the scan learns about each entry, in pack order.
@@ -468,17 +508,17 @@ export async function storePack(options: StorePackOptions): Promise<StoredPack> 
   // Large blobs rebuilt from deltas, by index: the pack each was stored in.
   const storedAt = new Map<number, string>();
 
-  const exists = (path: string): Promise<boolean> =>
-    files.size(path).then(
-      () => true,
-      () => false,
-    );
   // Put a finished pack and its index in place. A pack's name is its
   // checksum, so a pack already there by that name holds the same
   // objects: keep it, and never count it as this call's to remove.
+  // An index left by an interrupted fetch is rewritten, not trusted.
   const install = async (from: string, name: string, index: Uint8Array): Promise<void> => {
-    if ((await exists(`${name}.pack`)) && (await exists(`${name}.idx`))) {
+    if (await samePack(files, from, `${name}.pack`)) {
       await files.remove(from);
+      if (!(await sameBytes(files, `${name}.idx`, index))) {
+        await files.remove(`${name}.idx`).catch(() => undefined);
+        await writeWhole(files, `${name}.idx`, index);
+      }
       return;
     }
     await files.rename(from, `${name}.pack`);

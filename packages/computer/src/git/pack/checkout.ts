@@ -105,22 +105,34 @@ async function findLargeBlobs(
   options: CheckoutLargeBlobsOptions,
   commit: string,
 ): Promise<Found[]> {
-  const { git, fs, dir, paths, large, cache } = options;
+  const { git, fs, dir, paths, large, cache, before } = options;
   const found: Found[] = [];
-  const walk = async (oid: string, prefix: string): Promise<void> => {
+  // For a pull, only what differs from `before`: a subtree or file with
+  // the same oid there was already checked out, and the checkout leaves
+  // it as it is.
+  const walk = async (oid: string, prefix: string, old: string | undefined): Promise<void> => {
     const { tree } = await git.readTree({ fs, dir, oid, cache });
+    const previous = new Map<string, { oid: string; type: string; mode: string }>();
+    if (old !== undefined) {
+      for (const entry of (await git.readTree({ fs, dir, oid: old, cache })).tree) {
+        previous.set(entry.path, entry);
+      }
+    }
     for (const entry of tree) {
       // A name isomorphic-git's checkout would refuse is left for it to refuse.
       if (!safeName(entry.path)) continue;
+      const was = previous.get(entry.path);
+      if (was && was.oid === entry.oid && was.mode === entry.mode) continue;
       const path = prefix === "" ? entry.path : `${prefix}/${entry.path}`;
       if (paths && !paths.some((base) => worthWalking(path, base))) continue;
-      if (entry.type === "tree") await walk(entry.oid, path);
-      else if (entry.type === "blob" && entry.mode !== "120000" && large.has(entry.oid)) {
+      if (entry.type === "tree") {
+        await walk(entry.oid, path, was?.type === "tree" ? was.oid : undefined);
+      } else if (entry.type === "blob" && entry.mode !== "120000" && large.has(entry.oid)) {
         found.push({ path, oid: entry.oid, mode: entry.mode });
       }
     }
   };
-  await walk(commit, "");
+  await walk(commit, "", before);
   return found;
 }
 
