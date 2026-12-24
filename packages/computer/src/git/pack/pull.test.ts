@@ -177,6 +177,46 @@ describe("fetch and pull, streaming a thin pack to disk", () => {
     expect(await readFile(join(dir, "data.bin"), "utf8")).toBe("changed here\n");
   });
 
+  it("streams the large file when a pull is retried after a refused checkout", async () => {
+    const { dir, upstream } = await cloneThenAdvance("pull-retry");
+    const created: string[] = [];
+    const watched = {
+      ...files,
+      async create(path: string, mode?: number): Promise<void> {
+        created.push(path);
+        return files.create(path, mode);
+      },
+    };
+    const deps = {
+      git: git as unknown as IsomorphicGitNetworkClient,
+      fs,
+      files: watched,
+      dir,
+      remote: "origin",
+      ref: "main",
+      author,
+      cache: {},
+      largeObjectSize: LARGE,
+    };
+    const notes = await readFile(join(dir, "notes.txt"), "utf8");
+    await writeFile(join(dir, "notes.txt"), "edited here\n");
+    await expect(pullWith({ ...deps, http: uploadPack(upstream) })).rejects.toThrow(
+      /conflict|overwritten|Checkout/i,
+    );
+    expect(created).not.toContain(join(dir, "data.bin"));
+    await writeFile(join(dir, "notes.txt"), notes);
+
+    await pullWith({ ...deps, cache: {}, http: uploadPack(upstream) });
+
+    expect(created).toContain(join(dir, "data.bin"));
+    check(dir);
+    expect(run(dir, "status", "--porcelain")).toBe("");
+    expect(await readFile(join(dir, "data.bin"))).toEqual(
+      await readFile(join(upstream, "data.bin")),
+    );
+    expect(fs.existsSync(join(dir, ".git/COMPUTER_PULL_BASE"))).toBe(false);
+  });
+
   it("pulls large files an earlier fetch brought", async () => {
     const { dir, upstream } = await cloneThenAdvance("fetch-then-pull");
     const deps = {

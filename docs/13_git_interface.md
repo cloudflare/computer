@@ -639,8 +639,8 @@ and written to the working tree a piece at a time. Everything
 else goes in packs of about 8 MiB, so later
 `isomorphic-git` calls read one small pack for a commit, a tree
 or an ordinary file, and a large file's pack only when they need
-that file. A complete (non-thin) pack that arrives smaller than
-that, with no large files, is kept as it is. Every pack is a valid, complete Git
+that file. A complete (non-thin) pack with no large files, whose
+objects inflate to 8 MiB or less in all, is kept as it is. Every pack is a valid, complete Git
 pack, so Git in the container reads the repository as usual.
 `fetch` and `pull` store what they fetch the same way.
 
@@ -891,6 +891,9 @@ files it fetched are written to the working tree a piece at a
 time, as `clone` writes them, unless the working tree or the
 index has changed that file; the checkout then refuses to
 overwrite the change, as Git would.
+Until the checkout finishes, `.git/COMPUTER_PULL_BASE` holds the
+commit the pull started from, so a pull retried after a refused or
+interrupted checkout still streams the large files it changed.
 
 ### `merge`
 

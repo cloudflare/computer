@@ -357,6 +357,45 @@ describe("storePack", () => {
     expect(git(gitdir, ["fsck", "--full", "--no-dangling"]).toString()).toBe("");
   });
 
+  it("indexes entries over a mebibyte as Git does", async () => {
+    const big = join(root, "big");
+    fs.mkdirSync(big);
+    git(big, ["init", "-q", "-b", "main"]);
+    const binary = noise("big", 3 * 1024 * 1024);
+    fs.writeFileSync(join(big, "data.bin"), binary);
+    git(big, ["add", "-A"]);
+    git(big, ["commit", "-q", "-m", "one"]);
+    // A large delta: 1.25 MiB replaced, so the delta itself holds over a
+    // mebibyte of new bytes, and is still under half the blob, as Git
+    // requires to keep it.
+    noise("big again", 1280 * 1024).copy(binary, 1024 * 1024);
+    fs.writeFileSync(join(big, "data.bin"), binary);
+    git(big, ["commit", "-q", "-am", "two"]);
+    const revs = git(big, ["rev-list", "--objects", "--all"]);
+    const pack = git(big, ["pack-objects", "--stdout", "--window=10", "--depth=10"], revs);
+    const { gitdir, path } = target("big-store", pack);
+
+    // Large enough that both versions stay in the received pack as they came.
+    const { packs } = await storePack({
+      files,
+      gitdir,
+      path,
+      largeObjectSize: 64 * 1024 * 1024,
+      packSize: 64 * 1024 * 1024,
+    });
+
+    expect(packs).toHaveLength(1);
+    const ours = fs.readFileSync(packs[0].replace(/\.pack$/, ".idx"));
+    const copy = join(root, "big-copy.pack");
+    fs.copyFileSync(packs[0], copy);
+    git(root, ["index-pack", "-o", join(root, "big-copy.idx"), copy]);
+    expect(ours).toEqual(fs.readFileSync(join(root, "big-copy.idx")));
+    expect(
+      git(gitdir, ["verify-pack", "-v", packs[0].replace(/\.pack$/, ".idx")]).toString(),
+    ).toMatch(/chain length = 1: 1 object/);
+    expect(git(gitdir, ["fsck", "--full", "--strict", "--no-dangling"]).toString()).toBe("");
+  });
+
   it("refuses data that isn't a pack", async () => {
     const { gitdir, path } = target("not-a-pack", Buffer.from("PACX".padEnd(64, "\0")));
 

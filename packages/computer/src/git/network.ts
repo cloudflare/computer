@@ -443,8 +443,19 @@ async function streamingPull(
   if (!currentBranch || !checkout || !resolveRef || !readTree) return false;
   const ref = opts.ref ?? (await currentBranch({ fs, dir })) ?? undefined;
   if (!ref) return false;
-  const before = await resolveRef({ fs, dir, ref: "HEAD" }).catch(() => undefined);
+  const head = await resolveRef({ fs, dir, ref: "HEAD" }).catch(() => undefined);
   const gitdir = opts.files ? await gitdirOf(opts.files, dir) : `${dir}/.git`;
+  // The commit the working tree and index were checked out from. The
+  // merge moves HEAD before the checkout, so when a pull's checkout was
+  // refused or cut short, a retry finds HEAD already at the target: the
+  // commit kept here until the checkout finishes is the true baseline.
+  const baseFile = `${gitdir}/${PULL_BASE}`;
+  const pending = opts.files ? await readPullBase(opts.files, baseFile) : undefined;
+  const before = pending ?? head;
+  if (opts.files && head !== undefined && pending === undefined) {
+    await opts.files.create(baseFile);
+    await opts.files.write(baseFile, new TextEncoder().encode(`${head}\n`), 0);
+  }
   const intercepted = streaming(opts, gitdir);
   const { fetchHead, fetchHeadDescription } = await git.fetch({
     fs,
@@ -509,7 +520,20 @@ async function streamingPull(
     batchSize: CHECKOUT_BATCH,
     cache,
   });
+  if (opts.files) await opts.files.remove(baseFile).catch(() => undefined);
   return true;
+}
+
+/** Under the Git directory while a pull's checkout is unfinished: the commit it started from. */
+const PULL_BASE = "COMPUTER_PULL_BASE";
+
+async function readPullBase(files: PackFiles, path: string): Promise<string | undefined> {
+  try {
+    const text = new TextDecoder().decode(await files.read(path, 0, 64)).trim();
+    return /^[0-9a-f]{40}$/.test(text) ? text : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 // ---------------------------------------------------------------
