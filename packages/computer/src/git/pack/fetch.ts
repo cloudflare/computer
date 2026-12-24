@@ -201,11 +201,10 @@ class PackReceiver {
 }
 
 function isAdvertisement(request: GitHttpRequest): boolean {
-  const url = new URL(request.url);
   return (
     (request.method ?? "GET").toUpperCase() === "GET" &&
-    url.pathname.endsWith("/info/refs") &&
-    url.searchParams.get("service") === "git-upload-pack"
+    remotePaths(request.url).some((path) => path.endsWith("/info/refs")) &&
+    request.url.includes("git-upload-pack")
   );
 }
 
@@ -247,10 +246,24 @@ async function collect(body: unknown): Promise<Uint8Array> {
   return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
 }
 
+/** The remote's path, also when a CORS proxy carries the remote URL in its query. */
+function remotePaths(url: string): string[] {
+  const parsed = new URL(url);
+  const paths = [parsed.pathname];
+  for (const value of parsed.searchParams.values()) {
+    try {
+      paths.push(new URL(value).pathname);
+    } catch {
+      // Not a URL.
+    }
+  }
+  return paths;
+}
+
 function isFetch(request: GitHttpRequest): boolean {
   return (
     (request.method ?? "GET").toUpperCase() === "POST" &&
-    new URL(request.url).pathname.endsWith("/git-upload-pack")
+    remotePaths(request.url).some((path) => path.endsWith("/git-upload-pack"))
   );
 }
 

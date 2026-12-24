@@ -129,15 +129,24 @@ async function findLargeBlobs(
  * `..`, no separator, and not `.git` in any case. A hostile repository
  * could otherwise aim a large file into `.git` or out of the checkout.
  */
-function safeName(name: string): boolean {
-  return (
-    name !== "" &&
-    name !== "." &&
-    name !== ".." &&
-    !name.includes("/") &&
-    !name.includes("\\") &&
-    !name.includes("\0") &&
-    name.toLowerCase() !== ".git"
+export function safeName(name: string): boolean {
+  // isomorphic-git's tree parser's rule, which follows Git's verify_path:
+  // HFS+ ignorable characters and NTFS streams, trailing dots and spaces
+  // and short names don't hide a `.git`.
+  const hfs = name.replace(/[\u200C-\u200F\u202A-\u202E\u206A-\u206F\uFEFF]/g, "");
+  const normalized = hfs
+    .split(":")[0]
+    .toLowerCase()
+    .replace(/[. ]+$/, "");
+  return !(
+    name === "" ||
+    name.includes("/") ||
+    name.includes("\\") ||
+    name.includes("\0") ||
+    hfs === "." ||
+    hfs === ".." ||
+    normalized === ".git" ||
+    /^\.?git~[1-9]$/.test(normalized)
   );
 }
 
@@ -318,6 +327,9 @@ export async function checkoutLargeBlobs(options: CheckoutLargeBlobsOptions): Pr
     // checkout if it, or a directory on the way to it, isn't a plain
     // file or directory.
     if (!(await plainPath(fs, dir, path))) continue;
+    // A clone writes only where nothing is yet, so a checkout that fails
+    // later has overwritten nothing.
+    if (before === undefined && (await lstatOrUndefined(fs, join(dir, path)))) continue;
     const target = join(dir, path);
     const parent = target.slice(0, target.lastIndexOf("/"));
     if (parent !== "") await files.mkdir(parent);

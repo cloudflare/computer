@@ -243,4 +243,31 @@ describe("fetch and pull, streaming a thin pack to disk", () => {
 
     expect(await readFile(outside, "utf8")).toBe("keep me\n");
   });
+
+  it("fetches into a repository whose .git is a file pointing elsewhere", async () => {
+    const { dir, upstream } = await cloneThenAdvance("gitdir-file");
+    const elsewhere = join(root, "gitdir-file-store");
+    fs.renameSync(join(dir, ".git"), elsewhere);
+    fs.writeFileSync(join(dir, ".git"), `gitdir: ${elsewhere}\n`);
+
+    await fetchWith({
+      git: git as unknown as IsomorphicGitNetworkClient,
+      fs,
+      http: uploadPack(upstream),
+      files,
+      dir,
+      remote: "origin",
+      ref: "main",
+      cache: {},
+      largeObjectSize: LARGE,
+    });
+
+    expect(run(dir, "fsck", "--full", "--strict", "--no-dangling")).toBe("");
+    expect(run(dir, "rev-parse", "refs/remotes/origin/main").trim()).toBe(
+      run(upstream, "rev-parse", "HEAD").trim(),
+    );
+    expect(
+      fs.readdirSync(join(elsewhere, "objects/pack")).some((name) => name.startsWith("tmp")),
+    ).toBe(false);
+  });
 });

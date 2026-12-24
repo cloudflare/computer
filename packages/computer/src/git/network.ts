@@ -216,8 +216,20 @@ export interface FetchWithDeps extends GitFetchOptions, StreamingDeps {
   cache?: object;
 }
 
-function gitdirOf(dir: string): string {
-  return dir === "/" ? "/.git" : `${dir.replace(/\/+$/, "")}/.git`;
+/** The repository's Git directory: `.git`, or where a `.git` file points. */
+async function gitdirOf(files: PackFiles, dir: string): Promise<string> {
+  const root = dir.replace(/\/+$/, "");
+  const dotgit = `${root}/.git`;
+  let text: string;
+  try {
+    text = new TextDecoder().decode(await files.read(dotgit, 0, 4096));
+  } catch {
+    return dotgit;
+  }
+  const match = /^gitdir: *(.+?)\s*$/m.exec(text);
+  if (!match) return dotgit;
+  const target = match[1];
+  return target.startsWith("/") ? target : `${root}/${target}`.replace(/\/\.\//g, "/");
 }
 
 function streaming(
@@ -226,12 +238,12 @@ function streaming(
     onProgress?: ProgressCallback;
     onMessage?: MessageCallback;
   },
-  dir: string,
+  gitdir: string,
 ) {
   if (!opts.files) return undefined;
   return interceptPack(opts.http as GitHttpClient, {
     files: opts.files,
-    gitdir: gitdirOf(dir),
+    gitdir,
     largeObjectSize: opts.largeObjectSize,
     packSize: opts.packSize,
     onProgress: opts.onProgress,
@@ -249,7 +261,9 @@ export async function fetchWith(opts: FetchWithDeps): Promise<FetchResult> {
   try {
     return await opts.git.fetch({
       fs: opts.fs,
-      http: streaming(opts, dir)?.http ?? opts.http,
+      http: opts.files
+        ? (streaming(opts, await gitdirOf(opts.files, dir))?.http ?? opts.http)
+        : opts.http,
       dir,
       url: opts.url,
       remote: opts.remote,
@@ -430,7 +444,8 @@ async function streamingPull(
   const ref = opts.ref ?? (await currentBranch({ fs, dir })) ?? undefined;
   if (!ref) return false;
   const before = await resolveRef({ fs, dir, ref: "HEAD" }).catch(() => undefined);
-  const intercepted = streaming(opts, dir);
+  const gitdir = opts.files ? await gitdirOf(opts.files, dir) : `${dir}/.git`;
+  const intercepted = streaming(opts, gitdir);
   const { fetchHead, fetchHeadDescription } = await git.fetch({
     fs,
     http: intercepted?.http ?? opts.http,
@@ -463,7 +478,7 @@ async function streamingPull(
     ...(opts.files
       ? await largeBlobsOnDisk(
           opts.files,
-          gitdirOf(dir),
+          gitdir,
           opts.largeObjectSize ?? DEFAULT_LARGE_OBJECT_SIZE,
         )
       : []),
@@ -477,7 +492,7 @@ async function streamingPull(
       fs: fs as { promises: object },
       files: opts.files,
       dir,
-      gitdir: gitdirOf(dir),
+      gitdir: gitdir,
       ref,
       large,
       cache,

@@ -217,6 +217,28 @@ describe("cloneWith, streaming the pack to disk", () => {
     ).toBeLessThanOrEqual(1);
   });
 
+  it("overwrites nothing when the checkout fails", async () => {
+    const dir = join(root, "occupied");
+    fs.mkdirSync(join(dir, "assets"), { recursive: true });
+    fs.writeFileSync(join(dir, "assets/data.bin"), "mine\n");
+    // A file where the tree has a directory, so the checkout fails.
+    fs.writeFileSync(join(dir, "src"), "in the way\n");
+
+    await expect(
+      cloneWith({
+        git: git as unknown as IsomorphicGitClient,
+        fs,
+        http: uploadPack(source),
+        files: promiseFiles(fs.promises),
+        url: "https://example.test/source.git",
+        dir,
+        cache: {},
+        largeObjectSize: 16 * 1024,
+      }),
+    ).rejects.toThrow(/./);
+    expect(fs.readFileSync(join(dir, "assets/data.bin"), "utf8")).toBe("mine\n");
+  });
+
   it("streams only the large blobs the checkout's paths cover", async () => {
     const { dir } = await clone("subset", {
       largeObjectSize: 16 * 1024,
