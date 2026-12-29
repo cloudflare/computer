@@ -214,7 +214,9 @@ export class WorkspaceRuntime {
    * none of its calls are still waiting, and the call gets `answer` as
    * what `interrupt()` returns. Throws `ENOTWAITING` if the call isn't
    * waiting, for example because it was already answered or the run
-   * was killed. Experimental: it may change in any release.
+   * was killed. If the run failed because a deploy left it unable to
+   * resume, the error says so, for 30 days. Experimental: it may change
+   * in any release.
    */
   async respond(
     id: string,

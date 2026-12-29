@@ -2097,7 +2097,7 @@ describe("interrupts", () => {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ id, callId, value, backend }),
     });
-    return (await response.json()) as { ok: boolean; code?: string };
+    return (await response.json()) as { ok: boolean; code?: string; message?: string };
   }
 
   async function result(id: string, backend = "codemode") {
@@ -2162,6 +2162,7 @@ describe("interrupts", () => {
     await expect(respond("wait-answer", call.callId, { ok: true })).resolves.toEqual({
       ok: false,
       code: "ENOTWAITING",
+      message: `execution wait-answer has no call ${call.callId} waiting for an answer`,
     });
   });
 
@@ -3439,6 +3440,68 @@ describe("interrupts", () => {
     expect(reply).toMatchObject({ exitCode: 0, result: { ok: true } });
     expect(reply).not.toHaveProperty("status");
     expect(await exits("same-call-late")).toHaveLength(1);
+  });
+
+  describe("after a deploy that changes the runtime", () => {
+    // Restart the object as a deploy that changes the runtime runs resume on.
+    const redeploy = () =>
+      SELF.fetch("https://example.test/durable-restart?date=2026-06-01", { method: "POST" });
+    // The date outlives the object, so put it back for the next test.
+    afterEach(async () => {
+      await SELF.fetch("https://example.test/durable-restart", { method: "POST" });
+    });
+    const runtimeChanged = "can't resume, because the JavaScript runtime changed since it started";
+
+    it("fails a detached waiting run a deploy left unable to resume, and says why", async () => {
+      await start("stranded", approval);
+      const call = await waitingCall("stranded");
+      expect(await detach("stranded")).toEqual({ detached: true });
+      await redeploy();
+      // Nobody answers: connecting is enough to hear how it ended.
+      expect(await pending("stranded")).toEqual([]);
+      expect(await exited("stranded")).toMatchObject([
+        { status: "failed", stderr: expect.stringContaining(runtimeChanged) },
+      ]);
+      expect(await respond("stranded", call.callId, { ok: true }, "codemode")).toEqual({
+        ok: false,
+        code: "ENOTWAITING",
+        message: expect.stringContaining(runtimeChanged),
+      });
+      expect(await result("stranded")).toMatchObject({
+        status: "failed",
+        stderr: expect.stringContaining(runtimeChanged),
+      });
+      // Going back to the old runtime doesn't bring it back, or tell anyone again.
+      await SELF.fetch("https://example.test/durable-restart", { method: "POST" });
+      expect(await pending("stranded")).toEqual([]);
+      expect(await exits("stranded")).toHaveLength(1);
+      expect(await calls()).toEqual({ a: 1, "ask:deploy": 1 });
+    });
+
+    it("gives a same-call exec tool the failure of a waiting run that can't resume", async () => {
+      expect(await execReattaching(approval, "stranded-same-call", true)).toMatchObject({
+        status: "waiting",
+      });
+      await redeploy();
+      const reply = await execReattaching(approval, "stranded-same-call", true);
+      expect(reply).toMatchObject({
+        exitCode: 1,
+        stderr: expect.stringContaining(runtimeChanged),
+      });
+      expect(reply).not.toHaveProperty("status");
+    });
+
+    it("tells an exec tool that comes back that a waiting run that can't resume has ended", async () => {
+      expect(await execReattaching(approval, "stranded-reattach")).toMatchObject({
+        status: "waiting",
+      });
+      await redeploy();
+      expect(await execReattaching(approval, "stranded-reattach")).toMatchObject({
+        executionId: "stranded-reattach",
+        status: "ended",
+      });
+      expect(await exited("stranded-reattach")).toMatchObject([{ status: "failed" }]);
+    });
   });
 
   it("hands onDetachedExit an exit after a restart when the hook missed it", async () => {
