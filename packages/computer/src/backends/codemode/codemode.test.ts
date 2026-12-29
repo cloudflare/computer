@@ -3588,6 +3588,36 @@ describe("CodemodeBackend interrupted executions", () => {
     await first.close();
   });
 
+  it("applies retention once to the runs that fail as it connects", async () => {
+    const storage = new SQLiteTestStorage();
+    const first = open(storage);
+    await first.fs.mkdir("/workspace", { recursive: true });
+    for (let index = 0; index < 6; index += 1) {
+      await first.runtime.exec("export default 1", { backend: "codemode", id: `run-${index}` });
+    }
+    const prunes = vi.spyOn(Database.prototype, "run");
+    let expired: number;
+    const later = open(storage, { maxRetainedExecutions: 2 });
+    try {
+      await later.runtime.recover();
+      expired = prunes.mock.calls.filter(([sql]) =>
+        /DELETE FROM workspace_runtime_executions\s+WHERE .*finished_at < /.test(sql),
+      ).length;
+    } finally {
+      prunes.mockRestore();
+    }
+    // Once before the runs are looked at, and once after they've all failed.
+    expect(expired).toBe(2);
+    expect(
+      new Database(storage).all("SELECT id, status FROM workspace_runtime_executions ORDER BY id"),
+    ).toEqual([
+      { id: "run-4", status: "failed" },
+      { id: "run-5", status: "failed" },
+    ]);
+    await later.close();
+    await first.close();
+  });
+
   it("fails a run whose timeout passed while it was interrupted", async () => {
     const storage = new SQLiteTestStorage();
     const first = await interrupt(storage, 1000);

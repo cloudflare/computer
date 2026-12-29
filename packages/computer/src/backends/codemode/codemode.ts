@@ -596,6 +596,9 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
   readonly #records = new Map<string, ExecutionRecord>();
   readonly #pendingIds = new Set<string>();
   #closed = false;
+  // Runs that fail while the backend connects are pruned together, once,
+  // since each prune reads every finished run.
+  #connecting = true;
   readonly #activeStreams = new Map<string, number>();
   #pendingStarts = 0;
   readonly #pendingStartWaiters = new Set<() => void>();
@@ -743,6 +746,9 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
     );
     for (const { id } of interrupted) this.#resumeInterrupted(id);
     this.#drainRecoveries();
+    this.#connecting = false;
+    // A run that failed above is off the records.
+    if (interrupted.some(({ id }) => !this.#records.has(id))) this.#pruneAfterFinish();
     void this.#deliverExits();
   }
 
@@ -2149,11 +2155,7 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
     for (const subscriber of [...record.subscribers]) this.#pump(record, subscriber);
     this.#close(record);
     if (!record.persistenceFailed) {
-      try {
-        this.#prune();
-      } catch {
-        // Retention cleanup is retried on the next operation.
-      }
+      if (!this.#connecting) this.#pruneAfterFinish();
       if (exit !== undefined) void this.#deliverExits();
     }
   }
@@ -2205,6 +2207,14 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
       const completed = [...this.#records.values()].find((item) => item.status !== "running");
       if (!completed) break;
       this.#records.delete(completed.id);
+    }
+  }
+
+  #pruneAfterFinish() {
+    try {
+      this.#prune();
+    } catch {
+      // Retention cleanup is retried on the next operation.
     }
   }
 
