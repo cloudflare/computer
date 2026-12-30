@@ -7,17 +7,30 @@
 // from the tip tree — isomorphic-git does not speak the v2
 // `filter` capability — but disk writes are limited to `paths`.
 //
+// Given `files`, ranged access to the same filesystem, the clone
+// streams instead of buffering: the fetched pack goes to disk and is
+// indexed from there (./pack/fetch.ts, ./pack/store.ts), and large
+// blobs are written to the working tree a piece at a time
+// (./pack/checkout.ts). isomorphic-git still does the rest. Without
+// `files`, isomorphic-git holds the whole pack, and every object it
+// checks out, in memory.
+//
 // `cloneWith` is the testable core: it takes a pre-built
 // IsomorphicGitClient and HTTP transport. The public `clone()` in
 // ./index.ts resolves those from dynamic imports of `isomorphic-git`
 // so the peer dep stays optional and the base bundle pays no cost.
+
+import type { GitHttpClient } from "./http";
+import { CHECKOUT_BATCH, checkoutLargeBlobs, type TreeReader } from "./pack/checkout";
+import { interceptPack } from "./pack/fetch";
+import type { PackFiles } from "./pack/files";
 
 /**
  * The subset of `isomorphic-git`'s API consumed here. Declared
  * structurally to avoid pulling the package's `.d.ts` into this
  * package's public types, and to let tests pass plain spies.
  */
-export interface IsomorphicGitClient {
+export interface IsomorphicGitClient extends Partial<TreeReader> {
   clone(args: {
     fs: object;
     http: object;
@@ -42,6 +55,8 @@ export interface IsomorphicGitClient {
     filepaths?: string[];
     force?: boolean;
     noUpdateHead?: boolean;
+    nonBlocking?: boolean;
+    batchSize?: number;
     cache?: object;
   }): Promise<void>;
 }
@@ -103,6 +118,23 @@ export interface CloneWithDeps extends GitCloneOptions {
    * which is the difference between sub-second diffs and minutes.
    */
   cache?: object;
+  /**
+   * Ranged access to the files `fs` reaches. Given this, the clone
+   * streams the pack to disk and indexes it from there, and checks out
+   * large files a piece at a time.
+   */
+  files?: PackFiles;
+  /**
+   * Blobs larger than this are stored in packs of their own and checked
+   * out by streaming. Only used with `files`. Default 8 MiB.
+   */
+  largeObjectSize?: number;
+  /**
+   * The most bytes of objects, inflated, each pack the clone writes
+   * holds, unless one object is bigger. Only used with `files`.
+   * Default 8 MiB.
+   */
+  packSize?: number;
 }
 
 export async function cloneWith(opts: CloneWithDeps): Promise<void> {
@@ -121,9 +153,14 @@ export async function cloneWith(opts: CloneWithDeps): Promise<void> {
   const depth =
     depthRaw !== undefined && depthRaw > 0 && Number.isFinite(depthRaw) ? depthRaw : undefined;
 
+  const gitdir = gitdirOf(dir);
+  const intercepted = opts.files
+    ? interceptPack(opts.http as GitHttpClient, { ...opts, files: opts.files, gitdir })
+    : undefined;
+
   await opts.git.clone({
     fs: opts.fs,
-    http: opts.http,
+    http: intercepted?.http ?? opts.http,
     dir,
     url: opts.url,
     ref,
@@ -148,6 +185,27 @@ export async function cloneWith(opts: CloneWithDeps): Promise<void> {
   // symbolic HEAD when the checkout ref expands to `refs/heads/*`.
   // `noUpdateHead` materializes the working tree without touching
   // HEAD, preserving the symbolic ref the clone left in place.
+  const large = intercepted?.stored()?.large;
+  if (opts.files && large && large.size > 0) {
+    const { resolveRef, readTree } = opts.git;
+    if (!resolveRef || !readTree) {
+      throw new Error(
+        "cloneWith needs isomorphic-git's resolveRef and readTree to check out large files",
+      );
+    }
+    await checkoutLargeBlobs({
+      git: { resolveRef, readTree },
+      fs: opts.fs as { promises: object },
+      files: opts.files,
+      dir,
+      gitdir,
+      ref: ref ?? "HEAD",
+      paths: opts.paths,
+      large,
+      largeObjectSize: opts.largeObjectSize,
+      cache: opts.cache,
+    });
+  }
   await opts.git.checkout({
     fs: opts.fs,
     dir,
@@ -155,6 +213,11 @@ export async function cloneWith(opts: CloneWithDeps): Promise<void> {
     filepaths: opts.paths,
     force: true,
     noUpdateHead: true,
+    ...(opts.files ? { nonBlocking: true, batchSize: CHECKOUT_BATCH } : {}),
     cache: opts.cache,
   });
+}
+
+export function gitdirOf(dir: string): string {
+  return dir === "/" ? "/.git" : `${dir.replace(/\/+$/, "")}/.git`;
 }

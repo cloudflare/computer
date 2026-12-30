@@ -294,11 +294,16 @@ this every `readBlob` / `statusMatrix` / `walk` re-parses the
 packfile, which is the difference between a sub-second `diff`
 and one that hangs for minutes on a real repository.
 
-The cache is not bounded. A workspace that clones a 1 GB
-repository will hold the parsed pack in DO memory. Workable
-for the agent-scale workspaces this package targets, but worth
-calling out — bounded or per-call-opt-out caching is a
-follow-up if it becomes a problem in practice.
+`isomorphic-git` reads a whole pack into the cache to read any
+object in it, and keeps the objects it reads from that pack. The
+cache keeps the packs read most recently, up to 8 MiB of them
+beside the one being read, and drops the rest. That is why
+`clone`, `fetch` and `pull` store what they fetch in packs of
+about 8 MiB (see [`clone`](#clone)): reading an ordinary object
+then costs at most one such pack. A blob over 8 MiB is the
+exception: reading it loads its large-object pack, which holds
+one whole version of the file and deltas of up to as many bytes
+again (or 8 MiB, if more), and rebuilds it in memory.
 
 ## Command reference
 
@@ -624,6 +629,34 @@ clone is faster, but it can only push the commits it actually fetched: the
 push succeeds and the remote's tip matches, while every earlier commit is
 missing. Ask for a shallow clone when the history genuinely is not needed.
 
+Clone streams the fetched pack to the workspace and indexes it
+from there, so its memory doesn't grow with the size of the pack
+or of the files in it. It still grows with the number of objects,
+by a few dozen bytes each for the index, and holds the largest
+ordinary object and up to 16 MiB of objects it rebuilt from
+deltas. Reading the repository afterwards, the cache above holds
+up to 8 MiB of packs beside the one being read, and up to 8 MiB
+of objects read from each pack it keeps.
+Blobs over 8 MiB go to large-object packs, written to the
+working tree a piece at a time. Each holds one version of a large
+file whole and other versions as the deltas they arrived as, up to
+as many bytes of deltas as the whole version takes (or 8 MiB, if
+more); a version past that starts a new pack, whole. A pull that
+brings a new version as a delta of one already stored rewrites
+that pack with the delta added. So a large file's history takes at
+most about twice what its versions and deltas took to fetch, and
+a pull of a small change to a large file stores about the change.
+Everything else goes in packs of about 8 MiB, so later
+`isomorphic-git` calls read one small pack for a commit, a tree or
+an ordinary file. Reading a large file through `isomorphic-git`
+(`readBlob`, `diff`) loads its large-object pack and rebuilds the
+version in memory: its size several times over, plus the deltas.
+A complete (non-thin) pack with no large files, whose objects
+inflate to 8 MiB or less in all, is kept as it is. Every pack is a
+valid, complete Git pack, so Git in the container reads the
+repository as usual. `fetch` and `pull` store what they fetch the
+same way.
+
 When `<dir>` is omitted, the CLI derives it from the last path
 segment of the URL, stripping a trailing `.git` — `git clone
 https://github.com/owner/repo.git` lands in `./repo`, matching
@@ -800,7 +833,14 @@ ws.git.fetch({
 ```
 
 The CLI routes a positional that starts with a URL scheme to
-`url`; anything else is a remote name. *Not mapped:*
+`url`; anything else is a remote name.
+
+Fetch streams the pack to the workspace as clone does (see
+[`clone`](#clone)). When the server offers it, fetch asks for a
+thin pack, whose changed files can arrive as deltas of the
+versions the repository already has, and fills it in from the
+repository's own objects, so a small change to a large file
+costs a small download. *Not mapped:*
 `--unshallow`, `--all`, `--shallow-since`, `--prune-tags`.
 
 ### `push`
@@ -858,6 +898,15 @@ ws.git.pull({
 Identity follows the same precedence as `commit`; if a merge
 commit is needed and no identity resolves,
 `MissingIdentityError` fires.
+
+Pull fetches as `fetch` does, then merges and checks out. Large
+files are written to the working tree a piece at a time, as
+`clone` writes them, into a temporary file that replaces the old
+one only once it is complete, unless the working tree has changed
+that file; the checkout then refuses to overwrite the change, as
+Git would. A pull whose checkout is refused or fails leaves the
+branch where it was, as Git does, so the next pull merges and
+checks out again.
 
 ### `merge`
 
