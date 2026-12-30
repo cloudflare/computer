@@ -100,6 +100,8 @@ const exits: WorkspaceRuntimeExecExit[] = [];
 // reach its app would.
 const refuseExit = new Set<string>();
 let gateOpen = false;
+// The compatibility date the last restart deployed for runs, if it changed it.
+let deployedDate: string | undefined;
 // Named gates a run can wait on after the first, for a second restart.
 const opened = new Set<string>();
 // The execution each executionGate call was told it belongs to.
@@ -708,6 +710,7 @@ function codemodeBackend(
     loader: refusableLoader(overrides.loader ?? env.LOADER),
     maxStdioBytes: overrides.maxStdioBytes ?? 64,
     maxCapabilityBytes: 1024,
+    ...(deployedDate === undefined ? {} : { compatibilityDate: deployedDate }),
     onWait: (call) => void waits.push(call),
     onPaused: (exec) =>
       void pauses.push({
@@ -1099,7 +1102,8 @@ export class HostDO extends DurableObject<Env> {
       await this.#workspace.runtime.respond(id, callId, value, { backend: target });
       return { ok: true as const };
     } catch (error) {
-      return { ok: false as const, code: (error as { code?: string }).code };
+      const { code, message } = error as { code?: string; message: string };
+      return { ok: false as const, code, message };
     }
   }
 
@@ -1108,8 +1112,9 @@ export class HostDO extends DurableObject<Env> {
     refuseLoads = refuse;
   }
 
-  restart(open?: string) {
+  restart(open?: string, date?: string) {
     gateOpen = true;
+    deployedDate = date;
     if (open !== undefined) opened.add(open);
     this.ctx.abort("test restart");
   }
@@ -1415,7 +1420,12 @@ export default class extends WorkerEntrypoint<Env> {
       }
 
       if (url.pathname === "/durable-restart") {
-        await stub.restart(url.searchParams.get("open") ?? undefined).catch(() => undefined);
+        await stub
+          .restart(
+            url.searchParams.get("open") ?? undefined,
+            url.searchParams.get("date") ?? undefined,
+          )
+          .catch(() => undefined);
         return new Response(null, { status: 204 });
       }
 

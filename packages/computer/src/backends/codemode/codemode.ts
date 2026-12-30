@@ -64,6 +64,7 @@ import {
   MAX_INTERRUPT_ATTEMPTS,
   recordAttempt,
   REPLAY_VERSION,
+  type ResumeStart,
   saveResume,
   toBase64,
   waitingCalls,
@@ -80,6 +81,13 @@ import {
   parseModules,
   prepareSourceModules,
 } from "./module-graph";
+import {
+  createUnresumableRunsTable,
+  forgetUnresumableRun,
+  pruneUnresumableRuns,
+  recordUnresumableRun,
+  unresumableRunReason,
+} from "./unresumable-runs";
 
 export interface CodemodeBackendOptions {
   loader: WorkspaceRuntimeLoader;
@@ -575,6 +583,9 @@ export class CodemodeBackend implements WorkspaceModuleBackend {
   }
 }
 
+const RUNTIME_CHANGED_MESSAGE =
+  "Execution was interrupted and can't resume, because the JavaScript runtime changed since it started.";
+
 class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
   readonly #options: ResolvedCodemodeBackendOptions;
   readonly #host: WorkspaceModuleBackendHost;
@@ -596,6 +607,9 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
   readonly #records = new Map<string, ExecutionRecord>();
   readonly #pendingIds = new Set<string>();
   #closed = false;
+  // Runs that fail while the backend connects are pruned together, once,
+  // since each prune reads every finished run.
+  #connecting = true;
   readonly #activeStreams = new Map<string, number>();
   #pendingStarts = 0;
   readonly #pendingStartWaiters = new Set<() => void>();
@@ -698,6 +712,9 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
     // The run's metadata, as JSON, so its exit can report it for a run
     // that saved no start to resume from.
     addColumnIfMissing(host, "workspace_runtime_executions", "metadata", "TEXT");
+    // Random for each start of a run, and part of its answer ids. A run an
+    // older version started has none.
+    addColumnIfMissing(host, "workspace_runtime_executions", "answer_token", "TEXT");
     // Set once nothing waits on the run, so its exit goes to the
     // backend's `onDetachedExit`.
     addColumnIfMissing(
@@ -727,6 +744,7 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
       )
     `);
     createResumeTables(host.db);
+    createUnresumableRunsTable(host.db);
     // Detached execs that exited, until `onDetachedExit` takes them.
     host.db.run(`
       CREATE TABLE IF NOT EXISTS workspace_runtime_detached_exits (
@@ -743,6 +761,14 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
     );
     for (const { id } of interrupted) this.#resumeInterrupted(id);
     this.#drainRecoveries();
+    this.#connecting = false;
+    // A run that failed above is off the records.
+    if (interrupted.some(({ id }) => !this.#records.has(id))) this.#pruneAfterFinish();
+    try {
+      pruneUnresumableRuns(host.db, this.#backendId);
+    } catch {
+      // Retried when the backend next connects.
+    }
     void this.#deliverExits();
   }
 
@@ -928,8 +954,14 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
     const saved = this.#loadResume(record);
     if (saved === undefined) return;
     record.execution = this.#execution(id, saved.start.metadata);
-    // A run waiting for an answer resumes once it has every one.
+    // A run waiting for an answer resumes once it has every one. One that
+    // never could is failed now, so nobody is asked for an answer that
+    // would do nothing.
     if (saved.waitingSince !== null) {
+      if (!this.#startedOnThisRuntime(saved.start)) {
+        this.#failInterrupted(record, RUNTIME_CHANGED_MESSAGE, true);
+        return;
+      }
       record.waiting = "released";
       return;
     }
@@ -969,16 +1001,28 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
     return saved;
   }
 
-  #failInterrupted(record: ExecutionRecord, message: string) {
-    this.#finish(record, "failed", [
-      {
-        id: record.id,
-        seq: record.events.length + 1,
-        name: "stderr",
-        value: new TextEncoder().encode(`${message}\n`),
-      },
-      { id: record.id, seq: record.events.length + 2, name: "exit", code: 1 },
-    ]);
+  // `wasWaiting` keeps the reason for a `respond()` that comes after the
+  // run itself is gone.
+  #failInterrupted(record: ExecutionRecord, message: string, wasWaiting = false) {
+    this.#finish(
+      record,
+      "failed",
+      [
+        {
+          id: record.id,
+          seq: record.events.length + 1,
+          name: "stderr",
+          value: new TextEncoder().encode(`${message}\n`),
+        },
+        { id: record.id, seq: record.events.length + 2, name: "exit", code: 1 },
+      ],
+      wasWaiting ? message : undefined,
+    );
+  }
+
+  // Whether a run can resume here: only on the runtime it started on.
+  #startedOnThisRuntime(start: ResumeStart): boolean {
+    return start.version === JOURNAL_VERSION && start.fingerprint === this.#fingerprint();
   }
 
   // Queue a run to start again, on the runtime code it started on.
@@ -990,12 +1034,8 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
     counts: boolean,
     resumed: boolean,
   ) {
-    const { start } = saved;
-    if (start.version !== JOURNAL_VERSION || start.fingerprint !== this.#fingerprint()) {
-      this.#failInterrupted(
-        record,
-        "Execution was interrupted and can't resume, because the JavaScript runtime changed since it started.",
-      );
+    if (!this.#startedOnThisRuntime(saved.start)) {
+      this.#failInterrupted(record, RUNTIME_CHANGED_MESSAGE);
       return;
     }
     this.#recoveryQueue.push(() => {
@@ -1175,7 +1215,7 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
     const pending: WorkspaceRuntimePendingCall = {
       id: record.id,
       backend: this.#backendId,
-      callId: `${record.id}:${call.seq}`,
+      callId: this.#answerId(record.id, call.seq),
       payload: call.payload as WorkspaceRuntimeValue,
       since: call.since,
       metadata: this.#metadataOf(record.id),
@@ -1231,20 +1271,40 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
 
   // Every run's waiting calls, or one run's.
   #pendingCalls(id?: string): WorkspaceRuntimePendingCall[] {
-    return waitingCalls(this.#host.db, this.#backendId, id).map((call) => {
+    const calls = waitingCalls(this.#host.db, this.#backendId, id).filter((call) => {
+      // A run that ended without its end being saved has calls left over.
+      const record = this.#records.get(call.id);
+      return record === undefined || record.status === "running";
+    });
+    return calls.map((call) => {
       // A run waiting across a restart was released, so it's paused, when
       // the backend connected, and one with no record has nothing running.
       const waiting = this.#records.get(call.id)?.waiting;
       return {
         id: call.id,
         backend: this.#backendId,
-        callId: `${call.id}:${call.seq}`,
+        callId: this.#answerId(call.id, call.seq),
         payload: call.payload as WorkspaceRuntimeValue,
         since: call.since,
         metadata: this.#metadataOf(call.id),
         paused: waiting === undefined ? !this.#records.has(call.id) : waiting === "released",
       };
     });
+  }
+
+  // The id `respond()` takes to answer a waiting call. A run id can be
+  // used again, so it names the run's start too, and an answer meant for
+  // an earlier run never reaches a later one. It isn't the `callId` the
+  // host function gets, which is an idempotency key and has to stay the
+  // same across versions. A run an older version started keeps the id
+  // that version gave out.
+  #answerId(id: string, seq: number): string {
+    const token = this.#host.db.one<{ answer_token: string | null }>(
+      `SELECT answer_token FROM workspace_runtime_executions WHERE backend = ? AND id = ?`,
+      this.#backendId,
+      id,
+    )?.answer_token;
+    return typeof token === "string" ? `${id}:${token}:${seq}` : `${id}:${seq}`;
   }
 
   // A run's metadata. A running record in memory has it with its
@@ -1283,15 +1343,29 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
     assertExecutionId(input.id);
     assertRuntimeValue(input.answer);
     const record = this.#recordFor(input.id);
-    const prefix = `${input.id}:`;
-    const seq = input.callId.startsWith(prefix) ? Number(input.callId.slice(prefix.length)) : NaN;
+    const seq =
+      record?.status === "running"
+        ? waitingCalls(this.#host.db, this.#backendId, input.id).find(
+            (call) => this.#answerId(input.id, call.seq) === input.callId,
+          )?.seq
+        : undefined;
     const waiting =
-      record?.status === "running" && Number.isSafeInteger(seq)
+      seq !== undefined
         ? this.#host.db.transactionSync(() =>
             answerCall(this.#host.db, this.#backendId, input.id, seq, input.answer),
           )
         : undefined;
     if (record === undefined || waiting === undefined) {
+      const reason =
+        record?.status === "running"
+          ? undefined
+          : unresumableRunReason(this.#host.db, this.#backendId, input.id);
+      if (reason !== undefined) {
+        throw runtimeError(
+          "ENOTWAITING",
+          `execution ${input.id} failed and can't take an answer to call ${input.callId}: ${reason}`,
+        );
+      }
       throw runtimeError(
         "ENOTWAITING",
         `execution ${input.id} has no call ${input.callId} waiting for an answer`,
@@ -1533,14 +1607,16 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
         status: "running",
       };
       try {
+        forgetUnresumableRun(this.#host.db, this.#backendId, id);
         this.#host.db.run(
           `INSERT INTO workspace_runtime_executions
-             (backend, id, status, created_at, finished_at, metadata)
-           VALUES (?, ?, 'running', ?, NULL, ?)`,
+             (backend, id, status, created_at, finished_at, metadata, answer_token)
+           VALUES (?, ?, 'running', ?, NULL, ?, ?)`,
           this.#backendId,
           id,
           Date.now(),
           input.metadata === undefined ? null : JSON.stringify(input.metadata),
+          crypto.randomUUID(),
         );
       } catch (error) {
         const durable = this.#recordFor(id);
@@ -2090,6 +2166,8 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
     record: ExecutionRecord,
     status: Exclude<ExecutionRecord["status"], "running">,
     events: WorkspaceRuntimeEvent[],
+    // Set for a run that was waiting for an answer and can't resume.
+    unresumableReason?: string,
   ) {
     record.persistenceFailed = false;
     let settledStatus = status;
@@ -2124,6 +2202,9 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
         );
         for (const event of events) this.#persistEvent(record.id, event);
         clearResume(this.#host.db, this.#backendId, record.id);
+        if (unresumableReason !== undefined) {
+          recordUnresumableRun(this.#host.db, this.#backendId, record.id, unresumableReason);
+        }
       });
     } catch {
       // The execution must settle even if durable storage is unavailable.
@@ -2149,12 +2230,9 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
     for (const subscriber of [...record.subscribers]) this.#pump(record, subscriber);
     this.#close(record);
     if (!record.persistenceFailed) {
-      try {
-        this.#prune();
-      } catch {
-        // Retention cleanup is retried on the next operation.
-      }
-      if (exit !== undefined) void this.#deliverExits();
+      if (!this.#connecting) this.#pruneAfterFinish();
+      // Connecting delivers every saved exit once it's done.
+      if (exit !== undefined && !this.#connecting) void this.#deliverExits();
     }
   }
 
@@ -2205,6 +2283,14 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
       const completed = [...this.#records.values()].find((item) => item.status !== "running");
       if (!completed) break;
       this.#records.delete(completed.id);
+    }
+  }
+
+  #pruneAfterFinish() {
+    try {
+      this.#prune();
+    } catch {
+      // Retention cleanup is retried on the next operation.
     }
   }
 

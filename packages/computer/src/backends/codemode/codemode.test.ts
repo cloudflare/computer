@@ -19,7 +19,14 @@ import type {
 import { defineExec, type ExecWorkspaceLike } from "../../tools/common/exec";
 import { Workspace } from "../../workspace";
 import { runtimeCode, CodemodeBackend, type CodemodeBackendOptions } from "./codemode";
-import { ExecutionJournal, fingerprint, loadResume, type ResumeStart, saveResume } from "./journal";
+import {
+  ExecutionJournal,
+  fingerprint,
+  loadResume,
+  REPLAY_VERSION,
+  type ResumeStart,
+  saveResume,
+} from "./journal";
 
 function throwingLoader(message: string) {
   return {
@@ -3400,7 +3407,8 @@ describe("CodemodeBackend interrupted executions", () => {
     journal.interrupt(step.seq, { kind: "approval" });
     const answering = open(storage);
     workspaces.push(answering);
-    await answering.runtime.respond("run", `run:${step.seq}`, true);
+    const [call] = await answering.runtime.pending();
+    await answering.runtime.respond("run", call.callId, true);
     expect(loadResume(db, "codemode", "run")?.attempt).toBe(1);
     for (const workspace of workspaces) await workspace.close();
   });
@@ -3585,6 +3593,382 @@ describe("CodemodeBackend interrupted executions", () => {
       stderr: expect.stringContaining("runtime changed since it started"),
     });
     await changed.close();
+    await first.close();
+  });
+
+  describe("waiting runs", () => {
+    const CHANGED =
+      "Execution was interrupted and can't resume, because the JavaScript runtime changed since it started.";
+    const DAY = 24 * 60 * 60_000;
+
+    // Leave run "run" waiting for an answer to each of `calls`, as a
+    // restart finds it. Returns their answer ids.
+    async function wait(
+      storage: SQLiteTestStorage,
+      {
+        options = {},
+        calls = 1,
+        start = {},
+        detach,
+      }: {
+        options?: Partial<CodemodeBackendOptions>;
+        calls?: number;
+        start?: Partial<ResumeStart>;
+        detach?: { keepUntilAttached: boolean };
+      } = {},
+    ) {
+      const workspace = open(storage, options);
+      await workspace.fs.mkdir("/workspace", { recursive: true });
+      await workspace.runtime.exec("export default 1", {
+        id: "run",
+        onInterrupt: "replay",
+        metadata: { conversation: "c1" },
+      });
+      if (detach !== undefined) await workspace.runtime.detachExec("run", detach);
+      const db = new Database(storage);
+      const saved = loadResume(db, "codemode", "run");
+      if (saved === undefined) throw new Error("expected a saved run");
+      saveResume(db, "codemode", "run", "replay", { ...saved.start, ...start });
+      const journal = new ExecutionJournal(db, "codemode", "run");
+      for (let index = 0; index < calls; index += 1) {
+        const step = journal.begin("host/codemode:test.approve", [index]);
+        if (step.kind !== "live") throw new Error("expected a live call");
+        journal.interrupt(step.seq, { kind: "approval" });
+      }
+      return (await workspace.runtime.pending()).map((call) => call.callId);
+    }
+
+    const answer = (workspace: Workspace, callId: string) =>
+      workspace.runtime.respond("run", callId, true).then(
+        () => "accepted",
+        (error: Error & { code?: string }) => `${error.code}: ${error.message}`,
+      );
+    const refused = (callId: string) =>
+      `ENOTWAITING: execution run failed and can't take an answer to call ${callId}: ${CHANGED}`;
+    const generic = (callId: string) =>
+      `ENOTWAITING: execution run has no call ${callId} waiting for an answer`;
+
+    const runtimeParts = (replayVersion: number) => [
+      String(replayVersion),
+      String(1024 * 1024),
+      String(1024 * 1024),
+      "2026-05-23",
+      "nodejs_compat",
+    ];
+
+    it("knows the fingerprint a run starts with", async () => {
+      const storage = new SQLiteTestStorage();
+      await wait(storage);
+      expect(loadResume(new Database(storage), "codemode", "run")?.start.fingerprint).toBe(
+        fingerprint(runtimeParts(REPLAY_VERSION)),
+      );
+    });
+
+    it.each<[string, Partial<ResumeStart>, Partial<CodemodeBackendOptions>]>([
+      ["REPLAY_VERSION", { fingerprint: fingerprint(runtimeParts(REPLAY_VERSION - 1)) }, {}],
+      ["JOURNAL_VERSION", { version: 0 }, {}],
+      ["maxStdioBytes", {}, { maxStdioBytes: 2048 }],
+      ["maxCapabilityBytes", {}, { maxCapabilityBytes: 2048 }],
+      ["compatibilityDate", {}, { compatibilityDate: "2026-06-01" }],
+      ["compatibilityFlags", {}, { compatibilityFlags: ["nodejs_compat", "new_module_registry"] }],
+    ])("fails one as it connects when %s changed", async (_name, start, options) => {
+      const storage = new SQLiteTestStorage();
+      const [callId] = await wait(storage, { start });
+      const load = vi.fn<WorkspaceRuntimeLoader["load"]>(hanging.load);
+      const later = open(storage, { ...options, loader: { load } });
+      expect(await later.runtime.pending()).toEqual([]);
+      expect(await answer(later, callId)).toBe(refused(callId));
+      await expect(settle(later)).resolves.toMatchObject({
+        status: "failed",
+        exitCode: 1,
+        stderr: `${CHANGED}\n`,
+      });
+      // Nothing saved to resume it from is left, so going back to the old
+      // runtime doesn't bring it back.
+      expect(loadResume(new Database(storage), "codemode", "run")).toBeUndefined();
+      const back = open(storage, { loader: { load } });
+      expect(await back.runtime.pending()).toEqual([]);
+      expect(await answer(back, callId)).toBe(refused(callId));
+      expect(load).not.toHaveBeenCalled();
+    });
+
+    it("keeps one waiting when only the app's own code changed", async () => {
+      const storage = new SQLiteTestStorage();
+      const [callId] = await wait(storage);
+      const later = open(storage, {
+        modules: { "codemode:test": { approve: () => true }, lib: "export default 2" },
+        access: "read",
+        maxTimeoutMs: 90_000,
+      });
+      expect(await later.runtime.pending()).toMatchObject([{ callId, paused: true }]);
+      expect(await answer(later, callId)).toBe("accepted");
+    });
+
+    it("fails one with some of its calls answered", async () => {
+      const storage = new SQLiteTestStorage();
+      const [first, second] = await wait(storage, { calls: 2 });
+      expect(await answer(open(storage), first)).toBe("accepted");
+      const later = open(storage, { maxStdioBytes: 2048 });
+      expect(await later.runtime.pending()).toEqual([]);
+      expect(await answer(later, second)).toBe(refused(second));
+    });
+
+    it("says why for 30 days, after the run itself is gone", async () => {
+      const storage = new SQLiteTestStorage();
+      const [callId] = await wait(storage);
+      const options = { maxStdioBytes: 2048 };
+      const later = open(storage, options);
+      await later.runtime.recover();
+      const now = Date.now();
+      const clock = vi.spyOn(Date, "now");
+      try {
+        clock.mockReturnValue(now + 29 * DAY);
+        // On the same connection, and on a new one.
+        for (const workspace of [later, open(storage, options)]) {
+          await expect(settle(workspace)).rejects.toMatchObject({ code: "ENOENT" });
+          expect(await answer(workspace, callId)).toBe(refused(callId));
+        }
+        clock.mockReturnValue(now + 31 * DAY);
+        expect(await answer(later, callId)).toBe(generic(callId));
+        await open(storage, options).runtime.recover();
+        expect(
+          new Database(storage).all("SELECT * FROM workspace_runtime_unresumable_runs"),
+        ).toEqual([]);
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
+    it("doesn't give an old run's reason for a new run with its id", async () => {
+      const storage = new SQLiteTestStorage();
+      const [callId] = await wait(storage);
+      const later = open(storage, { maxStdioBytes: 2048 });
+      await later.runtime.recover();
+      await later.runtime.disposeExec("run");
+      expect(await answer(later, callId)).toBe(refused(callId));
+      await later.runtime.exec("export default 1", { id: "run" });
+      await later.runtime.killExec("run");
+      expect(await answer(later, callId)).toBe(generic(callId));
+    });
+
+    it("refuses an answer meant for a run that failed at connect, once a new run has its id", async () => {
+      const storage = new SQLiteTestStorage();
+      const [stale] = await wait(storage);
+      const options = { maxStdioBytes: 2048 };
+      const later = open(storage, options);
+      expect(await answer(later, stale)).toBe(refused(stale));
+      await later.runtime.disposeExec("run");
+      const [current] = await wait(storage, { options });
+      const load = vi.fn<WorkspaceRuntimeLoader["load"]>(hanging.load);
+      const again = open(storage, { ...options, loader: { load } });
+      expect(await answer(again, stale)).toBe(generic(stale));
+      expect(await again.runtime.pending()).toMatchObject([{ callId: current }]);
+      expect(load).not.toHaveBeenCalled();
+      expect(await answer(again, current)).toBe("accepted");
+      expect(load).toHaveBeenCalledOnce();
+    });
+
+    it("refuses an answer meant for a killed run, once a new run has its id", async () => {
+      const storage = new SQLiteTestStorage();
+      const [stale] = await wait(storage);
+      const later = open(storage);
+      await later.runtime.killExec("run");
+      await later.runtime.disposeExec("run");
+      const [current] = await wait(storage);
+      const load = vi.fn<WorkspaceRuntimeLoader["load"]>(hanging.load);
+      const again = open(storage, { loader: { load } });
+      expect(await answer(again, stale)).toBe(generic(stale));
+      expect(await answer(again, current)).toBe("accepted");
+      expect(load).toHaveBeenCalledOnce();
+    });
+
+    it("gives runs with the same id and code different answer ids", async () => {
+      const storage = new SQLiteTestStorage();
+      const ids: string[] = [];
+      for (let run = 0; run < 2; run += 1) {
+        ids.push(...(await wait(storage)));
+        const later = open(storage);
+        await later.runtime.killExec("run");
+        await later.runtime.disposeExec("run");
+      }
+      expect(ids).toHaveLength(2);
+      expect(new Set(ids).size).toBe(2);
+    });
+
+    it("refuses an answer id in the form older versions gave out", async () => {
+      const storage = new SQLiteTestStorage();
+      await wait(storage);
+      const later = open(storage);
+      expect(await answer(later, "run:1")).toBe(generic("run:1"));
+      expect(await later.runtime.pending()).toHaveLength(1);
+    });
+
+    it("takes the answer id an older version gave out for a run it started", async () => {
+      const storage = new SQLiteTestStorage();
+      await wait(storage);
+      // An older version saves the run without a token.
+      new Database(storage).run("UPDATE workspace_runtime_executions SET answer_token = NULL");
+      const load = vi.fn<WorkspaceRuntimeLoader["load"]>(hanging.load);
+      const later = open(storage, { loader: { load } });
+      expect(await later.runtime.pending()).toMatchObject([{ callId: "run:1" }]);
+      expect(await answer(later, "run:1")).toBe("accepted");
+      expect(load).toHaveBeenCalledOnce();
+    });
+
+    it("gives a wait one answer id everywhere, and leaves the function's callId as it was", async () => {
+      const storage = new SQLiteTestStorage();
+      const seen: Array<{ callId: string; answer?: unknown }> = [];
+      const heard: Record<"onWait" | "onPaused", string[]> = { onWait: [], onPaused: [] };
+      const options: Partial<CodemodeBackendOptions> = {
+        onWait: (call) => void heard.onWait.push(call.callId),
+        onPaused: (exec) => void heard.onPaused.push(...exec.waiting.map((call) => call.callId)),
+        loader: {
+          load: () => ({
+            getEntrypoint: () => ({
+              async evaluate(
+                _input: unknown,
+                host: { call(name: string, args: unknown[]): Promise<unknown> },
+              ) {
+                await host.call("host/codemode:test.approve", []);
+              },
+            }),
+          }),
+        },
+        modules: {
+          "codemode:test": {
+            approve: async (_args, context) => {
+              const call: (typeof seen)[number] = { callId: context.callId };
+              seen.push(call);
+              call.answer = await context.interrupt("approve?");
+              return null;
+            },
+          },
+        },
+      };
+      const first = open(storage, options);
+      await first.fs.mkdir("/workspace", { recursive: true });
+      await first.runtime.exec("export default 1", { id: "run", onInterrupt: "replay" });
+      await vi.waitFor(() => expect(heard.onPaused).toHaveLength(1));
+      const [{ callId }] = await first.runtime.pending();
+      const later = open(storage, options);
+      expect(await later.runtime.pending()).toMatchObject([{ callId }]);
+      expect(heard).toEqual({ onWait: [callId], onPaused: [callId] });
+      expect(await answer(later, callId)).toBe("accepted");
+      await vi.waitFor(() => expect(seen.at(-1)?.answer).toBe(true));
+      // Functions use it as an idempotency key, so it can't change.
+      expect(seen.map((call) => call.callId)).toEqual(["run:1", "run:1"]);
+    });
+
+    it("keeps no reason for a run that wasn't waiting", async () => {
+      const storage = new SQLiteTestStorage();
+      await interrupt(storage);
+      const later = open(storage, { maxStdioBytes: 2048 });
+      await expect(settle(later)).resolves.toMatchObject({ status: "failed" });
+      expect(await answer(later, "run:1")).toBe(generic("run:1"));
+    });
+
+    it("tells onDetachedExit about a detached one, once", async () => {
+      const storage = new SQLiteTestStorage();
+      const onDetachedExit = vi.fn<(exec: WorkspaceRuntimeExecExit) => void>();
+      const [callId] = await wait(storage, {
+        options: { onDetachedExit },
+        detach: { keepUntilAttached: false },
+      });
+      const options = { onDetachedExit, maxStdioBytes: 2048 };
+      const later = open(storage, options);
+      await later.runtime.recover();
+      await vi.waitFor(() => expect(onDetachedExit).toHaveBeenCalled());
+      expect(await answer(later, callId)).toBe(refused(callId));
+      // It ended detached, so its exit isn't a reader's to take back.
+      expect(await later.runtime.attachExec("run")).toBe(false);
+      expect(await later.runtime.detachExec("run")).toBe(false);
+      await later.runtime.recover();
+      const again = open(storage, options);
+      await again.runtime.recover();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(onDetachedExit).toHaveBeenCalledOnce();
+      expect(onDetachedExit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          id: "run",
+          status: "failed",
+          exitCode: 1,
+          stderr: `${CHANGED}\n`,
+          metadata: { conversation: "c1" },
+        }),
+      );
+    });
+
+    it("keeps a kept one's result for whoever comes back", async () => {
+      const storage = new SQLiteTestStorage();
+      const onDetachedExit = vi.fn<(exec: WorkspaceRuntimeExecExit) => void>();
+      await wait(storage, { options: { onDetachedExit }, detach: { keepUntilAttached: true } });
+      const later = open(storage, { onDetachedExit, maxStdioBytes: 2048 });
+      await later.runtime.recover();
+      await vi.waitFor(() => expect(onDetachedExit).toHaveBeenCalledOnce());
+      expect(await later.runtime.attachExec("run")).toBe(true);
+      await expect(settle(later)).resolves.toMatchObject({
+        status: "failed",
+        stderr: `${CHANGED}\n`,
+      });
+    });
+
+    it("isn't listed when its failure couldn't be saved, and fails on the next connect", async () => {
+      const storage = new SQLiteTestStorage();
+      const [callId] = await wait(storage);
+      const run = Database.prototype.run;
+      const broken = vi.spyOn(Database.prototype, "run").mockImplementation(function (
+        this: Database,
+        sql: string,
+        ...bindings: unknown[]
+      ) {
+        if (sql.includes("INTO workspace_runtime_unresumable_runs")) throw new Error("disk full");
+        return run.call(this, sql, ...bindings);
+      });
+      const options = { maxStdioBytes: 2048 };
+      try {
+        const later = open(storage, options);
+        expect(await later.runtime.pending()).toEqual([]);
+        expect(await answer(later, callId)).toBe(generic(callId));
+        // All or nothing: the run isn't failed without its reason.
+        expect(
+          new Database(storage).scalar("SELECT status FROM workspace_runtime_executions"),
+        ).toBe("running");
+      } finally {
+        broken.mockRestore();
+      }
+      const next = open(storage, options);
+      expect(await next.runtime.pending()).toEqual([]);
+      expect(await answer(next, callId)).toBe(refused(callId));
+    });
+  });
+
+  it("applies retention once to the runs that fail as it connects", async () => {
+    const storage = new SQLiteTestStorage();
+    const first = open(storage);
+    await first.fs.mkdir("/workspace", { recursive: true });
+    for (let index = 0; index < 6; index += 1) {
+      await first.runtime.exec("export default 1", { backend: "codemode", id: `run-${index}` });
+    }
+    const prunes = vi.spyOn(Database.prototype, "run");
+    let expired: number;
+    const later = open(storage, { maxRetainedExecutions: 2 });
+    try {
+      await later.runtime.recover();
+      expired = prunes.mock.calls.filter(([sql]) =>
+        /DELETE FROM workspace_runtime_executions\s+WHERE .*finished_at < /.test(sql),
+      ).length;
+    } finally {
+      prunes.mockRestore();
+    }
+    // Once before the runs are looked at, and once after they've all failed.
+    expect(expired).toBe(2);
+    expect(
+      new Database(storage).all("SELECT id, status FROM workspace_runtime_executions ORDER BY id"),
+    ).toEqual([
+      { id: "run-4", status: "failed" },
+      { id: "run-5", status: "failed" },
+    ]);
+    await later.close();
     await first.close();
   });
 
