@@ -2517,6 +2517,41 @@ describe("interrupts", () => {
     expect(await calls()).toMatchObject({ richer: 1, failRich: 1 });
   });
 
+  it("refuses a Map, Set or RegExp in a replayable run, whichever way it goes", async () => {
+    await start(
+      "objects-collections",
+      `
+        import { collection, createJob } from "codemode:test-jobs";
+        const refusal = (call) => call.then(() => "carried", (error) => error.message);
+        export default async function () {
+          const results = {};
+          for (const name of ["map", "set", "regexp", "mapOfUrl", "errorWithMapOfUrl"]) {
+            results[name] = await refusal(collection(name));
+          }
+          for (const [name, value] of [["mapArg", new Map()], ["setArg", [new Set()]], ["regexpArg", { match: /a/ }]]) {
+            results[name] = await refusal(createJob(value));
+          }
+          return results;
+        }
+      `,
+    );
+    const refusedResult = expect.stringMatching(/must be serializable/);
+    const refusedArgument = expect.stringMatching(/can't be passed to a host module/);
+    expect(await result("objects-collections")).toMatchObject({
+      status: "completed",
+      value: {
+        map: refusedResult,
+        set: refusedResult,
+        regexp: refusedResult,
+        mapOfUrl: refusedResult,
+        errorWithMapOfUrl: refusedResult,
+        mapArg: refusedArgument,
+        setArg: refusedArgument,
+        regexpArg: refusedArgument,
+      },
+    });
+  });
+
   it("rebuilds declared error classes from any module, live and on replay", async () => {
     await start(
       "objects-error-classes",

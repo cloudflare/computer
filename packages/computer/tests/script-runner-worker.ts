@@ -269,6 +269,18 @@ const testJobs = jobsModule.module({
       buffer: new ArrayBuffer(4),
     } as never;
   },
+  // Each holds a Map, Set or RegExp, which Workers RPC can carry and the journal doesn't.
+  collection: async ([name]) =>
+    ({
+      map: new Map([["a", 1]]),
+      set: [new Set([1])],
+      regexp: { match: /a+b/gi },
+      mapOfUrl: new Map([["a", new URL("https://example.test/x")]]),
+      // Workers RPC sends an error's fields too.
+      errorWithMapOfUrl: Object.assign(new Error("e"), {
+        urls: new Map([["a", new URL("https://example.test/x")]]),
+      }),
+    })[String(name)] as never,
   failRich: async () => {
     countCall("failRich");
     throw Object.assign(new RangeError("too far"), {

@@ -19,9 +19,10 @@
 // vouch for.
 
 import type { Database } from "@cloudflare/dofs";
-import { deserialize, serialize } from "capnweb";
+import { deserialize } from "capnweb";
 
 import type { BridgeJournal, BridgeResponse } from "../../runtime/bridge.js";
+import { findUnreplayable, serialize, unreplayableError } from "../../runtime/replayable-value.js";
 import type { WorkspaceRuntimeValue } from "../../runtime/types.js";
 
 export type InterruptPolicy = "fail" | "restart" | "replay";
@@ -773,6 +774,9 @@ function journalState(state: string, missing: boolean): JournalEntry["state"] {
 const MAX_WAIT_CHARACTERS = CHUNK_CHARACTERS;
 
 function encodeLimited(value: unknown, what: string): string {
+  // Both stay on the host, so a URL, which only Workers RPC refuses, is fine.
+  const found = findUnreplayable(value);
+  if (found !== undefined && !(found instanceof URL)) throw unreplayableError(found);
   const text = encodeValue(value);
   if (text.length > MAX_WAIT_CHARACTERS) {
     throw new Error(
@@ -790,10 +794,10 @@ const CAPNWEB_PREFIX = "\u0000capnweb:";
 
 /**
  * Encode a value for the journal. Plain JSON, with byte arrays, keeps the
- * format older journals use. Anything richer, such as a Date, a bigint,
- * a Set or an Error with its properties, is stored with Cap'n Web's
- * encoding, which refuses what no journal can keep, such as functions,
- * stubs and streams.
+ * format older journals use. Anything richer, such as a Date, a bigint
+ * or an Error with its properties, is stored with Cap'n Web's encoding,
+ * which refuses what no journal can keep, such as functions, stubs and
+ * streams. `serialize()` refuses a Map, Set or RegExp too.
  */
 export function encodeValue(value: unknown): string {
   if (!isPlainValue(value)) return CAPNWEB_PREFIX + serialize(value);

@@ -70,6 +70,17 @@ function nest(levels: number, at?: Date): unknown {
   return node;
 }
 
+// Values holding a Map, Set or RegExp, which capnweb 0.12 can't encode and 0.13 can.
+const COLLECTIONS: Readonly<Record<string, () => unknown>> = {
+  map: () => new Map([["a", 1]]),
+  set: () => new Set([1]),
+  regexp: () => /a+b/gi,
+  "in an array": () => [1, [new Set([1])]],
+  "in an object": () => ({ at: new Date(0), deep: { map: new Map() } }),
+  "a map holding a URL": () => new Map([["a", new URL("https://example.test/x")]]),
+  "a map holding a function": () => new Map([["a", () => null]]),
+};
+
 function jobsModule() {
   const events: string[] = [];
   const jobs = createCodemodeModule();
@@ -154,6 +165,11 @@ function jobsModule() {
     timer: async () => Timer({ at: new Date(42) }),
     url: async () => new URL("https://example.test/x") as never,
     urlState: async () => Timer({ at: new URL("https://example.test/x") as never }),
+    collection: async ([name]) => COLLECTIONS[String(name)]?.() as never,
+    collectionState: async ([name]) => Timer({ at: COLLECTIONS[String(name)]?.() as never }),
+    failCollection: async () => {
+      throw Object.assign(new RangeError("too far"), { limit: 3, seen: new Set([1]), match: /a/ });
+    },
     failTool: async () => {
       throw new ToolError("github.create_issue: owner is required", {
         code: "failed",
@@ -642,6 +658,39 @@ describe("WorkspaceRuntimeBridge codemode modules", () => {
     expect(errorOf(await bridge.call("host/codemode:jobs.url", []))).toMatch(
       /must be serializable/,
     );
+  });
+
+  describe.each(Object.keys(COLLECTIONS))("given %s in a replayable run", (name) => {
+    it("refuses it as a result", async () => {
+      const memory = memoryJournal();
+      const { bridge } = setup({ journal: memory.journal });
+      expect(errorOf(await bridge.call("host/codemode:jobs.collection", [name]))).toBe(
+        "Host module values in a replayable run must be serializable. Streams, callbacks and live stubs only work in runs that don't replay.",
+      );
+    });
+
+    it("refuses it as an argument", async () => {
+      const { bridge } = setup({ journal: memoryJournal().journal });
+      expect(errorOf(await bridge.call("host/codemode:jobs.echo", [COLLECTIONS[name]?.()]))).toBe(
+        "Callbacks, streams and stubs can't be passed to a host module in a replayable run.",
+      );
+    });
+
+    it("refuses it as object state, saying what it is", async () => {
+      const { bridge } = setup({ journal: memoryJournal().journal });
+      expect(errorOf(await bridge.call("host/codemode:jobs.collectionState", [name]))).toMatch(
+        /^Codemode object "Timer"'s state must be serializable: Cannot serialize value: (\[object (Map|Set)\]|\/a\+b\/gi)$/,
+      );
+    });
+  });
+
+  it("leaves a Map, Set or RegExp out of a thrown error's fields", async () => {
+    const { bridge } = setup({ journal: memoryJournal().journal });
+    expect(await bridge.call("host/codemode:jobs.failCollection", [])).toMatchObject({
+      error: { message: "too far", name: "RangeError", props: { limit: 3 } },
+    });
+    const response = await bridge.call("host/codemode:jobs.failCollection", []);
+    expect("error" in response && Object.keys(response.error.props ?? {})).toEqual(["limit"]);
   });
 
   it("refuses object state the journal can't keep", async () => {
