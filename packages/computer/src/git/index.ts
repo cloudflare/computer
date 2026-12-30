@@ -78,6 +78,7 @@ import {
   type IsomorphicGitPlumbingClient,
   updateRefWith,
 } from "./plumbing";
+import { withRacyCheck } from "./racy";
 import {
   type CommitView,
   currentBranchWith,
@@ -720,7 +721,7 @@ export function createGitClient({
 async function loadIsomorphicGit<T = unknown>(): Promise<T> {
   try {
     const mod = await import("isomorphic-git");
-    return (mod.default ?? mod) as unknown as T;
+    return withRacyCheck(mod.default ?? mod) as unknown as T;
   } catch (cause) {
     throw new Error(
       "Failed to load @cloudflare/computer/git's bundled isomorphic-git implementation.",
