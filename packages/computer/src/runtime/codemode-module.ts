@@ -1,4 +1,4 @@
-import { deserialize, serialize } from "capnweb";
+import { deserialize } from "capnweb";
 
 import {
   type CodemodeErrorClass,
@@ -8,6 +8,7 @@ import {
 } from "./codemode-error";
 import { assertExportNames } from "./export-names";
 import { isUnsafeToRepeat, unsafeToRepeat } from "./replay-safety";
+import { findUnreplayable, serialize, unreplayableError } from "./replayable-value";
 import type {
   WorkspaceRuntimeValue,
   WorkspaceModuleCallContext,
@@ -684,16 +685,6 @@ export function codemodeObjectInfo(value: unknown): CodemodeObjectInfo | undefin
   return info === undefined ? undefined : info;
 }
 
-// Whether a value holds a URL, which Workers RPC can't carry.
-export function containsUrl(value: unknown, seen: Set<object>): boolean {
-  if (typeof value !== "object" || value === null) return false;
-  if (value instanceof URL) return true;
-  if (seen.has(value)) return false;
-  seen.add(value);
-  const children = Array.isArray(value) ? value : Object.values(value);
-  return children.some((child) => containsUrl(child, seen));
-}
-
 /** A copy of an object's state, or another, named by `what`, as the journal will keep it. */
 export function snapshotState(
   kind: string,
@@ -701,7 +692,8 @@ export function snapshotState(
   what = `Codemode object ${JSON.stringify(kind)}'s state`,
 ): unknown {
   try {
-    if (containsUrl(state, new Set())) throw new Error("Workers RPC can't carry a URL.");
+    const found = findUnreplayable(state);
+    if (found !== undefined) throw unreplayableError(found);
     return deserialize(serialize(state));
   } catch (error) {
     throw new Error(

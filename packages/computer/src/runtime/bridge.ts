@@ -1,5 +1,4 @@
 import { RpcTarget } from "cloudflare:workers";
-import { serialize } from "capnweb";
 
 import { utf8ByteLength, utf8Prefix } from "../text-truncation";
 import { assertRuntimeValue, type WorkspaceRuntimeCapability } from "./capability";
@@ -12,12 +11,12 @@ import {
   codemodeMemberKind,
   type CodemodeModuleDefinition,
   codemodeObjectInfo,
-  containsUrl,
   fallback,
   snapshotState,
   type WorkspaceModuleScopeEnd,
 } from "./codemode-module";
 import { isUnsafeToRepeat } from "./replay-safety";
+import { findUnreplayable, serialize } from "./replayable-value";
 import type {
   WorkspaceModuleCallContext,
   WorkspaceModuleExecution,
@@ -2585,11 +2584,10 @@ async function disposeObject(object: object, end: WorkspaceModuleScopeEnd): Prom
   await disposerOf(object)?.call(object, end);
 }
 
-// Whether a replayable run can carry a value: Cap'n Web can encode it
-// for the journal, and Workers RPC can send it to the isolate. Of what
-// Cap'n Web encodes, only URL is refused by Workers RPC.
+// Whether a replayable run can carry a value: the journal can keep it, and
+// Workers RPC can send it to the isolate.
 function isSerializable(value: unknown): boolean {
-  if (containsUrl(value, new Set())) return false;
+  if (findUnreplayable(value) !== undefined) return false;
   try {
     serialize(value);
     return true;

@@ -91,6 +91,88 @@ describe("encodeValue with richer values", () => {
   });
 });
 
+// capnweb 0.12 and 0.13 are both accepted, and an app can move between them, either way, while a
+// run waits. So a journal must hold the same text whichever version wrote it: these are the texts
+// 0.12 writes.
+describe("a journal written with any accepted capnweb version", () => {
+  const typed = (bytes: number[]) => new Uint8Array(bytes).buffer;
+  it.each<[string, unknown, string]>([
+    ["a date", new Date(1e12), '["date",1000000000000]'],
+    ["an invalid date", new Date(NaN), '["date",null]'],
+    ["a bigint", 123456789012345678901n, '["bigint","123456789012345678901"]'],
+    ["a negative bigint", -5n, '["bigint","-5"]'],
+    ["NaN", NaN, '["nan"]'],
+    ["Infinity", Infinity, '["inf"]'],
+    ["-Infinity", -Infinity, '["-inf"]'],
+    ["undefined beside a date", [undefined, new Date(0)], '[[["undefined"],["date",0]]]'],
+    ["nested arrays", [1, [2, []], new Date(0)], '[[1,[[2,[[]]]],["date",0]]]'],
+    ["an array that looks encoded", ["map", [["a", 1n]]], '[["map",[[[["a",["bigint","1"]]]]]]]'],
+    ["a string that looks encoded", ['["set",[1]]', 1n], '[["[\\"set\\",[1]]",["bigint","1"]]]'],
+    ["an object", { a: 1, at: [new Date(0)] }, '{"a":1,"at":[[["date",0]]]}'],
+    [
+      "byte arrays beside a date",
+      [new Uint8Array([1, 2, 3]), new Date(0)],
+      '[[["bytes","AQID"],["date",0]]]',
+    ],
+    ["an ArrayBuffer", typed([1, 2]), '["bytes","AQI","ArrayBuffer"]'],
+    [
+      "a Float64Array",
+      new Float64Array([1.5, -0]),
+      '["bytes","AAAAAAAA+D8AAAAAAAAAgA","Float64Array"]',
+    ],
+    ["an Int16Array", new Int16Array([1, -2]), '["bytes","AQD+/w","Int16Array"]'],
+    ["a BigInt64Array", new BigInt64Array([1n]), '["bytes","AQAAAAAAAAA","BigInt64Array"]'],
+    ["a DataView", new DataView(new ArrayBuffer(3)), '["bytes","AAAA","DataView"]'],
+    ["headers", new Headers({ a: "b" }), '["headers",[["a","b"]]]'],
+    ["a URL", new URL("https://example.test/a?q=1"), '["url","https://example.test/a?q=1"]'],
+    ["an error", new RangeError("far"), '["error","RangeError","far"]'],
+    [
+      "an error's fields",
+      Object.assign(new Error("x"), { code: "E", at: new Date(5) }),
+      '["error","Error","x",null,{"code":"E","at":["date",5]}]',
+    ],
+    // 0.12 leaves out of an error what it can't encode, rather than refusing the error.
+    [
+      "an error with a Map, Set and RegExp among its fields",
+      Object.assign(new Error("x"), {
+        code: "E",
+        map: new Map(),
+        list: [new Set()],
+        match: /a/,
+        inner: Object.assign(new Error("y"), { map: new Map(), n: 1n }),
+      }),
+      '["error","Error","x",null,{"code":"E","inner":["error","Error","y",null,{"n":["bigint","1"]}]}]',
+    ],
+    [
+      "an error caused by a Map",
+      new Error("x", { cause: new Map([["a", 1]]) }),
+      '["error","Error","x"]',
+    ],
+  ])("holds the text 0.12 writes for %s", (_name, value, text) => {
+    const encoded = encodeValue(value);
+    expect(encoded).toBe(`\u0000capnweb:${text}`);
+    expect(encodeValue(decodeValue(encoded))).toBe(encoded);
+  });
+
+  it.each<[string, unknown, string]>([
+    ["a Map", new Map([["a", 1]]), "[object Map]"],
+    ["a Set", new Set([1]), "[object Set]"],
+    ["a RegExp", /a+b/gi, "/a+b/gi"],
+    ["a RegExp with a slash and no flags", /a\/b/, "/a\\/b/"],
+    ["one deep in plain data", { a: [{ b: [1n, new Map()] }] }, "[object Map]"],
+    ["a Map holding a function", { map: new Map([["f", () => 1]]) }, "[object Map]"],
+  ])("refuses %s, as 0.12 does", (_name, value, shown) => {
+    const message = `Cannot serialize value: ${shown}`;
+    const db = database();
+    const journal = new ExecutionJournal(db, "js", "run");
+    const step = journal.begin("host/codemode:test.approve", []);
+    if (step.kind !== "live") throw new Error("expected a live call");
+    expect(() => journal.interrupt(step.seq, value)).toThrow(message);
+    journal.interrupt(step.seq, null);
+    expect(() => answerCall(db, "js", "run", step.seq, value)).toThrow(message);
+  });
+});
+
 describe("callKey with richer values", () => {
   it("keeps the key of plain arguments as it was", () => {
     // The key older journals recorded for this call.
