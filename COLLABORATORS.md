@@ -156,7 +156,7 @@ only tests, CI, docs, or an example needs no changeset.
 Once your pull request merges to `main`, the release workflow takes
 over in two steps:
 
-1. It gathers the pending changesets into a "Version Packages" pull
+1. It gathers the pending changesets into a "Release v<version>" pull
    request from the `release` branch. That pull request advances
    `@cloudflare/computer`, its private implementation packages, and the
    derivative image package to the same version, rewrites changelogs, and

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Builds the Version Packages pull request body from the release plan captured
+// Builds the release pull request body from the release plan captured
 // before `changeset version` and the changelog entries generated afterward.
 
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -126,7 +126,7 @@ function main() {
   const status = JSON.parse(readFileSync(statusPath, "utf8"));
   const body = buildVersionPullRequestBody(status);
   writeFileSync(outputPath, `${body}\n`);
-  console.log(`wrote Version Packages pull request body to ${outputPath}`);
+  console.log(`wrote release pull request body to ${outputPath}`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();
