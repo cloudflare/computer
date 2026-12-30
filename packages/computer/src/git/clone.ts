@@ -1,16 +1,24 @@
 // Clone a remote repository into a workspace-backed filesystem.
 //
-// Subset-of-files support comes from isomorphic-git's two-step
-// model: clone with `noCheckout: true` to populate `.git/`, then
-// `checkout({ filepaths })` to materialize a chosen subset of the
-// working tree. The wire protocol still ships every blob reachable
-// from the tip tree — isomorphic-git does not speak the v2
-// `filter` capability — but disk writes are limited to `paths`.
+// Shallow single-branch clones (`depth: 1`, `singleBranch !== false`,
+// `noTags !== false`, no `corsProxy`) try protocol-v2 object filtering
+// first (`filteredShallowClone`), which fetches the commit and trees
+// with `filter blob:none` and then fetches blobs in bounded packs (or
+// streamed one object at a time when `discardBlobPacks: true`). If the
+// remote does not advertise protocol-v2 `filter`, or for full-history
+// clones, this falls back to isomorphic-git's two-step model: clone
+// with `noCheckout: true` to populate `.git/`, then `checkout`.
 //
 // `cloneWith` is the testable core: it takes a pre-built
 // IsomorphicGitClient and HTTP transport. The public `clone()` in
 // ./index.ts resolves those from dynamic imports of `isomorphic-git`
 // so the peer dep stays optional and the base bundle pays no cost.
+
+import {
+  type FilteredCloneFs,
+  type FilteredCloneGitClient,
+  filteredShallowClone,
+} from "./filtered-clone";
 
 /**
  * The subset of `isomorphic-git`'s API consumed here. Declared
@@ -58,7 +66,9 @@ export interface GitCloneOptions {
   ref?: string;
   /**
    * If set, only these paths are written into the working tree.
-   * `.git/` is fully populated regardless (subject to `depth`).
+   * On single-branch `depth: 1` clones against protocol-v2 filtering remotes,
+   * blobs outside `paths` are not fetched. On full-history clones or
+   * non-filtering remotes, `.git/` still holds every reachable blob.
    * Globs are not supported; pass directory or file paths.
    */
   paths?: string[];
@@ -66,9 +76,8 @@ export interface GitCloneOptions {
    * Shallow-clone depth. Defaults to full history. Pass a positive
    * number for a shallow clone, which is faster but cannot be pushed
    * elsewhere without losing the commits it did not fetch. `0` and
-   * `Infinity` both mean full history. Even at depth 1, every blob
-   * reachable from the tip tree is fetched — see the package README
-   * for why.
+   * `Infinity` both mean full history. Single-branch `depth: 1` clones
+   * use protocol-v2 object filtering when the remote advertises it.
    */
   depth?: number;
   /** Fetch only the requested ref's branch. Default: true. */
@@ -83,6 +92,31 @@ export interface GitCloneOptions {
   onProgress?: ProgressCallback;
   /** Sideband message callback. Forwarded to isomorphic-git. */
   onMessage?: MessageCallback;
+  /**
+   * For depth-1 clones against a protocol-v2 filtering remote, stream blobs
+   * directly into the working tree without retaining blob packs in
+   * `.git/objects/pack`. Holds one object at a time during the streaming pass
+   * (any leftover blobs fall back to bounded 9 MiB / `maxBlobBytes` batches).
+   * Commands that read committed blob contents (`git diff`, `git show`)
+   * need blob packs kept (`false`, the default).
+   */
+  discardBlobPacks?: boolean;
+  /**
+   * Maximum compressed pack bytes for a single blob in a depth-1 filtered
+   * clone. Default: 26 MiB. Pass `Infinity` to disable.
+   */
+  maxBlobBytes?: number;
+  /**
+   * Maximum inflated bytes for a single blob in a depth-1 filtered or
+   * streaming clone. Default: 64 MiB. Pass `Infinity` to disable.
+   */
+  maxInflatedBlobBytes?: number;
+  /**
+   * Called for a file over the size limit in a filtered/streaming clone,
+   * checked out empty at `path` before staging. Without it, an oversize
+   * file fails the clone.
+   */
+  onOversize?: (path: string, size: number) => Promise<void>;
 }
 
 /**
@@ -92,9 +126,14 @@ export interface GitCloneOptions {
  * `isomorphic-git` or `@platformatic/vfs`.
  */
 export interface CloneWithDeps extends GitCloneOptions {
-  git: IsomorphicGitClient;
+  git: IsomorphicGitClient & Partial<FilteredCloneGitClient>;
   http: object;
   fs: object;
+  /**
+   * Fetch implementation for protocol-v2 filtered/streaming shallow clones.
+   * When omitted, `cloneWith` uses `git.clone` directly.
+   */
+  fetch?: typeof globalThis.fetch;
   /**
    * isomorphic-git's pack/index cache. Pass the same object to
    * every isogit call against this repo so the packfile is parsed
@@ -120,6 +159,28 @@ export async function cloneWith(opts: CloneWithDeps): Promise<void> {
   const depthRaw = opts.depth;
   const depth =
     depthRaw !== undefined && depthRaw > 0 && Number.isFinite(depthRaw) ? depthRaw : undefined;
+  const singleBranch = opts.singleBranch ?? true;
+  const noTags = opts.noTags ?? true;
+
+  if (depth === 1 && singleBranch && noTags && !opts.corsProxy && opts.fetch) {
+    const cloned = await filteredShallowClone({
+      git: opts.git as IsomorphicGitClient & FilteredCloneGitClient,
+      fs: opts.fs as FilteredCloneFs,
+      fetch: opts.fetch,
+      url: opts.url,
+      ref,
+      dir,
+      paths: opts.paths,
+      headers: opts.headers,
+      discardBlobPacks: opts.discardBlobPacks,
+      maxBlobBytes: opts.maxBlobBytes,
+      maxInflatedBlobBytes: opts.maxInflatedBlobBytes,
+      onProgress: opts.onProgress,
+      onMessage: opts.onMessage,
+      onOversize: opts.onOversize,
+    });
+    if (cloned) return;
+  }
 
   await opts.git.clone({
     fs: opts.fs,
@@ -130,8 +191,8 @@ export async function cloneWith(opts: CloneWithDeps): Promise<void> {
     corsProxy: opts.corsProxy,
     headers: opts.headers,
     depth,
-    singleBranch: opts.singleBranch ?? true,
-    noTags: opts.noTags ?? true,
+    singleBranch,
+    noTags,
     noCheckout: true,
     cache: opts.cache,
     onProgress: opts.onProgress,

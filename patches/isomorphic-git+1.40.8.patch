@@ -1,0 +1,1446 @@
+diff --git a/node_modules/isomorphic-git/index.cjs b/node_modules/isomorphic-git/index.cjs
+index 0f23e87..b14dbdb 100644
+--- a/node_modules/isomorphic-git/index.cjs
++++ b/node_modules/isomorphic-git/index.cjs
+@@ -897,7 +897,7 @@ class GitIndex {
+       .join('\n')
+   }
+ 
+-  static async _entryToBuffer(entry) {
++  static _entryToBuffer(entry) {
+     const bpath = Buffer.from(entry.path);
+     // the fixed length + the filename + at least one null char => align by 8
+     const length = Math.ceil((62 + bpath.length + 1) / 8) * 8;
+@@ -938,8 +938,6 @@ class GitIndex {
+         }
+       }
+     }
+-    entryBuffers = await Promise.all(entryBuffers);
+-
+     const body = Buffer.concat(entryBuffers);
+     const main = Buffer.concat([header, body]);
+     const sum = await shasum(main);
+@@ -1071,6 +1069,19 @@ class GitIndexManager {
+   }
+ }
+ 
++// Patched: forget one repository's cached index once a clone or checkout is
++// done with it. Taking the index lock lets a call that is reading it finish
++// first, and other repositories sharing `cache` keep their entries.
++async function releaseIndex(cache, gitdir) {
++  if (!cache[IndexCache]) return
++  const filepath = `${gitdir}/index`;
++  if (lock === null) lock = new AsyncLock({ maxPending: Infinity });
++  await lock.acquire(filepath, () => {
++    cache[IndexCache].map.delete(filepath);
++    cache[IndexCache].stats.delete(filepath);
++  });
++}
++
+ function basename(path) {
+   const last = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+   if (last > -1) {
+@@ -2769,7 +2780,14 @@ async function readObjectLoose({ fs, gitdir, oid }) {
+  * @param {Buffer} source
+  * @returns {Buffer}
+  */
+-function applyDelta(delta, source) {
++function packObjectTooLarge(size, limit) {
++  const err = new Error(`Pack object size ${size} exceeds limit ${limit}`);
++  err.code = 'PackObjectTooLargeError';
++  err.data = { size, limit };
++  return err
++}
++
++function applyDelta(delta, source, maxObjectBytes) {
+   const reader = new BufferCursor(delta);
+   const sourceSize = readVarIntLE(reader);
+ 
+@@ -2779,6 +2797,9 @@ function applyDelta(delta, source) {
+     )
+   }
+   const targetSize = readVarIntLE(reader);
++  if (maxObjectBytes !== undefined && targetSize > maxObjectBytes) {
++    throw packObjectTooLarge(targetSize, maxObjectBytes)
++  }
+   let target;
+ 
+   const firstOp = readOp(reader, source);
+@@ -3019,7 +3040,48 @@ function lengthBuffers(buffers) {
+ 
+ // My version of git-list-pack - roughly 15x faster than the original
+ 
+-async function listpack(stream, onData) {
++// Patched: inflate an object whose size the pack header states into one
++// output chunk, and keep that chunk instead of pako's joined copy of it. The
++// spare byte keeps the output from filling, which would make pako allocate a
++// second full-size chunk just to read the stream trailer. @cloudflare/computer
++// replaces pako with node:zlib, which rejects output chunks under 64 bytes.
++// The size comes from the untrusted pack header, so cap what is allocated
++// before any data is inflated. Larger objects inflate into equal chunks, so
++// together the chunks are no bigger than the object.
++const MAX_INFLATE_CHUNK = 32 * 1024 * 1024;
++function packedObjectInflator(length) {
++  const size = Math.max(length + 1, 64);
++  const chunks = Math.ceil(size / MAX_INFLATE_CHUNK);
++  const inflator = new pako.Inflate({ chunkSize: Math.ceil(size / chunks) });
++  inflator.onEnd = function (status) {
++    if (status === 0) {
++      this.result =
++        this.chunks.length === 1 ? this.chunks[0] : Buffer.concat(this.chunks);
++    }
++    this.chunks = [];
++    this.err = status;
++    this.msg = this.strm.msg;
++  };
++  return inflator
++}
++
++function inflatePackedObject(buffer, length) {
++  const inflator = packedObjectInflator(length);
++  inflator.push(buffer, true);
++  if (inflator.err) throw new InternalError(`Pako error: ${inflator.msg}`)
++  const result = inflator.result;
++  return Buffer.from(result.buffer, result.byteOffset, result.byteLength)
++}
++
++// Patched: hash a git object without first copying it behind its header.
++function shasumObject(type, object) {
++  return new Hash()
++    .update(`${type} ${object.length}\x00`)
++    .update(object)
++    .digest('hex')
++}
++
++async function listpack(stream, onData, maxObjectBytes) {
+   const reader = new StreamReader(stream);
+   let PACK = await reader.read(4);
+   PACK = PACK.toString('utf8');
+@@ -3041,7 +3103,10 @@ async function listpack(stream, onData) {
+   while (!reader.eof() && numObjects--) {
+     const offset = reader.tell();
+     const { type, length, ofs, reference } = await parseHeader(reader);
+-    const inflator = new pako.Inflate();
++    if (maxObjectBytes !== undefined && length > maxObjectBytes) {
++      throw packObjectTooLarge(length, maxObjectBytes)
++    }
++    const inflator = packedObjectInflator(length);
+     while (!inflator.result) {
+       const chunk = await reader.chunk();
+       if (!chunk) break
+@@ -3175,10 +3240,17 @@ function otherVarIntDecode(reader, startWith) {
+   return result
+ }
+ 
++// Patched: bound the resolved-object cache by bytes, evicting the least
++// recently used entries, so delta chains reuse bases without the cache
++// holding every deep object in the pack. The newest entry always stays, so
++// an object larger than the budget still serves the next delta in its chain.
++const OFFSET_CACHE_BYTES = 8 * 1024 * 1024;
++
+ class GitPackIndex {
+   constructor(stuff) {
+     Object.assign(this, stuff);
+-    this.offsetCache = {};
++    this.offsetCache = new Map();
++    this.offsetCacheBytes = 0;
+   }
+ 
+   static async fromIdx({ idx, getExternalRefDelta }) {
+@@ -3225,7 +3297,7 @@ class GitPackIndex {
+     })
+   }
+ 
+-  static async fromPack({ pack, getExternalRefDelta, onProgress }) {
++  static async fromPack({ pack, getExternalRefDelta, onProgress, maxObjectBytes }) {
+     const listpackTypes = {
+       1: 'commit',
+       2: 'tree',
+@@ -3234,7 +3306,8 @@ class GitPackIndex {
+       6: 'ofs-delta',
+       7: 'ref-delta',
+     };
+-    const offsetToObject = {};
++    const deltaOffsets = [];
++    const ends = new Map();
+ 
+     // Older packfiles do NOT use the shasum of the pack itself,
+     // so it is recommended to just use whatever bytes are in the trailer.
+@@ -3247,7 +3320,7 @@ class GitPackIndex {
+     let totalObjectCount = null;
+     let lastPercent = null;
+ 
+-    await listpack([pack], async ({ data, type, reference, offset, num }) => {
++    await listpack([pack], async ({ data, type, reference, offset, end, num }) => {
+       if (totalObjectCount === null) totalObjectCount = num;
+       const percent = Math.floor(
+         ((totalObjectCount - num) * 100) / totalObjectCount
+@@ -3265,34 +3338,18 @@ class GitPackIndex {
+       // Change type from a number to a meaningful string
+       type = listpackTypes[type];
+ 
+-      if (['commit', 'tree', 'blob', 'tag'].includes(type)) {
+-        offsetToObject[offset] = {
+-          type,
+-          offset,
+-        };
+-      } else if (type === 'ofs-delta') {
+-        offsetToObject[offset] = {
+-          type,
+-          offset,
+-        };
+-      } else if (type === 'ref-delta') {
+-        offsetToObject[offset] = {
+-          type,
+-          offset,
+-        };
++      // Patched: listpack has already inflated an undeltified object, so
++      // hash it here instead of inflating it a second time through readSlice.
++      if (type === 'ofs-delta' || type === 'ref-delta') {
++        deltaOffsets.push(offset);
++        ends.set(offset, end);
++      } else if (type) {
++        const oid = shasumObject(type, data);
++        hashes.push(oid);
++        offsets.set(oid, offset);
++        crcs[oid] = crc32.buf(pack.subarray(offset, end)) >>> 0;
+       }
+-    });
+-
+-    // We need to know the lengths of the slices to compute the CRCs.
+-    const offsetArray = Object.keys(offsetToObject).map(Number);
+-    for (const [i, start] of offsetArray.entries()) {
+-      const end =
+-        i + 1 === offsetArray.length ? pack.byteLength - 20 : offsetArray[i + 1];
+-      const o = offsetToObject[start];
+-      const crc = crc32.buf(pack.slice(start, end)) >>> 0;
+-      o.end = end;
+-      o.crc = crc;
+-    }
++    }, maxObjectBytes);
+ 
+     // We don't have the hashes yet. But we can generate them using the .readSlice function!
+     const p = new GitPackIndex({
+@@ -3303,13 +3360,14 @@ class GitPackIndex {
+       offsets,
+       getExternalRefDelta,
+     });
++    p.maxObjectBytes = maxObjectBytes;
+ 
+     // Resolve deltas and compute the oids
+     lastPercent = null;
+     let count = 0;
+     const objectsByDepth = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+-    for (let offset in offsetToObject) {
+-      offset = Number(offset);
++    count = totalObjectCount - deltaOffsets.length;
++    for (const offset of deltaOffsets) {
+       const percent = Math.floor((count * 100) / totalObjectCount);
+       if (percent !== lastPercent) {
+         if (onProgress) {
+@@ -3323,19 +3381,17 @@ class GitPackIndex {
+       count++;
+       lastPercent = percent;
+ 
+-      const o = offsetToObject[offset];
+-      if (o.oid) continue
+       try {
+         p.readDepth = 0;
+         p.externalReadDepth = 0;
+         const { type, object } = await p.readSlice({ start: offset });
+         objectsByDepth[p.readDepth] += 1;
+-        const oid = await shasum(GitObject.wrap({ type, object }));
+-        o.oid = oid;
++        const oid = shasumObject(type, object);
+         hashes.push(oid);
+         offsets.set(oid, offset);
+-        crcs[oid] = o.crc;
++        crcs[oid] = crc32.buf(pack.subarray(offset, ends.get(offset))) >>> 0;
+       } catch (err) {
++        if (err && err.code === 'PackObjectTooLargeError') throw err
+         continue
+       }
+     }
+@@ -3411,8 +3467,11 @@ class GitPackIndex {
+   }
+ 
+   async readSlice({ start }) {
+-    if (this.offsetCache[start]) {
+-      return Object.assign({}, this.offsetCache[start])
++    const cached = this.offsetCache.get(start);
++    if (cached) {
++      this.offsetCache.delete(start);
++      this.offsetCache.set(start, cached);
++      return Object.assign({}, cached)
+     }
+     this.readDepth++;
+     const types = {
+@@ -3462,7 +3521,7 @@ class GitPackIndex {
+     }
+     // Handle undeltified objects
+     const buffer = raw.slice(reader.tell());
+-    object = Buffer.from(await inflate(buffer));
++    object = inflatePackedObject(buffer, length);
+     // Assert that the object length is as expected.
+     if (object.byteLength !== length) {
+       throw new InternalError(
+@@ -3470,12 +3529,19 @@ class GitPackIndex {
+       )
+     }
+     if (base) {
+-      object = Buffer.from(applyDelta(object, base));
++      object = Buffer.from(applyDelta(object, base, this.maxObjectBytes));
+     }
+     // Cache the result based on depth.
+     if (this.readDepth > 3) {
+       // hand tuned for speed / memory usage tradeoff
+-      this.offsetCache[start] = { type, object };
++      this.offsetCache.set(start, { type, object });
++      this.offsetCacheBytes += object.byteLength;
++      for (const [key, entry] of this.offsetCache) {
++        if (this.offsetCacheBytes <= OFFSET_CACHE_BYTES) break
++        if (key === start) break
++        this.offsetCache.delete(key);
++        this.offsetCacheBytes -= entry.object.byteLength;
++      }
+     }
+     return { type, format: 'content', object }
+   }
+@@ -3483,6 +3549,17 @@ class GitPackIndex {
+ 
+ const PackfileCache = Symbol('PackfileCache');
+ 
++// Patched: drop the pack indexes a clone or checkout added to the cache, so
++// the packfile they hold can be collected once the call returns. Entries that
++// were cached before belong to other callers sharing `cache` and stay. The
++// dropped indexes are not unloaded, so a concurrent read holding one finishes.
++function releasePackfiles(cache, before) {
++  if (!cache[PackfileCache]) return
++  for (const filename of [...cache[PackfileCache].keys()]) {
++    if (!before.has(filename)) cache[PackfileCache].delete(filename);
++  }
++}
++
+ async function loadPackIndex({
+   fs,
+   filename,
+@@ -5244,7 +5321,9 @@ class FileSystem {
+       }
+       // Convert plain ArrayBuffers to Buffers
+       if (typeof buffer !== 'string') {
+-        buffer = Buffer.from(buffer);
++        buffer = ArrayBuffer.isView(buffer)
++          ? Buffer.from(buffer.buffer, buffer.byteOffset, buffer.byteLength)
++          : Buffer.from(buffer);
+       }
+       return buffer
+     } catch (err) {
+@@ -7269,139 +7348,53 @@ async function _checkout({
+         })
+     );
+ 
+-    if (nonBlocking) {
+-      // Filter eligible operations first
+-      const eligibleOps = ops.filter(
+-        ([method]) =>
+-          method === 'create' ||
+-          method === 'create-index' ||
+-          method === 'update' ||
+-          method === 'mkdir-index'
+-      );
+-
+-      const updateWorkingDirResults = await batchAllSettled(
+-        'Update Working Dir',
+-        eligibleOps.map(
+-          ([method, fullpath, oid, mode, chmod]) =>
+-            () =>
+-              updateWorkingDir({ fs, cache, gitdir, dir }, [
+-                method,
+-                fullpath,
+-                oid,
+-                mode,
+-                chmod,
+-              ])
+-        ),
+-        onProgress,
+-        batchSize
+-      );
++    // Patched: write the working tree one entry at a time unless the caller
++    // asks for non-blocking batches, so checkout holds one blob at a time.
++    // Each entry advances the same progress counter as the phases above.
++    const eligibleOps = ops.filter(
++      ([method]) =>
++        method === 'create' ||
++        method === 'create-index' ||
++        method === 'update' ||
++        method === 'mkdir-index'
++    );
+ 
++    try {
+       await GitIndexManager.acquire(
+         { fs, gitdir, cache, allowUnmerged: true },
+         async function (index) {
+           await batchAllSettled(
+-            'Update Index',
+-            updateWorkingDirResults.map(
+-              ([fullpath, oid, stats]) =>
+-                () =>
+-                  updateIndex({ index, fullpath, oid, stats })
+-            ),
+-            onProgress,
+-            batchSize
+-          );
+-        }
+-      );
+-    } else {
+-      await GitIndexManager.acquire(
+-        { fs, gitdir, cache, allowUnmerged: true },
+-        async function (index) {
+-          const settled = await Promise.allSettled(
+-            ops
+-              .filter(
+-                ([method]) =>
+-                  method === 'create' ||
+-                  method === 'create-index' ||
+-                  method === 'update' ||
+-                  method === 'mkdir-index'
+-              )
+-              .map(async function ([method, fullpath, oid, mode, chmod]) {
+-                const filepath = `${dir}/${fullpath}`;
+-                if (method !== 'create-index' && method !== 'mkdir-index') {
+-                  // Don't write through a symlinked leading path: a parent component that
+-                  // is a symlink could otherwise redirect the write outside the working
+-                  // tree. git applies the same check (it does not follow symlinks here).
+-                  await assertNoSymlinkInLeadingPath(fs, dir, fullpath);
+-                  const { object } = await _readObject({
+-                    fs,
+-                    cache,
+-                    gitdir,
+-                    oid,
++            'Update Working Dir',
++            eligibleOps.map(
++              ([method, fullpath, oid, mode, chmod]) =>
++                async () => {
++                  const [updatedPath, updatedOid, stats] = await updateWorkingDir(
++                    { fs, cache, gitdir, dir },
++                    [method, fullpath, oid, mode, chmod]
++                  );
++                  updateIndex({
++                    index,
++                    fullpath: updatedPath,
++                    oid: updatedOid,
++                    stats,
+                   });
+-                  if (chmod) {
+-                    // Note: the mode option of fs.write only works when creating files,
+-                    // not updating them. Since the `fs` plugin doesn't expose `chmod` this
+-                    // is our only option.
+-                    await fs.rm(filepath);
++                  if (onProgress) {
++                    await onProgress({
++                      phase: 'Updating workdir',
++                      loaded: ++count,
++                      total,
++                    });
+                   }
+-                  if (mode === 0o100644) {
+-                    // regular file
+-                    await fs.write(filepath, object);
+-                  } else if (mode === 0o100755) {
+-                    // executable file
+-                    await fs.write(filepath, object, { mode: 0o777 });
+-                  } else if (mode === 0o120000) {
+-                    // symlink
+-                    await fs.writelink(filepath, object);
+-                  } else {
+-                    throw new InternalError(
+-                      `Invalid mode 0o${mode.toString(
+-                        8
+-                      )} detected in blob ${oid}`
+-                    )
+-                  }
+-                }
+-
+-                const stats = await fs.lstat(filepath);
+-                // We can't trust the executable bit returned by lstat on Windows,
+-                // so we need to preserve this value from the TREE.
+-                // TODO: Figure out how git handles this internally.
+-                if (mode === 0o100755) {
+-                  stats.mode = 0o755;
+-                }
+-                // Submodules are present in the git index but use a unique mode different from trees
+-                if (method === 'mkdir-index') {
+-                  stats.mode = 0o160000;
+                 }
+-                index.insert({
+-                  filepath: fullpath,
+-                  stats,
+-                  oid,
+-                });
+-                if (onProgress) {
+-                  await onProgress({
+-                    phase: 'Updating workdir',
+-                    loaded: ++count,
+-                    total,
+-                  });
+-                }
+-              })
++            ),
++            undefined,
++            nonBlocking ? batchSize : 1
+           );
+-          const rejections = [];
+-          for (const result of settled) {
+-            if (result.status === 'rejected') {
+-              rejections.push(result.reason);
+-              // eslint-disable-next-line no-console
+-              console.error(
+-                '[isomorphic-git checkout] task rejected:',
+-                result.reason?.stack ?? result.reason
+-              );
+-            }
+-          }
+-          if (rejections.length > 0) {
+-            throw new MultipleGitError(rejections)
+-          }
+         }
+       );
++    } catch (err) {
++      await releaseIndex(cache, gitdir);
++      throw err
+     }
+ 
+     if (onPostCheckout) {
+@@ -7447,6 +7440,13 @@ async function analyze({
+     dir,
+     gitdir,
+     trees: [TREE({ ref }), WORKDIR(), STAGE()],
++    // Patched: walk one child at a time. The default walks every child at
++    // once, which holds a whole large tree's entries in flight together.
++    iterate: async (walk, children) => {
++      const results = [];
++      for (const child of children) results.push(await walk(child));
++      return results
++    },
+     map: async function (fullpath, [commit, workdir, stage]) {
+       if (fullpath === '.') return
+       // match against base paths
+@@ -7876,6 +7876,8 @@ async function checkout({
+   nonBlocking = false,
+   batchSize = 100,
+ }) {
++  const packfilesBefore = new Set(cache[PackfileCache]?.keys());
++  let indexGitdir;
+   try {
+     assertParameter('fs', fs);
+     assertParameter('dir', dir);
+@@ -7884,6 +7886,7 @@ async function checkout({
+     const ref = _ref || 'HEAD';
+     const fsp = new FileSystem(fs);
+     const updatedGitdir = await discoverGitdir({ fsp, dotgit: gitdir });
++    indexGitdir = updatedGitdir;
+     return await _checkout({
+       fs: fsp,
+       cache,
+@@ -7905,6 +7908,9 @@ async function checkout({
+   } catch (err) {
+     err.caller = 'git.checkout';
+     throw err
++  } finally {
++    releasePackfiles(cache, packfilesBefore);
++    if (indexGitdir) await releaseIndex(cache, indexGitdir);
+   }
+ }
+ 
+@@ -9651,6 +9657,16 @@ class FIFO {
+     }
+   }
+ 
++  async writeAndWait(chunk) {
++    this.write(chunk);
++    // Until something reads the pack, keep buffering: the response parser
++    // may still be waiting for a NAK/ACK line behind these chunks.
++    if (!this._reading || this._queue.length < 16) return
++    await new Promise(resolve => {
++      this._drain = resolve;
++    });
++  }
++
+   end() {
+     this._ended = true;
+     if (this._waiting) {
+@@ -9666,8 +9682,15 @@ class FIFO {
+   }
+ 
+   async next() {
++    this._reading = true;
+     if (this._queue.length > 0) {
+-      return { value: this._queue.shift() }
++      const value = this._queue.shift();
++      if (this._drain && this._queue.length < 8) {
++        const resolve = this._drain;
++        this._drain = null;
++        resolve();
++      }
++      return { value }
+     }
+     if (this._ended) {
+       return { done: true }
+@@ -9764,7 +9787,7 @@ class GitSideBand {
+       switch (line[0]) {
+         case 1: {
+           // pack data
+-          packfile.write(line.slice(1));
++          await packfile.writeAndWait(line.slice(1));
+           break
+         }
+         case 2: {
+@@ -10258,9 +10281,10 @@ async function _fetch({
+     description: `${noun} '${abbreviateRef(fullref)}' of ${url}`,
+   };
+ 
++  let progressPromise;
+   if (onProgress || onMessage) {
+     const lines = splitLines(response.progress);
+-    forAwait(lines, async line => {
++    progressPromise = forAwait(lines, async line => {
+       if (onMessage) await onMessage(line);
+       if (onProgress) {
+         const matches = line.match(/([^:]*).*\((\d+?)\/(\d+?)\)/);
+@@ -10273,8 +10297,17 @@ async function _fetch({
+         }
+       }
+     });
+-  }
+-  const packfile = Buffer.from(await collect(response.packfile));
++  } else {
++    progressPromise = forAwait(response.progress, () => {});
++  }
++  // Patched: view the collected bytes instead of copying them.
++  const collectedPackfile = await collect(response.packfile);
++  const packfile = Buffer.from(
++    collectedPackfile.buffer,
++    collectedPackfile.byteOffset,
++    collectedPackfile.byteLength
++  );
++  await progressPromise;
+   if (raw.body.error) throw raw.body.error
+   const packfileSha = packfile.slice(-20).toString('hex');
+   const res = {
+@@ -10549,6 +10582,8 @@ async function clone({
+   nonBlocking = false,
+   batchSize = 100,
+ }) {
++  const packfilesBefore = new Set(cache[PackfileCache]?.keys());
++  let indexGitdir;
+   try {
+     assertParameter('fs', fs);
+     assertParameter('http', http);
+@@ -10560,6 +10595,7 @@ async function clone({
+ 
+     const fsp = new FileSystem(fs);
+     const updatedGitdir = await discoverGitdir({ fsp, dotgit: gitdir });
++    indexGitdir = updatedGitdir;
+     return await _clone({
+       fs: fsp,
+       cache,
+@@ -10590,6 +10626,9 @@ async function clone({
+   } catch (err) {
+     err.caller = 'git.clone';
+     throw err
++  } finally {
++    releasePackfiles(cache, packfilesBefore);
++    if (indexGitdir) await releaseIndex(cache, indexGitdir);
+   }
+ }
+ 
+@@ -12241,6 +12280,7 @@ async function _indexPack({
+   dir,
+   gitdir,
+   filepath,
++  maxObjectBytes,
+ }) {
+   try {
+     filepath = join(dir, filepath);
+@@ -12250,6 +12290,7 @@ async function _indexPack({
+       pack,
+       getExternalRefDelta,
+       onProgress,
++      maxObjectBytes,
+     });
+     await fs.write(filepath.replace(/\.pack$/, '.idx'), await idx.toBuffer());
+     return {
+@@ -12299,6 +12340,7 @@ async function indexPack({
+   gitdir = join(dir, '.git'),
+   filepath,
+   cache = {},
++  maxObjectBytes,
+ }) {
+   try {
+     assertParameter('fs', fs);
+@@ -12315,6 +12357,7 @@ async function indexPack({
+       dir,
+       gitdir: updatedGitdir,
+       filepath,
++      maxObjectBytes,
+     })
+   } catch (err) {
+     err.caller = 'git.indexPack';
+@@ -14542,7 +14585,15 @@ async function resolveBlob({ fs, cache, gitdir, oid }) {
+   if (type !== 'blob') {
+     throw new ObjectTypeError(oid, type, 'blob')
+   }
+-  return { oid, blob: new Uint8Array(object) }
++  // Patched: a packed object already owns its buffer, apart from the
++  // inflater's spare byte, so return a view instead of a full copy.
++  const owned = object.byteOffset === 0 && object.buffer.byteLength <= object.byteLength + 1;
++  return {
++    oid,
++    blob: owned
++      ? new Uint8Array(object.buffer, 0, object.byteLength)
++      : new Uint8Array(object),
++  }
+ }
+ 
+ // @ts-check
+@@ -17759,6 +17810,9 @@ async function writeTree({ fs, dir, gitdir = join(dir, '.git'), tree }) {
+ 
+ // default export
+ var index = {
++  FileSystem,
++  GitIndexManager,
++  applyDelta,
+   Errors,
+   STAGE,
+   TREE,
+@@ -17832,6 +17886,9 @@ var index = {
+   stash,
+ };
+ 
++exports.FileSystem = FileSystem;
++exports.GitIndexManager = GitIndexManager;
++exports.applyDelta = applyDelta;
+ exports.Errors = Errors;
+ exports.STAGE = STAGE;
+ exports.TREE = TREE;
+diff --git a/node_modules/isomorphic-git/index.js b/node_modules/isomorphic-git/index.js
+index 5644878..e2b9ae3 100644
+--- a/node_modules/isomorphic-git/index.js
++++ b/node_modules/isomorphic-git/index.js
+@@ -890,7 +890,7 @@ class GitIndex {
+       .join('\n')
+   }
+ 
+-  static async _entryToBuffer(entry) {
++  static _entryToBuffer(entry) {
+     const bpath = Buffer.from(entry.path);
+     // the fixed length + the filename + at least one null char => align by 8
+     const length = Math.ceil((62 + bpath.length + 1) / 8) * 8;
+@@ -931,8 +931,6 @@ class GitIndex {
+         }
+       }
+     }
+-    entryBuffers = await Promise.all(entryBuffers);
+-
+     const body = Buffer.concat(entryBuffers);
+     const main = Buffer.concat([header, body]);
+     const sum = await shasum(main);
+@@ -1064,6 +1062,19 @@ class GitIndexManager {
+   }
+ }
+ 
++// Patched: forget one repository's cached index once a clone or checkout is
++// done with it. Taking the index lock lets a call that is reading it finish
++// first, and other repositories sharing `cache` keep their entries.
++async function releaseIndex(cache, gitdir) {
++  if (!cache[IndexCache]) return
++  const filepath = `${gitdir}/index`;
++  if (lock === null) lock = new AsyncLock({ maxPending: Infinity });
++  await lock.acquire(filepath, () => {
++    cache[IndexCache].map.delete(filepath);
++    cache[IndexCache].stats.delete(filepath);
++  });
++}
++
+ function basename(path) {
+   const last = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+   if (last > -1) {
+@@ -2762,7 +2773,14 @@ async function readObjectLoose({ fs, gitdir, oid }) {
+  * @param {Buffer} source
+  * @returns {Buffer}
+  */
+-function applyDelta(delta, source) {
++function packObjectTooLarge(size, limit) {
++  const err = new Error(`Pack object size ${size} exceeds limit ${limit}`);
++  err.code = 'PackObjectTooLargeError';
++  err.data = { size, limit };
++  return err
++}
++
++function applyDelta(delta, source, maxObjectBytes) {
+   const reader = new BufferCursor(delta);
+   const sourceSize = readVarIntLE(reader);
+ 
+@@ -2772,6 +2790,9 @@ function applyDelta(delta, source) {
+     )
+   }
+   const targetSize = readVarIntLE(reader);
++  if (maxObjectBytes !== undefined && targetSize > maxObjectBytes) {
++    throw packObjectTooLarge(targetSize, maxObjectBytes)
++  }
+   let target;
+ 
+   const firstOp = readOp(reader, source);
+@@ -3012,7 +3033,48 @@ function lengthBuffers(buffers) {
+ 
+ // My version of git-list-pack - roughly 15x faster than the original
+ 
+-async function listpack(stream, onData) {
++// Patched: inflate an object whose size the pack header states into one
++// output chunk, and keep that chunk instead of pako's joined copy of it. The
++// spare byte keeps the output from filling, which would make pako allocate a
++// second full-size chunk just to read the stream trailer. @cloudflare/computer
++// replaces pako with node:zlib, which rejects output chunks under 64 bytes.
++// The size comes from the untrusted pack header, so cap what is allocated
++// before any data is inflated. Larger objects inflate into equal chunks, so
++// together the chunks are no bigger than the object.
++const MAX_INFLATE_CHUNK = 32 * 1024 * 1024;
++function packedObjectInflator(length) {
++  const size = Math.max(length + 1, 64);
++  const chunks = Math.ceil(size / MAX_INFLATE_CHUNK);
++  const inflator = new pako.Inflate({ chunkSize: Math.ceil(size / chunks) });
++  inflator.onEnd = function (status) {
++    if (status === 0) {
++      this.result =
++        this.chunks.length === 1 ? this.chunks[0] : Buffer.concat(this.chunks);
++    }
++    this.chunks = [];
++    this.err = status;
++    this.msg = this.strm.msg;
++  };
++  return inflator
++}
++
++function inflatePackedObject(buffer, length) {
++  const inflator = packedObjectInflator(length);
++  inflator.push(buffer, true);
++  if (inflator.err) throw new InternalError(`Pako error: ${inflator.msg}`)
++  const result = inflator.result;
++  return Buffer.from(result.buffer, result.byteOffset, result.byteLength)
++}
++
++// Patched: hash a git object without first copying it behind its header.
++function shasumObject(type, object) {
++  return new Hash()
++    .update(`${type} ${object.length}\x00`)
++    .update(object)
++    .digest('hex')
++}
++
++async function listpack(stream, onData, maxObjectBytes) {
+   const reader = new StreamReader(stream);
+   let PACK = await reader.read(4);
+   PACK = PACK.toString('utf8');
+@@ -3034,7 +3096,10 @@ async function listpack(stream, onData) {
+   while (!reader.eof() && numObjects--) {
+     const offset = reader.tell();
+     const { type, length, ofs, reference } = await parseHeader(reader);
+-    const inflator = new pako.Inflate();
++    if (maxObjectBytes !== undefined && length > maxObjectBytes) {
++      throw packObjectTooLarge(length, maxObjectBytes)
++    }
++    const inflator = packedObjectInflator(length);
+     while (!inflator.result) {
+       const chunk = await reader.chunk();
+       if (!chunk) break
+@@ -3168,10 +3233,17 @@ function otherVarIntDecode(reader, startWith) {
+   return result
+ }
+ 
++// Patched: bound the resolved-object cache by bytes, evicting the least
++// recently used entries, so delta chains reuse bases without the cache
++// holding every deep object in the pack. The newest entry always stays, so
++// an object larger than the budget still serves the next delta in its chain.
++const OFFSET_CACHE_BYTES = 8 * 1024 * 1024;
++
+ class GitPackIndex {
+   constructor(stuff) {
+     Object.assign(this, stuff);
+-    this.offsetCache = {};
++    this.offsetCache = new Map();
++    this.offsetCacheBytes = 0;
+   }
+ 
+   static async fromIdx({ idx, getExternalRefDelta }) {
+@@ -3218,7 +3290,7 @@ class GitPackIndex {
+     })
+   }
+ 
+-  static async fromPack({ pack, getExternalRefDelta, onProgress }) {
++  static async fromPack({ pack, getExternalRefDelta, onProgress, maxObjectBytes }) {
+     const listpackTypes = {
+       1: 'commit',
+       2: 'tree',
+@@ -3227,7 +3299,8 @@ class GitPackIndex {
+       6: 'ofs-delta',
+       7: 'ref-delta',
+     };
+-    const offsetToObject = {};
++    const deltaOffsets = [];
++    const ends = new Map();
+ 
+     // Older packfiles do NOT use the shasum of the pack itself,
+     // so it is recommended to just use whatever bytes are in the trailer.
+@@ -3240,7 +3313,7 @@ class GitPackIndex {
+     let totalObjectCount = null;
+     let lastPercent = null;
+ 
+-    await listpack([pack], async ({ data, type, reference, offset, num }) => {
++    await listpack([pack], async ({ data, type, reference, offset, end, num }) => {
+       if (totalObjectCount === null) totalObjectCount = num;
+       const percent = Math.floor(
+         ((totalObjectCount - num) * 100) / totalObjectCount
+@@ -3258,34 +3331,18 @@ class GitPackIndex {
+       // Change type from a number to a meaningful string
+       type = listpackTypes[type];
+ 
+-      if (['commit', 'tree', 'blob', 'tag'].includes(type)) {
+-        offsetToObject[offset] = {
+-          type,
+-          offset,
+-        };
+-      } else if (type === 'ofs-delta') {
+-        offsetToObject[offset] = {
+-          type,
+-          offset,
+-        };
+-      } else if (type === 'ref-delta') {
+-        offsetToObject[offset] = {
+-          type,
+-          offset,
+-        };
++      // Patched: listpack has already inflated an undeltified object, so
++      // hash it here instead of inflating it a second time through readSlice.
++      if (type === 'ofs-delta' || type === 'ref-delta') {
++        deltaOffsets.push(offset);
++        ends.set(offset, end);
++      } else if (type) {
++        const oid = shasumObject(type, data);
++        hashes.push(oid);
++        offsets.set(oid, offset);
++        crcs[oid] = crc32.buf(pack.subarray(offset, end)) >>> 0;
+       }
+-    });
+-
+-    // We need to know the lengths of the slices to compute the CRCs.
+-    const offsetArray = Object.keys(offsetToObject).map(Number);
+-    for (const [i, start] of offsetArray.entries()) {
+-      const end =
+-        i + 1 === offsetArray.length ? pack.byteLength - 20 : offsetArray[i + 1];
+-      const o = offsetToObject[start];
+-      const crc = crc32.buf(pack.slice(start, end)) >>> 0;
+-      o.end = end;
+-      o.crc = crc;
+-    }
++    }, maxObjectBytes);
+ 
+     // We don't have the hashes yet. But we can generate them using the .readSlice function!
+     const p = new GitPackIndex({
+@@ -3296,13 +3353,14 @@ class GitPackIndex {
+       offsets,
+       getExternalRefDelta,
+     });
++    p.maxObjectBytes = maxObjectBytes;
+ 
+     // Resolve deltas and compute the oids
+     lastPercent = null;
+     let count = 0;
+     const objectsByDepth = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+-    for (let offset in offsetToObject) {
+-      offset = Number(offset);
++    count = totalObjectCount - deltaOffsets.length;
++    for (const offset of deltaOffsets) {
+       const percent = Math.floor((count * 100) / totalObjectCount);
+       if (percent !== lastPercent) {
+         if (onProgress) {
+@@ -3316,19 +3374,17 @@ class GitPackIndex {
+       count++;
+       lastPercent = percent;
+ 
+-      const o = offsetToObject[offset];
+-      if (o.oid) continue
+       try {
+         p.readDepth = 0;
+         p.externalReadDepth = 0;
+         const { type, object } = await p.readSlice({ start: offset });
+         objectsByDepth[p.readDepth] += 1;
+-        const oid = await shasum(GitObject.wrap({ type, object }));
+-        o.oid = oid;
++        const oid = shasumObject(type, object);
+         hashes.push(oid);
+         offsets.set(oid, offset);
+-        crcs[oid] = o.crc;
++        crcs[oid] = crc32.buf(pack.subarray(offset, ends.get(offset))) >>> 0;
+       } catch (err) {
++        if (err && err.code === 'PackObjectTooLargeError') throw err
+         continue
+       }
+     }
+@@ -3404,8 +3460,11 @@ class GitPackIndex {
+   }
+ 
+   async readSlice({ start }) {
+-    if (this.offsetCache[start]) {
+-      return Object.assign({}, this.offsetCache[start])
++    const cached = this.offsetCache.get(start);
++    if (cached) {
++      this.offsetCache.delete(start);
++      this.offsetCache.set(start, cached);
++      return Object.assign({}, cached)
+     }
+     this.readDepth++;
+     const types = {
+@@ -3455,7 +3514,7 @@ class GitPackIndex {
+     }
+     // Handle undeltified objects
+     const buffer = raw.slice(reader.tell());
+-    object = Buffer.from(await inflate(buffer));
++    object = inflatePackedObject(buffer, length);
+     // Assert that the object length is as expected.
+     if (object.byteLength !== length) {
+       throw new InternalError(
+@@ -3463,12 +3522,19 @@ class GitPackIndex {
+       )
+     }
+     if (base) {
+-      object = Buffer.from(applyDelta(object, base));
++      object = Buffer.from(applyDelta(object, base, this.maxObjectBytes));
+     }
+     // Cache the result based on depth.
+     if (this.readDepth > 3) {
+       // hand tuned for speed / memory usage tradeoff
+-      this.offsetCache[start] = { type, object };
++      this.offsetCache.set(start, { type, object });
++      this.offsetCacheBytes += object.byteLength;
++      for (const [key, entry] of this.offsetCache) {
++        if (this.offsetCacheBytes <= OFFSET_CACHE_BYTES) break
++        if (key === start) break
++        this.offsetCache.delete(key);
++        this.offsetCacheBytes -= entry.object.byteLength;
++      }
+     }
+     return { type, format: 'content', object }
+   }
+@@ -3476,6 +3542,17 @@ class GitPackIndex {
+ 
+ const PackfileCache = Symbol('PackfileCache');
+ 
++// Patched: drop the pack indexes a clone or checkout added to the cache, so
++// the packfile they hold can be collected once the call returns. Entries that
++// were cached before belong to other callers sharing `cache` and stay. The
++// dropped indexes are not unloaded, so a concurrent read holding one finishes.
++function releasePackfiles(cache, before) {
++  if (!cache[PackfileCache]) return
++  for (const filename of [...cache[PackfileCache].keys()]) {
++    if (!before.has(filename)) cache[PackfileCache].delete(filename);
++  }
++}
++
+ async function loadPackIndex({
+   fs,
+   filename,
+@@ -5231,7 +5308,9 @@ class FileSystem {
+       }
+       // Convert plain ArrayBuffers to Buffers
+       if (typeof buffer !== 'string') {
+-        buffer = Buffer.from(buffer);
++        buffer = ArrayBuffer.isView(buffer)
++          ? Buffer.from(buffer.buffer, buffer.byteOffset, buffer.byteLength)
++          : Buffer.from(buffer);
+       }
+       return buffer
+     } catch (err) {
+@@ -7256,139 +7335,53 @@ async function _checkout({
+         })
+     );
+ 
+-    if (nonBlocking) {
+-      // Filter eligible operations first
+-      const eligibleOps = ops.filter(
+-        ([method]) =>
+-          method === 'create' ||
+-          method === 'create-index' ||
+-          method === 'update' ||
+-          method === 'mkdir-index'
+-      );
+-
+-      const updateWorkingDirResults = await batchAllSettled(
+-        'Update Working Dir',
+-        eligibleOps.map(
+-          ([method, fullpath, oid, mode, chmod]) =>
+-            () =>
+-              updateWorkingDir({ fs, cache, gitdir, dir }, [
+-                method,
+-                fullpath,
+-                oid,
+-                mode,
+-                chmod,
+-              ])
+-        ),
+-        onProgress,
+-        batchSize
+-      );
++    // Patched: write the working tree one entry at a time unless the caller
++    // asks for non-blocking batches, so checkout holds one blob at a time.
++    // Each entry advances the same progress counter as the phases above.
++    const eligibleOps = ops.filter(
++      ([method]) =>
++        method === 'create' ||
++        method === 'create-index' ||
++        method === 'update' ||
++        method === 'mkdir-index'
++    );
+ 
++    try {
+       await GitIndexManager.acquire(
+         { fs, gitdir, cache, allowUnmerged: true },
+         async function (index) {
+           await batchAllSettled(
+-            'Update Index',
+-            updateWorkingDirResults.map(
+-              ([fullpath, oid, stats]) =>
+-                () =>
+-                  updateIndex({ index, fullpath, oid, stats })
+-            ),
+-            onProgress,
+-            batchSize
+-          );
+-        }
+-      );
+-    } else {
+-      await GitIndexManager.acquire(
+-        { fs, gitdir, cache, allowUnmerged: true },
+-        async function (index) {
+-          const settled = await Promise.allSettled(
+-            ops
+-              .filter(
+-                ([method]) =>
+-                  method === 'create' ||
+-                  method === 'create-index' ||
+-                  method === 'update' ||
+-                  method === 'mkdir-index'
+-              )
+-              .map(async function ([method, fullpath, oid, mode, chmod]) {
+-                const filepath = `${dir}/${fullpath}`;
+-                if (method !== 'create-index' && method !== 'mkdir-index') {
+-                  // Don't write through a symlinked leading path: a parent component that
+-                  // is a symlink could otherwise redirect the write outside the working
+-                  // tree. git applies the same check (it does not follow symlinks here).
+-                  await assertNoSymlinkInLeadingPath(fs, dir, fullpath);
+-                  const { object } = await _readObject({
+-                    fs,
+-                    cache,
+-                    gitdir,
+-                    oid,
++            'Update Working Dir',
++            eligibleOps.map(
++              ([method, fullpath, oid, mode, chmod]) =>
++                async () => {
++                  const [updatedPath, updatedOid, stats] = await updateWorkingDir(
++                    { fs, cache, gitdir, dir },
++                    [method, fullpath, oid, mode, chmod]
++                  );
++                  updateIndex({
++                    index,
++                    fullpath: updatedPath,
++                    oid: updatedOid,
++                    stats,
+                   });
+-                  if (chmod) {
+-                    // Note: the mode option of fs.write only works when creating files,
+-                    // not updating them. Since the `fs` plugin doesn't expose `chmod` this
+-                    // is our only option.
+-                    await fs.rm(filepath);
++                  if (onProgress) {
++                    await onProgress({
++                      phase: 'Updating workdir',
++                      loaded: ++count,
++                      total,
++                    });
+                   }
+-                  if (mode === 0o100644) {
+-                    // regular file
+-                    await fs.write(filepath, object);
+-                  } else if (mode === 0o100755) {
+-                    // executable file
+-                    await fs.write(filepath, object, { mode: 0o777 });
+-                  } else if (mode === 0o120000) {
+-                    // symlink
+-                    await fs.writelink(filepath, object);
+-                  } else {
+-                    throw new InternalError(
+-                      `Invalid mode 0o${mode.toString(
+-                        8
+-                      )} detected in blob ${oid}`
+-                    )
+-                  }
+-                }
+-
+-                const stats = await fs.lstat(filepath);
+-                // We can't trust the executable bit returned by lstat on Windows,
+-                // so we need to preserve this value from the TREE.
+-                // TODO: Figure out how git handles this internally.
+-                if (mode === 0o100755) {
+-                  stats.mode = 0o755;
+-                }
+-                // Submodules are present in the git index but use a unique mode different from trees
+-                if (method === 'mkdir-index') {
+-                  stats.mode = 0o160000;
+                 }
+-                index.insert({
+-                  filepath: fullpath,
+-                  stats,
+-                  oid,
+-                });
+-                if (onProgress) {
+-                  await onProgress({
+-                    phase: 'Updating workdir',
+-                    loaded: ++count,
+-                    total,
+-                  });
+-                }
+-              })
++            ),
++            undefined,
++            nonBlocking ? batchSize : 1
+           );
+-          const rejections = [];
+-          for (const result of settled) {
+-            if (result.status === 'rejected') {
+-              rejections.push(result.reason);
+-              // eslint-disable-next-line no-console
+-              console.error(
+-                '[isomorphic-git checkout] task rejected:',
+-                result.reason?.stack ?? result.reason
+-              );
+-            }
+-          }
+-          if (rejections.length > 0) {
+-            throw new MultipleGitError(rejections)
+-          }
+         }
+       );
++    } catch (err) {
++      await releaseIndex(cache, gitdir);
++      throw err
+     }
+ 
+     if (onPostCheckout) {
+@@ -7434,6 +7427,13 @@ async function analyze({
+     dir,
+     gitdir,
+     trees: [TREE({ ref }), WORKDIR(), STAGE()],
++    // Patched: walk one child at a time. The default walks every child at
++    // once, which holds a whole large tree's entries in flight together.
++    iterate: async (walk, children) => {
++      const results = [];
++      for (const child of children) results.push(await walk(child));
++      return results
++    },
+     map: async function (fullpath, [commit, workdir, stage]) {
+       if (fullpath === '.') return
+       // match against base paths
+@@ -7863,6 +7863,8 @@ async function checkout({
+   nonBlocking = false,
+   batchSize = 100,
+ }) {
++  const packfilesBefore = new Set(cache[PackfileCache]?.keys());
++  let indexGitdir;
+   try {
+     assertParameter('fs', fs);
+     assertParameter('dir', dir);
+@@ -7871,6 +7873,7 @@ async function checkout({
+     const ref = _ref || 'HEAD';
+     const fsp = new FileSystem(fs);
+     const updatedGitdir = await discoverGitdir({ fsp, dotgit: gitdir });
++    indexGitdir = updatedGitdir;
+     return await _checkout({
+       fs: fsp,
+       cache,
+@@ -7892,6 +7895,9 @@ async function checkout({
+   } catch (err) {
+     err.caller = 'git.checkout';
+     throw err
++  } finally {
++    releasePackfiles(cache, packfilesBefore);
++    if (indexGitdir) await releaseIndex(cache, indexGitdir);
+   }
+ }
+ 
+@@ -9638,6 +9644,16 @@ class FIFO {
+     }
+   }
+ 
++  async writeAndWait(chunk) {
++    this.write(chunk);
++    // Until something reads the pack, keep buffering: the response parser
++    // may still be waiting for a NAK/ACK line behind these chunks.
++    if (!this._reading || this._queue.length < 16) return
++    await new Promise(resolve => {
++      this._drain = resolve;
++    });
++  }
++
+   end() {
+     this._ended = true;
+     if (this._waiting) {
+@@ -9653,8 +9669,15 @@ class FIFO {
+   }
+ 
+   async next() {
++    this._reading = true;
+     if (this._queue.length > 0) {
+-      return { value: this._queue.shift() }
++      const value = this._queue.shift();
++      if (this._drain && this._queue.length < 8) {
++        const resolve = this._drain;
++        this._drain = null;
++        resolve();
++      }
++      return { value }
+     }
+     if (this._ended) {
+       return { done: true }
+@@ -9751,7 +9774,7 @@ class GitSideBand {
+       switch (line[0]) {
+         case 1: {
+           // pack data
+-          packfile.write(line.slice(1));
++          await packfile.writeAndWait(line.slice(1));
+           break
+         }
+         case 2: {
+@@ -10245,9 +10268,10 @@ async function _fetch({
+     description: `${noun} '${abbreviateRef(fullref)}' of ${url}`,
+   };
+ 
++  let progressPromise;
+   if (onProgress || onMessage) {
+     const lines = splitLines(response.progress);
+-    forAwait(lines, async line => {
++    progressPromise = forAwait(lines, async line => {
+       if (onMessage) await onMessage(line);
+       if (onProgress) {
+         const matches = line.match(/([^:]*).*\((\d+?)\/(\d+?)\)/);
+@@ -10260,8 +10284,17 @@ async function _fetch({
+         }
+       }
+     });
+-  }
+-  const packfile = Buffer.from(await collect(response.packfile));
++  } else {
++    progressPromise = forAwait(response.progress, () => {});
++  }
++  // Patched: view the collected bytes instead of copying them.
++  const collectedPackfile = await collect(response.packfile);
++  const packfile = Buffer.from(
++    collectedPackfile.buffer,
++    collectedPackfile.byteOffset,
++    collectedPackfile.byteLength
++  );
++  await progressPromise;
+   if (raw.body.error) throw raw.body.error
+   const packfileSha = packfile.slice(-20).toString('hex');
+   const res = {
+@@ -10536,6 +10569,8 @@ async function clone({
+   nonBlocking = false,
+   batchSize = 100,
+ }) {
++  const packfilesBefore = new Set(cache[PackfileCache]?.keys());
++  let indexGitdir;
+   try {
+     assertParameter('fs', fs);
+     assertParameter('http', http);
+@@ -10547,6 +10582,7 @@ async function clone({
+ 
+     const fsp = new FileSystem(fs);
+     const updatedGitdir = await discoverGitdir({ fsp, dotgit: gitdir });
++    indexGitdir = updatedGitdir;
+     return await _clone({
+       fs: fsp,
+       cache,
+@@ -10577,6 +10613,9 @@ async function clone({
+   } catch (err) {
+     err.caller = 'git.clone';
+     throw err
++  } finally {
++    releasePackfiles(cache, packfilesBefore);
++    if (indexGitdir) await releaseIndex(cache, indexGitdir);
+   }
+ }
+ 
+@@ -12228,6 +12267,7 @@ async function _indexPack({
+   dir,
+   gitdir,
+   filepath,
++  maxObjectBytes,
+ }) {
+   try {
+     filepath = join(dir, filepath);
+@@ -12237,6 +12277,7 @@ async function _indexPack({
+       pack,
+       getExternalRefDelta,
+       onProgress,
++      maxObjectBytes,
+     });
+     await fs.write(filepath.replace(/\.pack$/, '.idx'), await idx.toBuffer());
+     return {
+@@ -12286,6 +12327,7 @@ async function indexPack({
+   gitdir = join(dir, '.git'),
+   filepath,
+   cache = {},
++  maxObjectBytes,
+ }) {
+   try {
+     assertParameter('fs', fs);
+@@ -12302,6 +12344,7 @@ async function indexPack({
+       dir,
+       gitdir: updatedGitdir,
+       filepath,
++      maxObjectBytes,
+     })
+   } catch (err) {
+     err.caller = 'git.indexPack';
+@@ -14529,7 +14572,15 @@ async function resolveBlob({ fs, cache, gitdir, oid }) {
+   if (type !== 'blob') {
+     throw new ObjectTypeError(oid, type, 'blob')
+   }
+-  return { oid, blob: new Uint8Array(object) }
++  // Patched: a packed object already owns its buffer, apart from the
++  // inflater's spare byte, so return a view instead of a full copy.
++  const owned = object.byteOffset === 0 && object.buffer.byteLength <= object.byteLength + 1;
++  return {
++    oid,
++    blob: owned
++      ? new Uint8Array(object.buffer, 0, object.byteLength)
++      : new Uint8Array(object),
++  }
+ }
+ 
+ // @ts-check
+@@ -17746,6 +17797,9 @@ async function writeTree({ fs, dir, gitdir = join(dir, '.git'), tree }) {
+ 
+ // default export
+ var index = {
++  FileSystem,
++  GitIndexManager,
++  applyDelta,
+   Errors,
+   STAGE,
+   TREE,
+@@ -17820,4 +17874,4 @@ var index = {
+ };
+ 
+ export default index;
+-export { Errors, STAGE, TREE, WORKDIR, abortMerge, add, addNote, addRemote, annotatedTag, branch, checkout, cherryPick, clone, commit, currentBranch, deleteBranch, deleteRef, deleteRemote, deleteTag, expandOid, expandRef, fastForward, fetch, findMergeBase, findRoot, getConfig, getConfigAll, getRemoteInfo, getRemoteInfo2, hashBlob, indexPack, init, isDescendent, isIgnored, listBranches, listFiles, listNotes, listRefs, listRemotes, listServerRefs, listTags, log, merge, packObjects, pull, push, readBlob, readCommit, readNote, readObject, readTag, readTree, remove, removeNote, renameBranch, resetIndex, resolveRef, setConfig, stash, status, statusMatrix, tag, updateIndex$1 as updateIndex, version, walk, writeBlob, writeCommit, writeObject, writeRef, writeTag, writeTree };
++export { FileSystem, GitIndexManager, applyDelta, Errors, STAGE, TREE, WORKDIR, abortMerge, add, addNote, addRemote, annotatedTag, branch, checkout, cherryPick, clone, commit, currentBranch, deleteBranch, deleteRef, deleteRemote, deleteTag, expandOid, expandRef, fastForward, fetch, findMergeBase, findRoot, getConfig, getConfigAll, getRemoteInfo, getRemoteInfo2, hashBlob, indexPack, init, isDescendent, isIgnored, listBranches, listFiles, listNotes, listRefs, listRemotes, listServerRefs, listTags, log, merge, packObjects, pull, push, readBlob, readCommit, readNote, readObject, readTag, readTree, remove, removeNote, renameBranch, resetIndex, resolveRef, setConfig, stash, status, statusMatrix, tag, updateIndex$1 as updateIndex, version, walk, writeBlob, writeCommit, writeObject, writeRef, writeTag, writeTree };
