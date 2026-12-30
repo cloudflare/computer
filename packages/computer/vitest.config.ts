@@ -51,5 +51,8 @@ export default defineConfig({
     // The remote-exec suites that run the real binary are Linux-only
     // and need it built; they run via `npm run test:remote-exec`.
     exclude: ["src/test-harness/**", "src/**/*.linux.test.ts"],
+    // Inline isomorphic-git so the pako alias above reaches it, as it
+    // does in the package build. Externalized, it would load real pako.
+    server: { deps: { inline: ["isomorphic-git"] } },
   },
 });
