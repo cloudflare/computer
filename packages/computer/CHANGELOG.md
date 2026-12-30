@@ -1,5 +1,23 @@
 # @cloudflare/computer
 
+## 0.12.0
+
+### Minor Changes
+
+- [#376](https://github.com/cloudflare/computer/pull/376) Commands started through remote-exec now run as the image's user unless they name one, and run as root only on an image that runs as root or sets `REMOTE_EXEC_ALLOW_ROOT=1`; see [Who commands run as](https://github.com/cloudflare/computer/blob/main/docs/20_remote_exec.md#who-commands-run-as). ([`af627e1`](https://github.com/cloudflare/computer/commit/af627e1a6f6ffe77ff7664666e7733be6b115c61)) - Thanks [@scuffi](https://github.com/scuffi)
+
+### Patch Changes
+
+- [#394](https://github.com/cloudflare/computer/pull/394) The `callId` that `pending()`, `onWait` and `onPaused` give and `respond()` takes has a new shape that is unique to each start of a run, so an answer meant for an earlier run with the same run id is now refused with `ENOTWAITING`. Treat it as opaque: it no longer equals the `ctx.callId` a host module function gets, which hasn't changed. A run already waiting when you upgrade keeps its id. ([`58c4853`](https://github.com/cloudflare/computer/commit/58c48538cd05d8142b07db41846c7c91b5baf8ba)) - Thanks [@ben-reitz](https://github.com/ben-reitz)
+
+- [#395](https://github.com/cloudflare/computer/pull/395) Accept `capnweb` 0.13 beside 0.12, so an app that uses 0.13, or `agents`, can share one copy with Computer. Replayable codemode runs still [refuse `Map`, `Set` and `RegExp`](https://github.com/cloudflare/computer/blob/main/docs/17_isolate_javascript.md#values-a-run-can-pass), whichever version is installed. ([`8d8e016`](https://github.com/cloudflare/computer/commit/8d8e0160da7ad7e51fd4569e1127f7a7ae196d82)) - Thanks [@ben-reitz](https://github.com/ben-reitz)
+
+- [#394](https://github.com/cloudflare/computer/pull/394) `CodemodeBackend` connects faster when many interrupted runs fail at once: it applies retention once for all of them, not once per run. ([`58c4853`](https://github.com/cloudflare/computer/commit/58c48538cd05d8142b07db41846c7c91b5baf8ba)) - Thanks [@ben-reitz](https://github.com/ben-reitz)
+
+- [#394](https://github.com/cloudflare/computer/pull/394) `CodemodeBackend` now fails a run waiting in `ctx.interrupt()` as soon as it connects after a deploy that leaves the run unable to resume, instead of listing it in `pending()` and accepting an answer that does nothing; `respond()` gives the reason for 30 days, and rolling the deploy back no longer recovers the run. [Which deploys do this](https://github.com/cloudflare/computer/blob/main/docs/17_isolate_javascript.md#limits). ([`58c4853`](https://github.com/cloudflare/computer/commit/58c48538cd05d8142b07db41846c7c91b5baf8ba)) - Thanks [@ben-reitz](https://github.com/ben-reitz)
+
+- [#383](https://github.com/cloudflare/computer/pull/383) Resuming a replayable codemode run no longer loads every journaled response into memory at once; each response is read when its call replays. ([`1038552`](https://github.com/cloudflare/computer/commit/1038552b9ccf98d75d3a8695f8dd639c82e910d8)) - Thanks [@github-actions](https://github.com/apps/github-actions)
+
 ## 0.11.6
 
 ### Patch Changes
