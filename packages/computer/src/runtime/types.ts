@@ -380,7 +380,12 @@ export interface WorkspaceRuntimePendingCall {
   /** The execution the call belongs to. */
   readonly id: string;
   readonly backend: string;
-  /** Pass this to `respond()` to answer the call. */
+  /**
+   * Pass this to `respond()` to answer the call. Treat it as opaque: it's
+   * unique to this start of the run, so an answer meant for an earlier
+   * run with the same `id` is refused. It isn't the `callId` the host
+   * module function gets; put that in the payload if you need it here.
+   */
   readonly callId: string;
   /** What the call passed to `ctx.interrupt()`. */
   readonly payload: WorkspaceRuntimeValue;

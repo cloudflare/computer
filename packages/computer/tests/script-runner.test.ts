@@ -2146,7 +2146,7 @@ describe("interrupts", () => {
     const call = await waitingCall("wait-answer");
     expect(call).toMatchObject({
       backend: "codemode",
-      callId: expect.stringMatching(/^wait-answer:\d+$/),
+      callId: expect.any(String),
       payload: { kind: "approval", action: "deploy" },
       metadata: {},
     });
@@ -2820,6 +2820,26 @@ describe("interrupts", () => {
     const waits = await (await SELF.fetch("https://example.test/interrupt-waits")).json();
     // It had only started to pause when onWait heard about it.
     expect(waits).toEqual([{ ...call, paused: false }]);
+  });
+
+  it("refuses an answer meant for a killed run once a new run has its id", async () => {
+    await start("wait-reuse", approval);
+    const stale = await waitingCall("wait-reuse");
+    await SELF.fetch("https://example.test/runtime-kill?id=wait-reuse", { method: "POST" });
+    await SELF.fetch("https://example.test/runtime-dispose?id=wait-reuse", { method: "POST" });
+    await start("wait-reuse", approval);
+    const current = await waitingCall("wait-reuse");
+    await expect(
+      respond("wait-reuse", stale.callId, { ok: true }, "codemode"),
+    ).resolves.toMatchObject({ ok: false, code: "ENOTWAITING" });
+    expect(await pending("wait-reuse")).toMatchObject([{ callId: current.callId }]);
+    await expect(respond("wait-reuse", current.callId, { ok: false })).resolves.toEqual({
+      ok: true,
+    });
+    expect(await result("wait-reuse")).toMatchObject({
+      status: "completed",
+      value: { ok: false },
+    });
   });
 
   it("can be killed while it waits", async () => {

@@ -712,6 +712,9 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
     // The run's metadata, as JSON, so its exit can report it for a run
     // that saved no start to resume from.
     addColumnIfMissing(host, "workspace_runtime_executions", "metadata", "TEXT");
+    // Random for each start of a run, and part of its answer ids. A run an
+    // older version started has none.
+    addColumnIfMissing(host, "workspace_runtime_executions", "answer_token", "TEXT");
     // Set once nothing waits on the run, so its exit goes to the
     // backend's `onDetachedExit`.
     addColumnIfMissing(
@@ -1212,7 +1215,7 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
     const pending: WorkspaceRuntimePendingCall = {
       id: record.id,
       backend: this.#backendId,
-      callId: `${record.id}:${call.seq}`,
+      callId: this.#answerId(record.id, call.seq),
       payload: call.payload as WorkspaceRuntimeValue,
       since: call.since,
       metadata: this.#metadataOf(record.id),
@@ -1280,13 +1283,28 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
       return {
         id: call.id,
         backend: this.#backendId,
-        callId: `${call.id}:${call.seq}`,
+        callId: this.#answerId(call.id, call.seq),
         payload: call.payload as WorkspaceRuntimeValue,
         since: call.since,
         metadata: this.#metadataOf(call.id),
         paused: waiting === undefined ? !this.#records.has(call.id) : waiting === "released",
       };
     });
+  }
+
+  // The id `respond()` takes to answer a waiting call. A run id can be
+  // used again, so it names the run's start too, and an answer meant for
+  // an earlier run never reaches a later one. It isn't the `callId` the
+  // host function gets, which is an idempotency key and has to stay the
+  // same across versions. A run an older version started keeps the id
+  // that version gave out.
+  #answerId(id: string, seq: number): string {
+    const token = this.#host.db.one<{ answer_token: string | null }>(
+      `SELECT answer_token FROM workspace_runtime_executions WHERE backend = ? AND id = ?`,
+      this.#backendId,
+      id,
+    )?.answer_token;
+    return typeof token === "string" ? `${id}:${token}:${seq}` : `${id}:${seq}`;
   }
 
   // A run's metadata. A running record in memory has it with its
@@ -1325,10 +1343,14 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
     assertExecutionId(input.id);
     assertRuntimeValue(input.answer);
     const record = this.#recordFor(input.id);
-    const prefix = `${input.id}:`;
-    const seq = input.callId.startsWith(prefix) ? Number(input.callId.slice(prefix.length)) : NaN;
+    const seq =
+      record?.status === "running"
+        ? waitingCalls(this.#host.db, this.#backendId, input.id).find(
+            (call) => this.#answerId(input.id, call.seq) === input.callId,
+          )?.seq
+        : undefined;
     const waiting =
-      record?.status === "running" && Number.isSafeInteger(seq)
+      seq !== undefined
         ? this.#host.db.transactionSync(() =>
             answerCall(this.#host.db, this.#backendId, input.id, seq, input.answer),
           )
@@ -1588,12 +1610,13 @@ class CodemodeBackendHandle implements WorkspaceModuleBackendHandle {
         forgetUnresumableRun(this.#host.db, this.#backendId, id);
         this.#host.db.run(
           `INSERT INTO workspace_runtime_executions
-             (backend, id, status, created_at, finished_at, metadata)
-           VALUES (?, ?, 'running', ?, NULL, ?)`,
+             (backend, id, status, created_at, finished_at, metadata, answer_token)
+           VALUES (?, ?, 'running', ?, NULL, ?, ?)`,
           this.#backendId,
           id,
           Date.now(),
           input.metadata === undefined ? null : JSON.stringify(input.metadata),
+          crypto.randomUUID(),
         );
       } catch (error) {
         const durable = this.#recordFor(id);
